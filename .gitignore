@@ -26,6 +26,7 @@ coverage.xml
 runs/
 .transcripts/
 *.jsonl
+.porry_agent/
 
 # 编辑器与系统
 .idea/
@@ -37,3 +38,9 @@ docs/reference/
 
 # 模型配置文件
 models.toml
+
+# 冒烟测试
+smoke_ws/
+
+# 评测
+evals/
