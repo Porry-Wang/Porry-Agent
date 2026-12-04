@@ -7,12 +7,14 @@ import json
 import os
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import TypeVar
 
 from pydantic import BaseModel
 
 from porry_agent import journal
+from porry_agent.file_state import ReadLedger
 from porry_agent.messages import ToolCall
 from porry_agent.patch import (
     MAX_MATCH_CANDIDATES,
@@ -21,6 +23,7 @@ from porry_agent.patch import (
     atomic_write,
     detect_newline,
 )
+from porry_agent.resource_budget import ResourceBudget, ResourceLimitError
 from porry_agent.test_runner import (
     DEFAULT_TEST_TIMEOUT_SECONDS,
     MAX_TEST_OUTPUT_BYTES,
@@ -38,6 +41,13 @@ DEFAULT_SEARCH_LIMIT = 50
 MAX_SEARCH_LIMIT = 200
 MAX_SEARCH_LINE_LENGTH = 500
 MAX_TOOL_ERROR_CHARACTERS = 2_000
+MAX_DIRECTORY_ENTRIES = 10_000
+MAX_SCAN_ENTRIES = 20_000
+MAX_FIND_MATCHES = 10_000
+MAX_SEARCH_FILES = 5_000
+MAX_SEARCH_FILE_BYTES = 1_000_000
+MAX_SEARCH_TOTAL_BYTES = 20_000_000
+MAX_SEARCH_MATCHES = 5_000
 EntryT = TypeVar("EntryT")
 EXCLUDED_DIRECTORY_NAMES = frozenset(
     {".git", ".venv", "venv", "node_modules", "__pycache__", ".porry_agent"}
@@ -132,42 +142,59 @@ def _resolve_directory(root: Path, args: dict, tool_name: str) -> Path:
 
 
 def _iter_workspace_files(
-    root: Path, directory: Path, pattern: str
+    root: Path,
+    directory: Path,
+    pattern: str,
+    *,
+    max_scan_entries: int,
+    max_matches: int,
 ) -> Iterator[Path]:
-    def onerror(error: OSError) -> None:
-        location = error.filename or str(directory)
-        detail = error.strerror or str(error)
-        raise ToolError("io_error", f"无法遍历目录：{location}：{detail}") from error
-
-    for current, dirnames, filenames in os.walk(
-        directory, topdown=True, onerror=onerror, followlinks=False
-    ):
-        current_path = Path(current)
-        kept_directories: list[str] = []
-        for name in sorted(dirnames):
-            child = current_path / name
-            if name in EXCLUDED_DIRECTORY_NAMES or child.is_symlink():
-                continue
+    scan_budget = ResourceBudget(max_scan_entries, "目录扫描项数")
+    match_budget = ResourceBudget(max_matches, "匹配文件数")
+    pending = [directory]
+    try:
+        while pending:
+            current_path = pending.pop()
+            directories: list[Path] = []
+            files: list[Path] = []
             try:
-                if not child.resolve().is_relative_to(root):
-                    continue
-            except (OSError, RuntimeError):
-                continue
-            kept_directories.append(name)
-        dirnames[:] = kept_directories
+                with os.scandir(current_path) as entries:
+                    for entry in entries:
+                        scan_budget.consume(1)
+                        child = current_path / entry.name
+                        try:
+                            is_directory = entry.is_dir()
+                            if is_directory:
+                                if (
+                                    entry.name in EXCLUDED_DIRECTORY_NAMES
+                                    or entry.is_symlink()
+                                    or not child.resolve().is_relative_to(root)
+                                ):
+                                    continue
+                                directories.append(child)
+                                continue
+                            if not entry.is_file() or not fnmatch.fnmatchcase(
+                                entry.name, pattern
+                            ):
+                                continue
+                            if not child.resolve().is_relative_to(root):
+                                continue
+                            files.append(child)
+                        except (OSError, RuntimeError):
+                            continue
+            except OSError as exc:
+                location = exc.filename or str(current_path)
+                detail = exc.strerror or str(exc)
+                raise ToolError(
+                    "io_error", f"无法遍历目录：{location}：{detail}"
+                ) from exc
 
-        for name in sorted(filenames):
-            if not fnmatch.fnmatchcase(name, pattern):
-                continue
-            candidate = current_path / name
-            try:
-                if not candidate.resolve().is_relative_to(root):
-                    continue
-                if not candidate.is_file():
-                    continue
-            except (OSError, RuntimeError):
-                continue
-            yield candidate
+            pending.extend(reversed(directories))
+            for candidate in sorted(files, key=lambda path: path.name):
+                match_budget.consume(1)
+                yield candidate
+    except ResourceLimitError as exc:
+        raise ToolError("resource_limit", str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -374,7 +401,7 @@ def _ensure_writable(root: Path) -> None:
 def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
     """构造默认工具集；handler 绑定工作目录，先读后写账本每套独立。"""
     root = workspace_root.resolve()
-    read_paths: set[Path] = set()
+    read_ledger = ReadLedger()
 
     def read_file(args: dict) -> ToolResult:
         """分页读取文本文件，并把成功读取的路径记入先读后写账本。"""
@@ -398,7 +425,9 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
                 f"char_offset 必须是非负整数，当前值：{char_offset!r}。",
             )
         try:
-            text = path.read_text(encoding="utf-8")
+            data = path.read_bytes()
+            text = data.decode("utf-8")
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
         except UnicodeDecodeError as exc:
             raise ToolError(
                 "unsupported_format", f"文件不是 UTF-8 文本：{path.relative_to(root)}"
@@ -425,7 +454,7 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
             limit=limit,
             char_offset=char_offset,
         )
-        read_paths.add(path)
+        read_ledger.record(path, data)
         return ToolResult(ok=True, content=content)
 
     def list_directory(args: dict) -> ToolResult:
@@ -434,8 +463,15 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
         offset, limit = _pagination(
             args, default_limit=DEFAULT_RESULT_LIMIT, max_limit=MAX_RESULT_LIMIT
         )
+        children: list[Path] = []
+        budget = ResourceBudget(MAX_DIRECTORY_ENTRIES, "目录直属项数")
         try:
-            children = sorted(path.iterdir(), key=lambda child: child.name)
+            for child in path.iterdir():
+                budget.consume(1)
+                children.append(child)
+            children.sort(key=lambda child: child.name)
+        except ResourceLimitError as exc:
+            raise ToolError("resource_limit", str(exc)) from exc
         except OSError as exc:
             raise ToolError(
                 "io_error", f"无法读取目录：{path.relative_to(root)}：{exc}"
@@ -458,7 +494,13 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
         )
         entries = sorted(
             candidate.relative_to(root).as_posix()
-            for candidate in _iter_workspace_files(root, path, pattern)
+            for candidate in _iter_workspace_files(
+                root,
+                path,
+                pattern,
+                max_scan_entries=MAX_SCAN_ENTRIES,
+                max_matches=MAX_FIND_MATCHES,
+            )
         )
         page, total = _page_entries(entries, offset, limit)
         return ToolResult(
@@ -475,34 +517,77 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
         )
         files = sorted(
             candidate.relative_to(root).as_posix()
-            for candidate in _iter_workspace_files(root, path, pattern)
+            for candidate in _iter_workspace_files(
+                root,
+                path,
+                pattern,
+                max_scan_entries=MAX_SCAN_ENTRIES,
+                max_matches=MAX_SEARCH_FILES,
+            )
         )
         matches: list[tuple[str, str]] = []
         total = 0
         skipped_files = 0
-        for relative in files:
-            file_hits: list[str] = []
-            try:
-                with (root / relative).open("r", encoding="utf-8") as stream:
-                    for line_number, line in enumerate(stream, start=1):
-                        if query not in line:
-                            continue
-                        text = line.rstrip("\r\n")
-                        if len(text) > MAX_SEARCH_LINE_LENGTH:
-                            text = text[:MAX_SEARCH_LINE_LENGTH] + "…"
-                        file_hits.append(f"{line_number}: {text}")
-            except (OSError, UnicodeDecodeError):
-                skipped_files += 1
-                continue
-            for entry in file_hits:
-                if offset <= total < offset + limit:
-                    matches.append((relative, entry))
-                total += 1
+        skipped_large_files = 0
+        bytes_read = 0
+        match_budget = ResourceBudget(MAX_SEARCH_MATCHES, "搜索匹配数")
+        byte_budget = ResourceBudget(MAX_SEARCH_TOTAL_BYTES, "搜索总读取字节数")
+        try:
+            for relative in files:
+                file_path = root / relative
+                try:
+                    size = file_path.stat().st_size
+                    if size > MAX_SEARCH_FILE_BYTES:
+                        skipped_large_files += 1
+                        continue
+                    if bytes_read + size > MAX_SEARCH_TOTAL_BYTES:
+                        raise ResourceLimitError(
+                            "搜索总读取字节数超过上限："
+                            f"已读取 {bytes_read}，下一个文件 {size}，"
+                            f"上限 {MAX_SEARCH_TOTAL_BYTES}；请缩小搜索范围。"
+                        )
+                    remaining = MAX_SEARCH_TOTAL_BYTES - bytes_read
+                    read_limit = min(MAX_SEARCH_FILE_BYTES, remaining)
+                    with file_path.open("rb") as stream:
+                        data = stream.read(read_limit + 1)
+                    if len(data) > read_limit:
+                        raise ResourceLimitError(
+                            f"文件 {relative} 在读取期间增长，超过当前读取预算；"
+                            "请缩小搜索范围后重试。"
+                        )
+                except OSError:
+                    skipped_files += 1
+                    continue
+                bytes_read += len(data)
+                byte_budget.consume(len(data))
+                try:
+                    text = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    skipped_files += 1
+                    continue
+                text = text.replace("\r\n", "\n").replace("\r", "\n")
+                for line_number, line in enumerate(StringIO(text), start=1):
+                    if query not in line:
+                        continue
+                    match_budget.consume(1)
+                    line = line.rstrip("\r\n")
+                    if len(line) > MAX_SEARCH_LINE_LENGTH:
+                        line = line[:MAX_SEARCH_LINE_LENGTH] + "…"
+                    if offset <= total < offset + limit:
+                        matches.append((relative, f"{line_number}: {line}"))
+                    total += 1
+        except ResourceLimitError as exc:
+            raise ToolError("resource_limit", str(exc)) from exc
         if offset > total:
             raise ToolError("invalid_args", f"offset={offset} 超出匹配总数 {total}。")
         content = _format_search_matches(matches, total, offset, "（无匹配）")
         if skipped_files:
             content += f"\n[skipped] {skipped_files} 个文件读取失败或不是 UTF-8 文本。"
+        if skipped_large_files:
+            content += (
+                f"\n[skipped] {skipped_large_files} 个文件超过单文件读取上限 "
+                f"{MAX_SEARCH_FILE_BYTES} 字节。"
+            )
         return ToolResult(ok=True, content=content)
 
     def edit_file(args: dict) -> ToolResult:
@@ -511,13 +596,14 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
         old, new = args.get("old_string"), args.get("new_string")
         if not isinstance(old, str) or not old or not isinstance(new, str):
             raise ToolError("invalid_args", "需要非空 old_string 与字符串 new_string。")
-        if path not in read_paths:
+        if not read_ledger.contains(path):
             raise ToolError("stale_read", "先 read_file 再编辑。")
         _ensure_writable(root)
         if not path.is_file():
             raise ToolError("not_found", f"文件不存在：{path.relative_to(root)}")
         try:
-            text = path.read_bytes().decode("utf-8")
+            data = path.read_bytes()
+            text = data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ToolError(
                 "unsupported_format", f"文件不是 UTF-8 文本：{path.relative_to(root)}"
@@ -526,6 +612,11 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
             raise ToolError(
                 "io_error", f"无法读取文件 {path.relative_to(root)}：{exc}"
             ) from exc
+        if not read_ledger.matches(path, data):
+            raise ToolError(
+                "stale_read",
+                f"{path.relative_to(root)} 在 read_file 后已变化，请重新读取。",
+            )
         try:
             newline = detect_newline(text)
         except PatchError as exc:
@@ -568,6 +659,7 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
                     retryable=True,
                 ) from exc
             raise ToolError("io_error", "写后校验失败，已回滚原内容。", retryable=True)
+        read_ledger.invalidate(path)
         return ToolResult(
             ok=True, content=f"已编辑 {path.relative_to(root)}，替换 1 处。"
         )
@@ -576,11 +668,17 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
         """应用多文件补丁，并把补丁层异常映射为工具层错误。"""
         patch_text = _required_text(args, "patch")
         try:
-            applied = apply_workspace_patch(root, read_paths, patch_text)
+            applied = apply_workspace_patch(root, read_ledger, patch_text)
         except PatchError as exc:
             raise ToolError(
                 exc.error_type, str(exc), retryable=exc.retryable
             ) from exc
+        touched_paths: list[Path] = []
+        for item in applied:
+            touched_paths.append((root / item.path).resolve())
+            if item.target_path is not None:
+                touched_paths.append((root / item.target_path).resolve())
+        read_ledger.invalidate(*touched_paths)
         hunk_count = sum(item.hunk_count for item in applied)
         if all(item.operation == "update" for item in applied):
             lines = [
@@ -640,7 +738,7 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
     return {
         "list_directory": ToolSpec(
             name="list_directory",
-            description="列出工作目录内某个目录的直属文件和子目录，不递归；目录名带 / 后缀；支持分页",
+            description="列出工作目录内某个目录的直属文件和子目录，不递归；目录名带 / 后缀；支持分页；超过资源预算会失败，请缩小范围",
             parameters={
                 "type": "object",
                 "properties": {
@@ -669,7 +767,7 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
         ),
         "find_files": ToolSpec(
             name="find_files",
-            description="按文件名 Glob 递归查找工作区内的文件，例如 *.py；不搜索文件内容；默认跳过常见依赖和缓存目录；支持分页",
+            description="按文件名 Glob 递归查找工作区内的文件，例如 *.py；不搜索文件内容；默认跳过常见依赖和缓存目录；支持分页；超过资源预算会失败，请缩小范围",
             parameters={
                 "type": "object",
                 "properties": {
@@ -704,7 +802,8 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
         "search_content": ToolSpec(
             name="search_content",
             description="按文本内容检索工作区文件，返回路径、行号和命中行；区分大小写；"
-            "按 glob 过滤文件名；同页结果按文件分组；默认跳过常见依赖和缓存目录；支持分页",
+            "按 glob 过滤文件名；同页结果按文件分组；默认跳过常见依赖和缓存目录；支持分页；"
+            "超过单文件大小的文件会跳过，其他资源预算超限会失败，请缩小范围",
             parameters={
                 "type": "object",
                 "properties": {
@@ -798,7 +897,7 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
             "Update File 区段可含多个 @@ hunk，hunk 行以空格、+ 或 - 开头；"
             "Add File 内容行以 + 开头，目标必须不存在，缺失的父目录会自动创建；"
             "修改、删除和移动源文件必须先 read_file，hunk 按顺序唯一匹配；"
-            "整批预检后写入，失败时回滚；"
+            "整批预检后写入，失败时回滚；新旧内容总字节数超过预算时整批拒绝，请拆分补丁；"
             "会修改文件，只能在用户明确要求修改文件时调用",
             parameters={
                 "type": "object",

@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,20 @@ def make_patch(*sections):
 
 def test_read_file(executor):
     assert call(executor, "read_file", path="a.txt") == "hello\nworld\n"
+
+
+def test_read_file_normalizes_newlines_but_edit_preserves_bytes(executor, workspace):
+    source = workspace / "crlf.txt"
+    source.write_bytes(b"hello\r\nworld\r\n")
+
+    content = call(executor, "read_file", path="crlf.txt")
+    edited = call(
+        executor, "edit_file", path="crlf.txt", old_string="world", new_string="there"
+    )
+
+    assert content == "hello\nworld\n"
+    assert "已编辑 crlf.txt" in edited
+    assert source.read_bytes() == b"hello\r\nthere\r\n"
 
 
 def test_read_file_paginates_by_line(executor, workspace):
@@ -190,6 +205,21 @@ def test_list_directory_rejects_offset_past_end(executor):
     assert "invalid_args" in call(executor, "list_directory", offset=2)
 
 
+def test_list_directory_enforces_entry_budget(executor, workspace, monkeypatch):
+    monkeypatch.setattr(tools_module, "MAX_DIRECTORY_ENTRIES", 3)
+    (workspace / "b.txt").write_text("b", encoding="utf-8")
+    (workspace / "c.txt").write_text("c", encoding="utf-8")
+
+    assert call(executor, "list_directory") == "a.txt\nb.txt\nc.txt"
+
+    (workspace / "d.txt").write_text("d", encoding="utf-8")
+    out = call(executor, "list_directory")
+
+    assert "[工具错误 resource_limit]" in out
+    assert "目录直属项数" in out
+    assert "上限 3" in out
+
+
 def test_find_files_recurses_and_sorts(executor, workspace):
     (workspace / "src" / "pkg").mkdir(parents=True)
     (workspace / "tests").mkdir()
@@ -243,6 +273,72 @@ def test_find_files_rejects_file(executor):
 
 def test_find_files_dotdot_escape(executor):
     assert "outside_workspace" in call(executor, "find_files", path="../outside")
+
+
+def test_find_files_counts_nonmatching_entries_toward_scan_budget(
+    executor, workspace, monkeypatch
+):
+    monkeypatch.setattr(tools_module, "MAX_SCAN_ENTRIES", 3)
+    (workspace / "b.py").write_text("pass\n", encoding="utf-8")
+    (workspace / "c.py").write_text("pass\n", encoding="utf-8")
+
+    assert call(executor, "find_files", pattern="*.py") == "b.py\nc.py"
+
+    (workspace / "d.txt").write_text("not a match", encoding="utf-8")
+    out = call(executor, "find_files", pattern="*.py")
+
+    assert "[工具错误 resource_limit]" in out
+    assert "目录扫描项数" in out
+
+
+def test_find_files_stops_scanning_as_soon_as_budget_is_exceeded(
+    executor, workspace, monkeypatch
+):
+    monkeypatch.setattr(tools_module, "MAX_SCAN_ENTRIES", 3)
+    consumed = 0
+
+    class FakeEntry:
+        def __init__(self, index: int):
+            self.name = f"f{index}.txt"
+
+        def is_dir(self):
+            return False
+
+        def is_file(self):
+            return True
+
+        def is_symlink(self):
+            return False
+
+    class FakeEntries:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def __iter__(self):
+            nonlocal consumed
+            for index in range(100):
+                consumed += 1
+                yield FakeEntry(index)
+
+    monkeypatch.setattr(tools_module.os, "scandir", lambda path: FakeEntries())
+
+    out = call(executor, "find_files", pattern="*.txt")
+
+    assert "[工具错误 resource_limit]" in out
+    assert consumed == 4
+
+
+def test_find_files_enforces_matching_file_budget(executor, workspace, monkeypatch):
+    (workspace / "b.txt").write_text("b", encoding="utf-8")
+    monkeypatch.setattr(tools_module, "MAX_FIND_MATCHES", 1)
+
+    out = call(executor, "find_files", pattern="*.txt")
+
+    assert "[工具错误 resource_limit]" in out
+    assert "匹配文件数" in out
 
 
 def test_find_files_skips_symlinks_outside_workspace(
@@ -344,6 +440,115 @@ def test_search_content_rejects_offset_past_end(executor):
     )
 
 
+def test_search_content_counts_nonmatching_entries_toward_scan_budget(
+    executor, workspace, monkeypatch
+):
+    monkeypatch.setattr(tools_module, "MAX_SCAN_ENTRIES", 3)
+    (workspace / "b.py").write_text("needle\n", encoding="utf-8")
+    (workspace / "c.py").write_text("needle\n", encoding="utf-8")
+
+    assert "c.py" in call(executor, "search_content", query="needle", glob="*.py")
+
+    (workspace / "d.txt").write_text("not a match", encoding="utf-8")
+    out = call(executor, "search_content", query="needle", glob="*.py")
+
+    assert "[工具错误 resource_limit]" in out
+    assert "目录扫描项数" in out
+
+
+def test_search_content_enforces_file_count_budget(executor, workspace, monkeypatch):
+    (workspace / "b.txt").write_text("hello\n", encoding="utf-8")
+    monkeypatch.setattr(tools_module, "MAX_SEARCH_FILES", 1)
+
+    out = call(executor, "search_content", query="absent")
+
+    assert "[工具错误 resource_limit]" in out
+    assert "匹配文件数" in out
+
+
+def test_search_content_skips_oversized_file_without_reading_it(
+    executor, workspace, monkeypatch
+):
+    monkeypatch.setattr(tools_module, "MAX_SEARCH_FILE_BYTES", 10)
+    large = workspace / "large.txt"
+    large.write_bytes(b"needle\n" * 100)
+
+    out = call(executor, "search_content", query="needle", glob="large.txt")
+
+    assert out == "（无匹配）\n[skipped] 1 个文件超过单文件读取上限 10 字节。"
+
+
+def test_search_content_enforces_total_byte_budget(executor, workspace, monkeypatch):
+    monkeypatch.setattr(tools_module, "MAX_SEARCH_TOTAL_BYTES", 12)
+
+    assert call(executor, "search_content", query="hello", glob="a.txt") == (
+        "[file] a.txt\n  1: hello"
+    )
+
+    (workspace / "b.txt").write_text("hello\n", encoding="utf-8")
+    out = call(executor, "search_content", query="hello", glob="*.txt")
+
+    assert "[工具错误 resource_limit]" in out
+    assert "搜索总读取字节数" in out
+
+
+def test_search_content_bounds_read_when_file_grows_after_stat(
+    executor, workspace, monkeypatch
+):
+    target = workspace / "growing.txt"
+    target.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(tools_module, "MAX_SEARCH_FILE_BYTES", 10)
+    real_open = Path.open
+    read_sizes: list[int] = []
+
+    class GrowingStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size: int = -1) -> bytes:
+            read_sizes.append(size)
+            return b"x" * size
+
+    def growing_open(self, *args, **kwargs):
+        if self == target:
+            return GrowingStream()
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", growing_open)
+
+    out = call(executor, "search_content", query="x", glob="growing.txt")
+
+    assert "[工具错误 resource_limit]" in out
+    assert "读取期间增长" in out
+    assert read_sizes == [11]
+
+
+def test_search_content_counts_utf8_bytes_not_characters(
+    executor, workspace, monkeypatch
+):
+    (workspace / "unicode.txt").write_text("é\n", encoding="utf-8")
+    monkeypatch.setattr(tools_module, "MAX_SEARCH_TOTAL_BYTES", 2)
+
+    out = call(executor, "search_content", query="é", glob="unicode.txt")
+
+    assert "[工具错误 resource_limit]" in out
+    assert "上限 2" in out
+
+
+def test_search_content_enforces_match_budget(executor, workspace, monkeypatch):
+    (workspace / "b.txt").write_text("hello\nhello\n", encoding="utf-8")
+    monkeypatch.setattr(tools_module, "MAX_SEARCH_MATCHES", 2)
+
+    out = call(executor, "search_content", query="hello", glob="*.txt")
+
+    assert "[工具错误 resource_limit]" in out
+    assert "搜索匹配数" in out
+    assert "上限 2" in out
+
+
 def test_dotdot_escape(executor):
     assert "outside_workspace" in call(executor, "read_file", path="../outside.txt")
 
@@ -369,6 +574,50 @@ def test_edit_requires_read_first(executor):
         executor, "edit_file", path="a.txt", old_string="world", new_string="x"
     )
     assert "stale_read" in out
+
+
+def test_edit_rejects_external_change_after_read(executor, workspace):
+    call(executor, "read_file", path="a.txt")
+    source = workspace / "a.txt"
+    status = source.stat()
+    source.write_text("hello\nexternal\n", encoding="utf-8")
+    os.utime(source, ns=(status.st_atime_ns, status.st_mtime_ns))
+
+    out = call(
+        executor, "edit_file", path="a.txt", old_string="hello", new_string="hi"
+    )
+
+    assert "[工具错误 stale_read]" in out
+    assert source.read_text(encoding="utf-8") == "hello\nexternal\n"
+
+
+def test_edit_requires_reread_after_successful_write(executor, workspace):
+    call(executor, "read_file", path="a.txt")
+    first = call(
+        executor, "edit_file", path="a.txt", old_string="world", new_string="there"
+    )
+    assert "已编辑 a.txt" in first
+
+    second = call(
+        executor, "edit_file", path="a.txt", old_string="hello", new_string="hi"
+    )
+
+    assert "[工具错误 stale_read]" in second
+    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nthere\n"
+
+
+def test_edit_ignores_mtime_when_content_is_unchanged(executor, workspace):
+    call(executor, "read_file", path="a.txt")
+    source = workspace / "a.txt"
+    status = source.stat()
+    os.utime(source, ns=(status.st_atime_ns, status.st_mtime_ns + 1_000_000_000))
+
+    out = call(
+        executor, "edit_file", path="a.txt", old_string="world", new_string="there"
+    )
+
+    assert "已编辑 a.txt" in out
+    assert source.read_text(encoding="utf-8") == "hello\nthere\n"
 
 
 def test_edit_no_match(executor):
@@ -405,6 +654,86 @@ def test_apply_patch_updates_multiple_files(executor, workspace):
     )
     assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nthere\n"
     assert (workspace / "b.txt").read_text(encoding="utf-8") == "start\nfinish\n"
+
+
+def test_apply_patch_success_requires_reread_before_edit(executor, workspace):
+    call(executor, "read_file", path="a.txt")
+    patch = make_patch(("a.txt", [["-world", "+there"]]))
+
+    applied = call(executor, "apply_patch", patch=patch)
+    edited = call(
+        executor, "edit_file", path="a.txt", old_string="hello", new_string="hi"
+    )
+
+    assert "已应用补丁" in applied
+    assert "[工具错误 stale_read]" in edited
+    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nthere\n"
+
+
+def test_apply_patch_add_invalidates_previous_target_read(executor, workspace):
+    target = workspace / "new.txt"
+    target.write_text("old\n", encoding="utf-8")
+    call(executor, "read_file", path="new.txt")
+    target.unlink()
+    patch = "*** Begin Patch\n*** Add File: new.txt\n+hello\n*** End Patch"
+
+    applied = call(executor, "apply_patch", patch=patch)
+    edited = call(
+        executor, "edit_file", path="new.txt", old_string="hello", new_string="hi"
+    )
+
+    assert "新增 1" in applied
+    assert "[工具错误 stale_read]" in edited
+    assert target.read_text(encoding="utf-8") == "hello\n"
+
+
+def test_apply_patch_move_invalidates_target_read(executor, workspace):
+    target = workspace / "b.txt"
+    target.write_text("old target\n", encoding="utf-8")
+    call(executor, "read_file", path="b.txt")
+    target.unlink()
+    call(executor, "read_file", path="a.txt")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: a.txt\n"
+        "*** Move to: b.txt\n"
+        "*** End Patch"
+    )
+
+    applied = call(executor, "apply_patch", patch=patch)
+    edited = call(
+        executor, "edit_file", path="b.txt", old_string="hello", new_string="hi"
+    )
+
+    assert "移动 1" in applied
+    assert "[工具错误 stale_read]" in edited
+    assert (workspace / "b.txt").read_text(encoding="utf-8") == "hello\nworld\n"
+
+
+def test_apply_patch_delete_invalidates_source_read(executor, workspace):
+    call(executor, "read_file", path="a.txt")
+    patch = "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch"
+
+    applied = call(executor, "apply_patch", patch=patch)
+    edited = call(
+        executor, "edit_file", path="a.txt", old_string="hello", new_string="hi"
+    )
+
+    assert "删除 1" in applied
+    assert "[工具错误 stale_read]" in edited
+    assert not (workspace / "a.txt").exists()
+
+
+def test_apply_patch_rejects_external_change_after_read(executor, workspace):
+    call(executor, "read_file", path="a.txt")
+    source = workspace / "a.txt"
+    source.write_text("hello\nexternal\n", encoding="utf-8")
+    patch = make_patch(("a.txt", [["-world", "+there"]]))
+
+    out = call(executor, "apply_patch", patch=patch)
+
+    assert "[工具错误 stale_read]" in out
+    assert source.read_text(encoding="utf-8") == "hello\nexternal\n"
 
 
 def test_apply_patch_requires_read_for_every_file(executor, workspace):

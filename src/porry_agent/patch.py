@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Literal
 
 from porry_agent import journal
+from porry_agent.file_state import ReadLedger
+from porry_agent.resource_budget import ResourceBudget, ResourceLimitError
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +19,7 @@ MAX_PATCH_CHARACTERS = 200_000
 MAX_PATCH_FILES = 50
 MAX_PATCH_HUNKS = 500
 MAX_FILE_BYTES = 5_000_000
+MAX_PATCH_CONTENT_BYTES = 25_000_000
 MAX_MATCH_CANDIDATES = 10
 NEW_FILE_MODE = 0o644
 
@@ -350,11 +353,11 @@ def _match_hunk(
 
 
 def _read_source(
-    root: Path, read_paths: set[Path], raw_path: str
+    root: Path, read_ledger: ReadLedger, raw_path: str
 ) -> tuple[Path, str, str, int]:
     path = _resolve_file(root, raw_path)
     display_path = path.relative_to(root).as_posix()
-    if path not in read_paths:
+    if not read_ledger.contains(path):
         raise PatchError(
             "stale_read", f"{display_path} 尚未 read_file；整批补丁未写入。"
         )
@@ -369,7 +372,13 @@ def _read_source(
                 "invalid_args",
                 f"文件 {display_path} 超过 {MAX_FILE_BYTES} 字节，暂不支持 apply_patch。",
             )
-        text = path.read_bytes().decode("utf-8")
+        data = path.read_bytes()
+        if not read_ledger.matches(path, data):
+            raise PatchError(
+                "stale_read",
+                f"{display_path} 在 read_file 后已变化；整批补丁未写入。",
+            )
+        text = data.decode("utf-8")
     except PatchError:
         raise
     except UnicodeDecodeError as exc:
@@ -441,7 +450,7 @@ def _check_updated_size(updated: str, display_path: str) -> None:
 
 
 def _prepare_change(
-    root: Path, read_paths: set[Path], file_patch: FilePatch
+    root: Path, read_ledger: ReadLedger, file_patch: FilePatch
 ) -> _PreparedChange:
     if file_patch.operation == "add":
         target, target_display = _validate_target(root, file_patch.path, "新增")
@@ -462,7 +471,7 @@ def _prepare_change(
         )
 
     source, display_path, original, mode = _read_source(
-        root, read_paths, file_patch.path
+        root, read_ledger, file_patch.path
     )
     if file_patch.operation == "delete":
         return _PreparedChange(
@@ -582,12 +591,17 @@ def _verify_change(change: _PreparedChange) -> None:
 
 
 def _prepare_all(
-    root: Path, read_paths: set[Path], file_patches: tuple[FilePatch, ...]
+    root: Path, read_ledger: ReadLedger, file_patches: tuple[FilePatch, ...]
 ) -> list[_PreparedChange]:
     prepared: list[_PreparedChange] = []
     seen_paths: set[Path] = set()
+    content_budget = ResourceBudget(MAX_PATCH_CONTENT_BYTES, "整批补丁新旧内容总字节数")
     for file_patch in file_patches:
-        change = _prepare_change(root, read_paths, file_patch)
+        change = _prepare_change(root, read_ledger, file_patch)
+        if change.original is not None:
+            content_budget.consume(len(change.original.encode("utf-8")))
+        if change.updated is not None:
+            content_budget.consume(len(change.updated.encode("utf-8")))
         touched_paths = [change.source]
         if change.target is not None and change.target != change.source:
             touched_paths.append(change.target)
@@ -666,7 +680,7 @@ def _journal_files(prepared: list[_PreparedChange]) -> list[journal.JournalFile]
 
 
 def apply_patch(
-    root: Path, read_paths: set[Path], patch_text: str
+    root: Path, read_ledger: ReadLedger, patch_text: str
 ) -> tuple[AppliedFile, ...]:
     """整体预检后在事务日志保护下应用补丁；失败回滚，崩溃后可恢复。"""
     resolved_root = root.resolve()
@@ -686,7 +700,7 @@ def apply_patch(
                     f"事务日志恢复失败：{'；'.join(report.errors)}",
                     retryable=True,
                 )
-            prepared = _prepare_all(resolved_root, read_paths, file_patches)
+            prepared = _prepare_all(resolved_root, read_ledger, file_patches)
             transaction_id = journal.begin_transaction(
                 resolved_root, _journal_files(prepared)
             )
@@ -736,6 +750,8 @@ def apply_patch(
         raise PatchError(
             exc.error_type, str(exc), retryable=exc.retryable
         ) from exc
+    except ResourceLimitError as exc:
+        raise PatchError("resource_limit", str(exc)) from exc
     except OSError as exc:
         raise PatchError(
             "io_error", f"事务日志失败：{exc}", retryable=True
