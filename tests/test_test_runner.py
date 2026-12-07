@@ -111,7 +111,7 @@ def test_run_pytest_uses_minimal_environment(tmp_path, monkeypatch):
         "    assert 'http_proxy' not in os.environ\n"
         "    assert 'PORRY_AGENT_SECRET_TEST_VALUE' not in os.environ\n"
         "    assert os.environ['PYTHONNOUSERSITE'] == '1'\n"
-        "    assert os.environ['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] == '1'\n",
+        "    assert 'PYTEST_DISABLE_PLUGIN_AUTOLOAD' not in os.environ\n",
     )
 
     result = run_pytest(tmp_path)
@@ -120,15 +120,28 @@ def test_run_pytest_uses_minimal_environment(tmp_path, monkeypatch):
     assert "1 passed" in result.output
 
 
-def test_run_pytest_neutralizes_project_addopts(tmp_path):
+def test_run_pytest_honors_project_addopts_and_markers(tmp_path):
     (tmp_path / "pytest.ini").write_text(
-        "[pytest]\naddopts = --definitely-invalid\n", encoding="utf-8"
+        "[pytest]\n"
+        "addopts = -m configured\n"
+        "markers = configured: selected by project configuration\n",
+        encoding="utf-8",
     )
-    write_test(tmp_path, "def test_ok():\n    pass\n")
+    write_test(
+        tmp_path,
+        "import pytest\n"
+        "@pytest.mark.configured\n"
+        "def test_selected():\n"
+        "    pass\n"
+        "def test_not_selected():\n"
+        "    pass\n",
+    )
 
     result = run_pytest(tmp_path, "test_sample.py")
 
     assert result.exit_code == 0
+    assert "1 passed" in result.output
+    assert "1 deselected" in result.output
 
 
 def test_run_pytest_disables_cache_provider(tmp_path):

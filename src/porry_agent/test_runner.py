@@ -104,7 +104,6 @@ def _test_environment() -> dict[str, str]:
         {
             "PYTHONIOENCODING": "utf-8",
             "PYTHONNOUSERSITE": "1",
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         }
     )
     return environment
@@ -117,11 +116,8 @@ def _pytest_command(root: Path, path: Path) -> list[str]:
         "-m",
         "pytest",
         "-q",
-        "--strict-markers",
         "-p",
         "no:cacheprovider",
-        "-o",
-        "addopts=",
         "--",
         relative,
     ]
