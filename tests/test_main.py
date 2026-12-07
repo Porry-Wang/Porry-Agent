@@ -1,4 +1,3 @@
-from porry_agent import journal
 from porry_agent.__main__ import main
 from porry_agent.provider import MockProvider
 
@@ -105,91 +104,10 @@ def test_one_shot_closes_provider(monkeypatch):
     assert closed == [True]
 
 
-def begin_update_transaction(root, state="applying", current=b"new\n"):
-    """在工作区构造一个指定状态的单文件事务。"""
-    path = root / "file.txt"
-    path.write_bytes(b"old\n")
-    transaction_id = journal.begin_transaction(
-        root,
-        [
-            journal.JournalFile(
-                "file.txt", "update", b"old\n", 0o644, b"new\n", 0o644
-            )
-        ],
-    )
-    journal.mark_state(root, transaction_id, state)
-    path.write_bytes(current)
-    return transaction_id
-
-
-def test_startup_clean_workspace_has_no_recovery_output(tmp_path, capsys):
+def test_startup_creates_no_state_directory(tmp_path, capsys):
     assert main(["--model", "mock", "你好"]) == 0
+
     out = capsys.readouterr()
     assert "[恢复]" not in out.out
     assert "[警告]" not in out.err
     assert not (tmp_path / ".porry_agent").exists()
-
-
-def test_startup_rolls_back_interrupted_transaction(tmp_path, capsys):
-    transaction_id = begin_update_transaction(tmp_path)
-
-    assert main(["--model", "mock", "你好"]) == 0
-
-    out = capsys.readouterr()
-    assert "[恢复] 检测到上次中断的文件写入，已回滚 1 个事务。" in out.out
-    assert "[警告]" not in out.err
-    assert (tmp_path / "file.txt").read_bytes() == b"old\n"
-    assert not (
-        tmp_path / journal.TRANSACTION_DIRECTORY / transaction_id
-    ).exists()
-
-
-def test_startup_cleans_committed_transaction(tmp_path, capsys):
-    begin_update_transaction(tmp_path, state="committed")
-
-    assert main(["--model", "mock", "你好"]) == 0
-
-    out = capsys.readouterr()
-    assert "[恢复] 已清理 1 个已完成事务的日志。" in out.out
-    assert (tmp_path / "file.txt").read_bytes() == b"new\n"
-
-
-def test_startup_conflict_warns_but_keeps_session_available(tmp_path, capsys):
-    transaction_id = begin_update_transaction(tmp_path, current=b"external\n")
-
-    assert main(["--model", "mock", "你好"]) == 0
-
-    out = capsys.readouterr()
-    assert f"[警告] 事务 {transaction_id} 与外部修改冲突" in out.err
-    assert "写入工具已暂停" in out.err
-    assert "mock: 你好" in out.out
-    assert (tmp_path / "file.txt").read_bytes() == b"external\n"
-
-
-def test_startup_corrupt_journal_warns_but_starts(tmp_path, capsys):
-    transaction_id = begin_update_transaction(tmp_path)
-    manifest = (
-        tmp_path
-        / journal.TRANSACTION_DIRECTORY
-        / transaction_id
-        / "manifest.json"
-    )
-    manifest.write_text("{not json", encoding="utf-8")
-
-    assert main(["--model", "mock", "你好"]) == 0
-
-    out = capsys.readouterr()
-    assert "[警告] 事务日志异常" in out.err
-    assert "写入工具将被拦截" in out.err
-    assert manifest.exists()
-
-
-def test_startup_locked_journal_warns_but_starts(tmp_path, capsys):
-    begin_update_transaction(tmp_path)
-
-    with journal.journal_lock(tmp_path):
-        assert main(["--model", "mock", "你好"]) == 0
-
-    out = capsys.readouterr()
-    assert "[警告] 事务日志异常" in out.err
-    assert (tmp_path / "file.txt").read_bytes() == b"new\n"

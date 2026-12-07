@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
+import porry_agent.patch as patch_module
 import porry_agent.tools as tools_module
-from porry_agent import journal
 from porry_agent.messages import ToolCall
 from porry_agent.test_runner import TestRunResult as PytestRunResult
 from porry_agent.tools import (
@@ -13,7 +13,6 @@ from porry_agent.tools import (
     ToolSpec,
     build_default_tools,
     make_executor,
-    recover_workspace,
     render_system_prompt,
 )
 
@@ -736,7 +735,7 @@ def test_apply_patch_rejects_external_change_after_read(executor, workspace):
     assert source.read_text(encoding="utf-8") == "hello\nexternal\n"
 
 
-def test_apply_patch_requires_read_for_every_file(executor, workspace):
+def test_apply_patch_allows_files_without_prior_read(executor, workspace):
     (workspace / "b.txt").write_text("before\n", encoding="utf-8")
     call(executor, "read_file", path="a.txt")
     patch = make_patch(
@@ -746,10 +745,9 @@ def test_apply_patch_requires_read_for_every_file(executor, workspace):
 
     out = call(executor, "apply_patch", patch=patch)
 
-    assert "[工具错误 stale_read]" in out
-    assert "b.txt" in out
-    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nworld\n"
-    assert (workspace / "b.txt").read_text(encoding="utf-8") == "before\n"
+    assert "[工具错误" not in out
+    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nthere\n"
+    assert (workspace / "b.txt").read_text(encoding="utf-8") == "start\n"
 
 
 def test_apply_patch_maps_no_match(executor):
@@ -894,13 +892,13 @@ def test_apply_patch_tool_renders_mixed_operations(executor, workspace):
     assert (workspace / "new.txt").read_text(encoding="utf-8") == "new\n"
 
 
-def test_apply_patch_tool_delete_requires_prior_read(executor, workspace):
+def test_apply_patch_tool_delete_without_prior_read(executor, workspace):
     patch = "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch"
 
     out = call(executor, "apply_patch", patch=patch)
 
-    assert "[工具错误 stale_read]" in out
-    assert (workspace / "a.txt").exists()
+    assert "[工具错误" not in out
+    assert not (workspace / "a.txt").exists()
 
 
 def test_search_tool_requires_query(workspace):
@@ -998,138 +996,7 @@ def test_system_prompt_defines_capability_contract(workspace):
     assert "持久记忆" not in prompt
 
 
-def begin_interrupted_update(root, name="other.txt", old=b"old\n", new=b"new\n"):
-    """构造一个 applying 状态且已写入新值的遗留事务。"""
-    path = root / name
-    path.write_bytes(old)
-    transaction_id = journal.begin_transaction(
-        root,
-        [journal.JournalFile(name, "update", old, 0o644, new, 0o644)],
-    )
-    journal.mark_state(root, transaction_id, "applying")
-    path.write_bytes(new)
-    return transaction_id
-
-
-def test_recover_workspace_clean_keeps_workspace_untouched(tmp_path):
-    report = recover_workspace(tmp_path)
-
-    assert report == journal.RecoveryReport()
-    assert not (tmp_path / ".porry_agent").exists()
-
-
-def test_recover_workspace_rolls_back_interrupted_transaction(workspace):
-    transaction_id = begin_interrupted_update(workspace)
-
-    report = recover_workspace(workspace)
-
-    assert report.rolled_back == (transaction_id,)
-    assert (workspace / "other.txt").read_bytes() == b"old\n"
-
-
-def test_recover_workspace_reports_lock_without_raising(workspace):
-    begin_interrupted_update(workspace)
-
-    with journal.journal_lock(workspace):
-        report = recover_workspace(workspace)
-
-    assert report.errors
-    assert report.blocked is True
-    assert (workspace / "other.txt").read_bytes() == b"new\n"
-
-
-def test_recover_workspace_reports_corrupt_manifest(workspace):
-    transaction_id = begin_interrupted_update(workspace)
-    manifest = (
-        workspace
-        / journal.TRANSACTION_DIRECTORY
-        / transaction_id
-        / "manifest.json"
-    )
-    manifest.write_text("{not json", encoding="utf-8")
-
-    report = recover_workspace(workspace)
-
-    assert report.errors
-    assert report.blocked is True
-    assert manifest.exists()
-
-
-def test_recover_workspace_reports_malformed_entry_without_raising(workspace):
-    transaction_id = begin_interrupted_update(workspace)
-    manifest = (
-        workspace
-        / journal.TRANSACTION_DIRECTORY
-        / transaction_id
-        / "manifest.json"
-    )
-    data = json.loads(manifest.read_text(encoding="utf-8"))
-    data["entries"] = [123]
-    manifest.write_text(json.dumps(data), encoding="utf-8")
-
-    report = recover_workspace(workspace)
-
-    assert report.errors
-    assert report.blocked is True
-    assert manifest.exists()
-
-
-def test_edit_file_blocked_by_conflict_but_reads_still_work(executor, workspace):
-    other = workspace / "other.txt"
-    other.write_bytes(b"old\n")
-    transaction_id = journal.begin_transaction(
-        workspace,
-        [
-            journal.JournalFile(
-                "other.txt", "update", b"old\n", 0o644, b"new\n", 0o644
-            )
-        ],
-    )
-    journal.mark_state(workspace, transaction_id, "applying")
-    other.write_bytes(b"external\n")
-    recover_workspace(workspace)
-    call(executor, "read_file", path="a.txt")
-
-    out = call(
-        executor, "edit_file", path="a.txt", old_string="world", new_string="there"
-    )
-
-    assert "[工具错误 needs_attention]" in out
-    assert transaction_id in out
-    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nworld\n"
-    assert call(executor, "read_file", path="a.txt") == "hello\nworld\n"
-    assert other.read_bytes() == b"external\n"
-
-
-def test_apply_patch_blocked_by_conflict_transaction(executor, workspace):
-    begin_interrupted_update(workspace)
-    (workspace / "other.txt").write_bytes(b"external\n")
-    recover_workspace(workspace)
-    call(executor, "read_file", path="a.txt")
-
-    out = call(executor, "apply_patch", patch=make_patch(("a.txt", [["-world", "+x"]])))
-
-    assert "[工具错误 needs_attention]" in out
-    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nworld\n"
-
-
-def test_edit_file_recovers_interrupted_transaction_before_write(executor, workspace):
-    transaction_id = begin_interrupted_update(workspace)
-    call(executor, "read_file", path="a.txt")
-
-    out = call(
-        executor, "edit_file", path="a.txt", old_string="world", new_string="there"
-    )
-
-    assert "已编辑" in out
-    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nthere\n"
-    assert (workspace / "other.txt").read_bytes() == b"old\n"
-    assert not (
-        workspace / journal.TRANSACTION_DIRECTORY / transaction_id
-    ).exists()
-
-
-def test_edit_file_without_journal_keeps_workspace_clean(executor, workspace):
+def test_edit_file_creates_no_state_directory(executor, workspace):
     call(executor, "read_file", path="a.txt")
 
     call(executor, "edit_file", path="a.txt", old_string="world", new_string="there")
@@ -1137,44 +1004,132 @@ def test_edit_file_without_journal_keeps_workspace_clean(executor, workspace):
     assert not (workspace / ".porry_agent").exists()
 
 
-def test_edit_file_blocked_by_corrupt_journal(executor, workspace):
-    transaction_id = begin_interrupted_update(workspace)
-    manifest = (
-        workspace
-        / journal.TRANSACTION_DIRECTORY
-        / transaction_id
-        / "manifest.json"
+def test_apply_patch_failure_receipt_reports_partial_commit(
+    executor, workspace, monkeypatch
+):
+    for name in ("b.txt", "c.txt", "d.txt"):
+        (workspace / name).write_text("old\n", encoding="utf-8")
+    for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
+        call(executor, "read_file", path=name)
+    original_write = patch_module.atomic_write
+
+    def fail_third(path: Path, text: str, *, mode: int | None = None) -> None:
+        if path.name == "c.txt":
+            raise OSError("disk full")
+        original_write(path, text, mode=mode)
+
+    monkeypatch.setattr(patch_module, "atomic_write", fail_third)
+    out = call(
+        executor,
+        "apply_patch",
+        patch=make_patch(
+            ("a.txt", [["-world", "+there"]]),
+            ("b.txt", [["-old", "+new"]]),
+            ("c.txt", [["-old", "+new"]]),
+            ("d.txt", [["-old", "+new"]]),
+        ),
     )
-    manifest.write_text("{not json", encoding="utf-8")
+
+    assert out.startswith("[工具错误 io_error]")
+    assert "补丁应用失败，已停止后续修改。" in out
+    assert "已成功修改：\n- a.txt\n- b.txt" in out
+    assert "失败文件：\n- c.txt" in out
+    assert "状态不确定：\n- c.txt" in out
+    assert "尚未尝试：\n- d.txt" in out
+    assert "disk full" in out
+    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nthere\n"
+    assert (workspace / "b.txt").read_text(encoding="utf-8") == "new\n"
+    assert (workspace / "c.txt").read_text(encoding="utf-8") == "old\n"
+    assert (workspace / "d.txt").read_text(encoding="utf-8") == "old\n"
+
+
+def test_apply_patch_failure_receipt_is_not_truncated(
+    executor, workspace, monkeypatch
+):
+    pending = tuple(f"pending_{index:02d}_{'x' * 80}.txt" for index in range(50))
+
+    def fail_patch(root, read_ledger, patch_text):
+        raise patch_module.PatchError(
+            "io_error",
+            "补丁应用失败，已停止后续修改。",
+            applied=("a.txt",),
+            failed="b.txt",
+            pending=pending,
+        )
+
+    monkeypatch.setattr(tools_module, "apply_workspace_patch", fail_patch)
+
+    out = call(executor, "apply_patch", patch="*** Begin Patch\n*** End Patch")
+
+    assert "[truncated]" not in out
+    assert "尚未尝试：" in out
+    assert pending[-1] in out
+
+
+def test_apply_patch_failure_invalidates_ledger_for_touched_paths(
+    executor, workspace, monkeypatch
+):
+    for name in ("b.txt", "c.txt", "d.txt"):
+        (workspace / name).write_text("old\n", encoding="utf-8")
+    for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
+        call(executor, "read_file", path=name)
+    original_write = patch_module.atomic_write
+
+    def fail_third(path: Path, text: str, *, mode: int | None = None) -> None:
+        if path.name == "c.txt":
+            raise OSError("disk full")
+        original_write(path, text, mode=mode)
+
+    monkeypatch.setattr(patch_module, "atomic_write", fail_third)
+    call(
+        executor,
+        "apply_patch",
+        patch=make_patch(
+            ("a.txt", [["-world", "+there"]]),
+            ("b.txt", [["-old", "+new"]]),
+            ("c.txt", [["-old", "+new"]]),
+            ("d.txt", [["-old", "+new"]]),
+        ),
+    )
+
+    touched = call(
+        executor, "edit_file", path="b.txt", old_string="new", new_string="x"
+    )
+    uncertain = call(
+        executor, "edit_file", path="c.txt", old_string="old", new_string="x"
+    )
+    untouched = call(
+        executor, "edit_file", path="d.txt", old_string="old", new_string="x"
+    )
+
+    assert "[工具错误 stale_read]" in touched
+    assert "[工具错误 stale_read]" in uncertain
+    assert "已编辑 d.txt" in untouched
+
+
+def test_apply_patch_preflight_failure_keeps_ledger(executor, workspace):
     call(executor, "read_file", path="a.txt")
+    (workspace / "b.txt").write_text("old\n", encoding="utf-8")
 
     out = call(
+        executor,
+        "apply_patch",
+        patch=make_patch(
+            ("a.txt", [["-world", "+there"]]),
+            ("b.txt", [["-missing", "+new"]]),
+        ),
+    )
+    edited = call(
         executor, "edit_file", path="a.txt", old_string="world", new_string="there"
     )
 
-    assert "[工具错误 journal_corrupt]" in out
-    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nworld\n"
-
-
-def test_edit_file_blocked_when_journal_locked(executor, workspace):
-    begin_interrupted_update(workspace)
-    call(executor, "read_file", path="a.txt")
-
-    with journal.journal_lock(workspace):
-        out = call(
-            executor,
-            "edit_file",
-            path="a.txt",
-            old_string="world",
-            new_string="there",
-        )
-
-    assert "[工具错误 journal_locked]" in out
-    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nworld\n"
+    assert "[工具错误 no_match]" in out
+    assert "补丁应用失败" not in out
+    assert "已编辑 a.txt" in edited
 
 
 def test_recursive_tools_skip_agent_state_directory(executor, workspace):
-    state = workspace / ".porry_agent" / "journal" / "transactions" / "tx"
+    state = workspace / ".porry_agent" / "state"
     state.mkdir(parents=True)
     (state / "manifest.json").write_text('{"note": "needle"}', encoding="utf-8")
     (workspace / "keep.txt").write_text("needle\n", encoding="utf-8")

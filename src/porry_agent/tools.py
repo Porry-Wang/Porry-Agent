@@ -13,7 +13,6 @@ from typing import TypeVar
 
 from pydantic import BaseModel
 
-from porry_agent import journal
 from porry_agent.file_state import ReadLedger
 from porry_agent.messages import ToolCall
 from porry_agent.patch import (
@@ -66,10 +65,18 @@ class ToolResult(BaseModel):
 class ToolError(Exception):
     """工具内部主动抛出的错误，带错误分类与可重试标记。"""
 
-    def __init__(self, error_type: str, message: str, *, retryable: bool = False):
+    def __init__(
+        self,
+        error_type: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        truncatable: bool = True,
+    ):
         super().__init__(message)
         self.error_type = error_type
         self.retryable = retryable
+        self.truncatable = truncatable
 
 
 class ToolSpec(BaseModel):
@@ -363,39 +370,27 @@ def _format_search_matches(
     return content
 
 
-def recover_workspace(workspace_root: Path) -> journal.RecoveryReport:
-    """启动时恢复遗留事务；锁占用或日志损坏不抛出，记入 errors 供入口提示。"""
-    root = workspace_root.resolve()
-    if not (root / journal.TRANSACTION_DIRECTORY).exists():
-        return journal.RecoveryReport()
-    try:
-        return journal.recover_journal(root)
-    except (journal.JournalError, OSError) as exc:
-        return journal.RecoveryReport(errors=(str(exc),))
+def _render_patch_receipt(exc: PatchError) -> str:
+    """把部分提交回执渲染成工具层错误文本；预检阶段失败不附带回执。"""
 
+    if exc.failed is None and not (exc.applied or exc.uncertain or exc.pending):
+        return str(exc) # 这次失败没有产生任何实际写入
 
-def _ensure_writable(root: Path) -> None:
-    """写入前恢复遗留事务；存在冲突、损坏或锁占用时拦截写入。"""
-    if not (root / journal.TRANSACTION_DIRECTORY).exists():
-        return
-    try:
-        report = journal.recover_journal(root)
-    except journal.JournalError as exc:
-        raise ToolError(exc.error_type, str(exc), retryable=exc.retryable) from exc
-    except OSError as exc:
-        raise ToolError("io_error", f"事务日志失败：{exc}", retryable=True) from exc
-    if report.needs_attention:
-        raise ToolError(
-            "needs_attention",
-            "存在与外部修改冲突的未完成事务，写入已暂停；"
-            f"请人工处理：{', '.join(report.needs_attention)}。",
-        )
-    if report.errors:
-        raise ToolError(
-            "journal_corrupt",
-            "事务日志损坏，写入已暂停：" + "；".join(report.errors),
-            retryable=True,
-        )
+    # 定义回执的四个分区
+    sections = (
+        ("已成功修改", exc.applied),
+        ("失败文件", (exc.failed,) if exc.failed else ()),
+        ("状态不确定", exc.uncertain),
+        ("尚未尝试", exc.pending),
+    )
+    lines = [str(exc)]
+    for title, paths in sections:
+        lines.append(f"{title}：")
+        if paths:
+            lines.extend(f"- {path}" for path in paths)
+        else:
+            lines.append("（无）")
+    return "\n".join(lines)
 
 
 def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
@@ -598,7 +593,6 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
             raise ToolError("invalid_args", "需要非空 old_string 与字符串 new_string。")
         if not read_ledger.contains(path):
             raise ToolError("stale_read", "先 read_file 再编辑。")
-        _ensure_writable(root)
         if not path.is_file():
             raise ToolError("not_found", f"文件不存在：{path.relative_to(root)}")
         try:
@@ -665,13 +659,21 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
         )
 
     def apply_patch(args: dict) -> ToolResult:
-        """应用多文件补丁，并把补丁层异常映射为工具层错误。"""
+        """应用多文件补丁；失败即停，失效已改动路径并回执部分提交。"""
         patch_text = _required_text(args, "patch")
         try:
             applied = apply_workspace_patch(root, read_ledger, patch_text)
         except PatchError as exc:
+            touched = [
+                (root / name).resolve() for name in (*exc.applied, *exc.uncertain)
+            ]
+            if touched:
+                read_ledger.invalidate(*touched)
             raise ToolError(
-                exc.error_type, str(exc), retryable=exc.retryable
+                exc.error_type,
+                _render_patch_receipt(exc),
+                retryable=exc.retryable,
+                truncatable=False,
             ) from exc
         touched_paths: list[Path] = []
         for item in applied:
@@ -896,8 +898,9 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
             "*** Update File: 路径 修改；Update File 可用 *** Move to: 路径 重命名；"
             "Update File 区段可含多个 @@ hunk，hunk 行以空格、+ 或 - 开头；"
             "Add File 内容行以 + 开头，目标必须不存在，缺失的父目录会自动创建；"
-            "修改、删除和移动源文件必须先 read_file，hunk 按顺序唯一匹配；"
-            "整批预检后写入，失败时回滚；新旧内容总字节数超过预算时整批拒绝，请拆分补丁；"
+            "hunk 按顺序唯一匹配；已 read_file 的文件会校验读取后的版本；"
+            "整批预检后逐个文件原子写入，失败即停并报告部分提交，不自动回滚；"
+            "新旧内容总字节数超过预算时整批拒绝，请拆分补丁；"
             "会修改文件，只能在用户明确要求修改文件时调用",
             parameters={
                 "type": "object",
@@ -951,9 +954,11 @@ def make_executor(tools: dict[str, ToolSpec]) -> Callable[[ToolCall], str]:
                 raise ValueError("参数必须是 JSON 对象")
         except (json.JSONDecodeError, ValueError) as exc:
             return f"[工具错误 invalid_args] 参数解析失败：{exc}"
+        truncatable = True
         try:
             result = spec.handler(args)
         except ToolError as exc:
+            truncatable = exc.truncatable
             result = ToolResult(
                 ok=False,
                 content=str(exc),
@@ -967,7 +972,7 @@ def make_executor(tools: dict[str, ToolSpec]) -> Callable[[ToolCall], str]:
         if result.ok:
             return result.content
         content = result.content
-        if len(content) > MAX_TOOL_ERROR_CHARACTERS:
+        if truncatable and len(content) > MAX_TOOL_ERROR_CHARACTERS:
             content = (
                 content[:MAX_TOOL_ERROR_CHARACTERS]
                 + f"\n[truncated] 错误信息超过 {MAX_TOOL_ERROR_CHARACTERS} 字符，"

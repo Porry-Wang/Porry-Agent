@@ -1,12 +1,20 @@
 import os
+import stat
 from pathlib import Path
 
 import pytest
 
+import porry_agent.atomic_write as atomic_write_module
 import porry_agent.patch as patch_module
-from porry_agent import journal
+from porry_agent.atomic_write import TEMP_FILE_PREFIX, AtomicWriteError
 from porry_agent.file_state import ReadLedger
 from porry_agent.patch import PatchError, apply_patch, parse_patch
+
+
+def leftover_temporaries(root: Path) -> list[Path]:
+    return sorted(
+        item for item in root.rglob("*") if item.name.startswith(TEMP_FILE_PREFIX)
+    )
 
 
 def make_patch(*sections: tuple[str, list[str]]) -> str:
@@ -64,6 +72,34 @@ def test_parse_patch_preserves_hunks_and_paths():
         "    account_id: int",
     )
     assert files[1].hunks[0].new_lines == ("from .domain import Account",)
+
+
+def test_parse_patch_preserves_unicode_line_separators():
+    content = "first\u2028second\u0085third\u2029fourth"
+    patch = (
+        f"*** Begin Patch\n*** Add File: unicode.txt\n+{content}\n*** End Patch"
+    )
+    files = parse_patch(patch)
+
+    assert files[0].added_lines == (content,)
+
+
+def test_apply_patch_accepts_crlf_protocol_newlines(tmp_path):
+    target = tmp_path / "a.txt"
+    target.write_text("old\n", encoding="utf-8")
+    patch = (
+        "*** Begin Patch\r\n"
+        "*** Update File: a.txt\r\n"
+        "@@\r\n"
+        "-old\r\n"
+        "+new\r\n"
+        "*** End Patch"
+    )
+
+    applied = apply_patch(tmp_path, read_ledger(tmp_path, "a.txt"), patch)
+
+    assert applied[0].path == "a.txt"
+    assert target.read_text(encoding="utf-8") == "new\n"
 
 
 def test_apply_patch_updates_multiple_files_and_hunks(tmp_path):
@@ -127,7 +163,7 @@ def test_apply_patch_updates_multiple_files_and_hunks(tmp_path):
     )
 
 
-def test_apply_patch_requires_read_for_every_file(tmp_path):
+def test_apply_patch_allows_files_without_prior_read(tmp_path):
     first = tmp_path / "first.py"
     second = tmp_path / "second.py"
     first.write_text("old\n", encoding="utf-8")
@@ -137,13 +173,11 @@ def test_apply_patch_requires_read_for_every_file(tmp_path):
         ("second.py", [["-old", "+new"]]),
     )
 
-    error = assert_error(
-        "stale_read", apply_patch, tmp_path, read_ledger(tmp_path, "first.py"), patch
-    )
+    applied = apply_patch(tmp_path, read_ledger(tmp_path, "first.py"), patch)
 
-    assert "second.py" in str(error)
-    assert first.read_text(encoding="utf-8") == "old\n"
-    assert second.read_text(encoding="utf-8") == "old\n"
+    assert [item.path for item in applied] == ["first.py", "second.py"]
+    assert first.read_text(encoding="utf-8") == "new\n"
+    assert second.read_text(encoding="utf-8") == "new\n"
 
 
 def test_apply_patch_rejects_source_changed_after_read(tmp_path):
@@ -163,7 +197,7 @@ def test_apply_patch_rejects_source_changed_after_read(tmp_path):
     assert "second.py" in str(error)
     assert first.read_text(encoding="utf-8") == "first old\n"
     assert second.read_text(encoding="utf-8") == "second external\n"
-    assert not (tmp_path / journal.TRANSACTION_DIRECTORY).exists()
+    assert not (tmp_path / ".porry_agent").exists()
 
 
 def test_apply_patch_ignores_mtime_when_content_is_unchanged(tmp_path):
@@ -196,7 +230,7 @@ def test_patch_content_budget_allows_exact_boundary(tmp_path, monkeypatch):
     assert source.read_text(encoding="utf-8") == "new\n"
 
 
-def test_patch_content_budget_rejects_before_journal_or_write(tmp_path, monkeypatch):
+def test_patch_content_budget_rejects_before_any_write(tmp_path, monkeypatch):
     source = tmp_path / "file.py"
     source.write_text("old\n", encoding="utf-8")
     monkeypatch.setattr(patch_module, "MAX_PATCH_CONTENT_BYTES", 7)
@@ -211,7 +245,7 @@ def test_patch_content_budget_rejects_before_journal_or_write(tmp_path, monkeypa
 
     assert "整批补丁新旧内容总字节数" in str(error)
     assert source.read_text(encoding="utf-8") == "old\n"
-    assert not (tmp_path / journal.TRANSACTION_DIRECTORY).exists()
+    assert not (tmp_path / ".porry_agent").exists()
 
 
 def test_patch_content_budget_accumulates_across_files(tmp_path, monkeypatch):
@@ -236,7 +270,7 @@ def test_patch_content_budget_accumulates_across_files(tmp_path, monkeypatch):
     assert "上限 15" in str(error)
     assert first.read_text(encoding="utf-8") == "old\n"
     assert second.read_text(encoding="utf-8") == "old\n"
-    assert not (tmp_path / journal.TRANSACTION_DIRECTORY).exists()
+    assert not (tmp_path / ".porry_agent").exists()
 
 
 def test_add_content_budget_counts_new_bytes(tmp_path, monkeypatch):
@@ -251,7 +285,7 @@ def test_add_content_budget_counts_new_bytes(tmp_path, monkeypatch):
     )
 
     assert not (tmp_path / "new.py").exists()
-    assert not (tmp_path / journal.TRANSACTION_DIRECTORY).exists()
+    assert not (tmp_path / ".porry_agent").exists()
 
 
 def test_delete_content_budget_counts_old_bytes(tmp_path, monkeypatch):
@@ -588,7 +622,7 @@ def test_resolved_path_aliases_are_rejected_before_writing(tmp_path):
     assert source.read_text(encoding="utf-8") == "old\n"
 
 
-def test_write_failure_rolls_back_previous_file(tmp_path, monkeypatch):
+def test_write_failure_keeps_earlier_files_modified(tmp_path, monkeypatch):
     first = tmp_path / "first.py"
     second = tmp_path / "second.py"
     first.write_text("first old\n", encoding="utf-8")
@@ -596,7 +630,7 @@ def test_write_failure_rolls_back_previous_file(tmp_path, monkeypatch):
     original_write = patch_module.atomic_write
 
     def fail_second(path: Path, text: str, *, mode: int | None = None) -> None:
-        if path == second and text == "second new\n":
+        if path == second:
             raise OSError("disk full")
         original_write(path, text, mode=mode)
 
@@ -614,25 +648,116 @@ def test_write_failure_rolls_back_previous_file(tmp_path, monkeypatch):
 
     assert error.retryable is True
     assert "disk full" in str(error)
-    assert first.read_text(encoding="utf-8") == "first old\n"
+    assert error.applied == ("first.py",)
+    assert error.failed == "second.py"
+    assert error.uncertain == ("second.py",)
+    assert error.pending == ()
+    assert first.read_text(encoding="utf-8") == "first new\n"
     assert second.read_text(encoding="utf-8") == "second old\n"
 
 
-def test_post_write_verification_conflict_preserves_content(tmp_path, monkeypatch):
+def test_failure_stops_before_later_files(tmp_path, monkeypatch):
+    names = ["a.py", "b.py", "c.py", "d.py"]
+    for name in names:
+        (tmp_path / name).write_text("old\n", encoding="utf-8")
+    original_write = patch_module.atomic_write
+    attempted: list[str] = []
+
+    def fail_third(path: Path, text: str, *, mode: int | None = None) -> None:
+        attempted.append(path.name)
+        if path.name == "c.py":
+            raise OSError("disk full")
+        original_write(path, text, mode=mode)
+
+    monkeypatch.setattr(patch_module, "atomic_write", fail_third)
+    error = assert_error(
+        "io_error",
+        apply_patch,
+        tmp_path,
+        read_ledger(tmp_path, *names),
+        make_patch(*[(name, [["-old", "+new"]]) for name in names]),
+    )
+
+    assert attempted == ["a.py", "b.py", "c.py"]
+    assert error.applied == ("a.py", "b.py")
+    assert error.failed == "c.py"
+    assert error.pending == ("d.py",)
+    assert (tmp_path / "d.py").read_text(encoding="utf-8") == "old\n"
+
+
+def test_temporary_stage_failure_reports_file_as_unmodified(tmp_path, monkeypatch):
+    first = tmp_path / "first.py"
+    second = tmp_path / "second.py"
+    first.write_text("first old\n", encoding="utf-8")
+    second.write_text("second old\n", encoding="utf-8")
+    original_write = patch_module.atomic_write
+
+    def fail_second_temp(path: Path, text: str, *, mode: int | None = None) -> None:
+        if path == second:
+            raise AtomicWriteError(
+                "写入临时文件失败：disk full", target_untouched=True
+            )
+        original_write(path, text, mode=mode)
+
+    monkeypatch.setattr(patch_module, "atomic_write", fail_second_temp)
+    error = assert_error(
+        "io_error",
+        apply_patch,
+        tmp_path,
+        read_ledger(tmp_path, "first.py", "second.py"),
+        make_patch(
+            ("first.py", [["-first old", "+first new"]]),
+            ("second.py", [["-second old", "+second new"]]),
+        ),
+    )
+
+    assert error.applied == ("first.py",)
+    assert error.failed == "second.py"
+    assert error.uncertain == ()
+    assert second.read_text(encoding="utf-8") == "second old\n"
+
+
+def test_replace_stage_failure_reports_file_as_uncertain(tmp_path, monkeypatch):
+    first = tmp_path / "first.py"
+    second = tmp_path / "second.py"
+    first.write_text("first old\n", encoding="utf-8")
+    second.write_text("second old\n", encoding="utf-8")
+    real_replace = os.replace
+
+    def fail_second_replace(source, destination):
+        if Path(destination) == second:
+            raise OSError("replace failed")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(atomic_write_module.os, "replace", fail_second_replace)
+    error = assert_error(
+        "io_error",
+        apply_patch,
+        tmp_path,
+        read_ledger(tmp_path, "first.py", "second.py"),
+        make_patch(
+            ("first.py", [["-first old", "+first new"]]),
+            ("second.py", [["-second old", "+second new"]]),
+        ),
+    )
+
+    assert error.applied == ("first.py",)
+    assert error.failed == "second.py"
+    assert error.uncertain == ("second.py",)
+    assert first.read_text(encoding="utf-8") == "first new\n"
+    assert second.read_text(encoding="utf-8") == "second old\n"
+    assert leftover_temporaries(tmp_path) == []
+
+
+def test_post_write_verification_failure_reports_uncertain(tmp_path, monkeypatch):
     source = tmp_path / "file.py"
     source.write_text("old\n", encoding="utf-8")
     original_write = patch_module.atomic_write
-    calls = 0
 
-    def corrupt_first_write(path: Path, text: str, *, mode: int | None = None) -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            original_write(path, text + "corrupt", mode=mode)
-        else:
-            original_write(path, text, mode=mode)
+    def corrupt_write(path: Path, text: str, *, mode: int | None = None) -> None:
+        original_write(path, text + "corrupt", mode=mode)
 
-    monkeypatch.setattr(patch_module, "atomic_write", corrupt_first_write)
+    monkeypatch.setattr(patch_module, "atomic_write", corrupt_write)
     error = assert_error(
         "io_error",
         apply_patch,
@@ -642,12 +767,41 @@ def test_post_write_verification_conflict_preserves_content(tmp_path, monkeypatc
     )
 
     assert error.retryable is True
+    assert error.applied == ()
+    assert error.failed == "file.py"
+    assert error.uncertain == ("file.py",)
+    assert error.pending == ()
     assert source.read_text(encoding="utf-8") == "new\ncorrupt"
-    assert calls == 1
-    assert journal.recover_journal(tmp_path).needs_attention
 
 
-def test_file_changed_after_preflight_preserves_conflict(tmp_path, monkeypatch):
+def test_post_write_verification_decode_failure_reports_uncertain(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "file.py"
+    source.write_text("old\n", encoding="utf-8")
+    original_write = patch_module.atomic_write
+
+    def corrupt_encoding(path: Path, text: str, *, mode: int | None = None) -> None:
+        original_write(path, text, mode=mode)
+        path.write_bytes(b"\xff")
+
+    monkeypatch.setattr(patch_module, "atomic_write", corrupt_encoding)
+    error = assert_error(
+        "io_error",
+        apply_patch,
+        tmp_path,
+        read_ledger(tmp_path, "file.py"),
+        make_patch(("file.py", [["-old", "+new"]])),
+    )
+
+    assert error.applied == ()
+    assert error.failed == "file.py"
+    assert error.uncertain == ("file.py",)
+    assert error.pending == ()
+    assert source.read_bytes() == b"\xff"
+
+
+def test_source_changed_after_preflight_stops_without_rollback(tmp_path, monkeypatch):
     first = tmp_path / "first.py"
     second = tmp_path / "second.py"
     first.write_text("first old\n", encoding="utf-8")
@@ -663,7 +817,7 @@ def test_file_changed_after_preflight_preserves_conflict(tmp_path, monkeypatch):
 
     monkeypatch.setattr(patch_module, "atomic_write", change_second_before_its_turn)
     error = assert_error(
-        "io_error",
+        "stale_read",
         apply_patch,
         tmp_path,
         read_ledger(tmp_path, "first.py", "second.py"),
@@ -673,10 +827,35 @@ def test_file_changed_after_preflight_preserves_conflict(tmp_path, monkeypatch):
         ),
     )
 
-    assert "回滚未完成" in str(error)
+    assert error.applied == ("first.py",)
+    assert error.failed == "second.py"
+    assert error.uncertain == ()
     assert first.read_text(encoding="utf-8") == "first new\n"
     assert second.read_text(encoding="utf-8") == "external change\n"
-    assert journal.recover_journal(tmp_path).needs_attention
+
+
+def test_preflight_failure_reports_no_partial_commit(tmp_path):
+    first = tmp_path / "first.py"
+    second = tmp_path / "second.py"
+    first.write_text("old\n", encoding="utf-8")
+    second.write_text("different\n", encoding="utf-8")
+
+    error = assert_error(
+        "no_match",
+        apply_patch,
+        tmp_path,
+        read_ledger(tmp_path, "first.py", "second.py"),
+        make_patch(
+            ("first.py", [["-old", "+new"]]),
+            ("second.py", [["-missing", "+new"]]),
+        ),
+    )
+
+    assert error.applied == ()
+    assert error.failed is None
+    assert error.uncertain == ()
+    assert error.pending == ()
+    assert first.read_text(encoding="utf-8") == "old\n"
 
 
 def test_file_permissions_are_preserved(tmp_path, assert_mode):
@@ -806,18 +985,14 @@ def test_delete_file_removes_after_prior_read(tmp_path):
     assert not source.exists()
 
 
-def test_delete_file_requires_prior_read(tmp_path):
+def test_delete_file_without_prior_read(tmp_path):
     source = tmp_path / "old.py"
     source.write_text("old\n", encoding="utf-8")
 
-    assert_error(
-        "stale_read",
-        apply_patch,
-        tmp_path,
-        ReadLedger(),
-        make_delete("old.py"),
-    )
-    assert source.read_text(encoding="utf-8") == "old\n"
+    applied = apply_patch(tmp_path, ReadLedger(), make_delete("old.py"))
+
+    assert [item.path for item in applied] == ["old.py"]
+    assert not source.exists()
 
 
 def test_delete_missing_file_is_rejected(tmp_path):
@@ -865,19 +1040,15 @@ def test_move_can_update_content(tmp_path):
     assert (tmp_path / "target.py").read_text(encoding="utf-8") == "new\n"
 
 
-def test_move_requires_prior_read(tmp_path):
+def test_move_without_prior_read(tmp_path):
     source = tmp_path / "source.py"
     source.write_text("old\n", encoding="utf-8")
 
-    assert_error(
-        "stale_read",
-        apply_patch,
-        tmp_path,
-        ReadLedger(),
-        make_move("source.py", "target.py"),
-    )
-    assert source.exists()
-    assert not (tmp_path / "target.py").exists()
+    applied = apply_patch(tmp_path, ReadLedger(), make_move("source.py", "target.py"))
+
+    assert [item.path for item in applied] == ["source.py"]
+    assert not source.exists()
+    assert (tmp_path / "target.py").read_text(encoding="utf-8") == "old\n"
 
 
 def test_move_rejects_existing_target(tmp_path):
@@ -988,7 +1159,9 @@ def test_resolved_add_and_move_target_aliases_are_rejected(tmp_path):
     assert not (tmp_path / "target.py").exists()
 
 
-def test_mixed_patch_rolls_back_when_move_write_fails(tmp_path, monkeypatch):
+def test_mixed_patch_reports_partial_commit_when_move_write_fails(
+    tmp_path, monkeypatch
+):
     updated = tmp_path / "updated.py"
     added = tmp_path / "added.py"
     deleted = tmp_path / "deleted.py"
@@ -1016,7 +1189,7 @@ def test_mixed_patch_rolls_back_when_move_write_fails(tmp_path, monkeypatch):
     original_write = patch_module.atomic_write
 
     def fail_move_target(path: Path, text: str, *, mode: int | None = None) -> None:
-        if path == move_target and text == "moved new\n":
+        if path == move_target:
             raise OSError("disk full")
         original_write(path, text, mode=mode)
 
@@ -1030,14 +1203,18 @@ def test_mixed_patch_rolls_back_when_move_write_fails(tmp_path, monkeypatch):
     )
 
     assert error.retryable is True
-    assert updated.read_text(encoding="utf-8") == "updated old\n"
-    assert not added.exists()
-    assert deleted.read_text(encoding="utf-8") == "deleted old\n"
+    assert error.applied == ("updated.py", "added.py", "deleted.py")
+    assert error.failed == "moved.py"
+    assert error.uncertain == ("move_target.py",)
+    assert error.pending == ()
+    assert updated.read_text(encoding="utf-8") == "updated new\n"
+    assert added.read_text(encoding="utf-8") == "added new\n"
+    assert not deleted.exists()
     assert moved.read_text(encoding="utf-8") == "moved old\n"
     assert not move_target.exists()
 
 
-def test_move_source_unlink_failure_rolls_back_target(tmp_path, monkeypatch):
+def test_move_source_unlink_failure_reports_partial_completion(tmp_path, monkeypatch):
     source = tmp_path / "source.py"
     target = tmp_path / "target.py"
     source.write_text("old\n", encoding="utf-8")
@@ -1058,8 +1235,11 @@ def test_move_source_unlink_failure_rolls_back_target(tmp_path, monkeypatch):
     )
 
     assert error.retryable is True
+    assert error.applied == ("target.py",)
+    assert error.failed == "source.py"
+    assert error.uncertain == ("source.py",)
     assert source.read_text(encoding="utf-8") == "old\n"
-    assert not target.exists()
+    assert target.read_text(encoding="utf-8") == "old\n"
 
 
 def test_unlink_succeeds_when_directory_fsync_fails(tmp_path, monkeypatch, caplog):
@@ -1068,11 +1248,11 @@ def test_unlink_succeeds_when_directory_fsync_fails(tmp_path, monkeypatch, caplo
     real_fsync = os.fsync
 
     def fail_directory_fsync(descriptor):
-        if journal.stat.S_ISDIR(os.fstat(descriptor).st_mode):
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
             raise OSError("directory fsync failed")
         return real_fsync(descriptor)
 
-    monkeypatch.setattr(journal.os, "fsync", fail_directory_fsync)
+    monkeypatch.setattr(atomic_write_module.os, "fsync", fail_directory_fsync)
 
     patch_module._unlink_file(path)
 
@@ -1080,59 +1260,7 @@ def test_unlink_succeeds_when_directory_fsync_fails(tmp_path, monkeypatch, caplo
     assert "目录同步失败" in caplog.text
 
 
-def test_add_post_write_verification_conflict_preserves_file(tmp_path, monkeypatch):
-    target = tmp_path / "new.py"
-    original_write = patch_module.atomic_write
-
-    def corrupt_add(path: Path, text: str, *, mode: int | None = None) -> None:
-        if path == target:
-            original_write(path, text + "corrupt", mode=mode)
-        else:
-            original_write(path, text, mode=mode)
-
-    monkeypatch.setattr(patch_module, "atomic_write", corrupt_add)
-    error = assert_error(
-        "io_error", apply_patch, tmp_path, ReadLedger(), make_add("new.py", "+new")
-    )
-
-    assert error.retryable is True
-    assert target.read_text(encoding="utf-8") == "new\ncorrupt"
-    assert journal.recover_journal(tmp_path).needs_attention
-
-
-def test_update_rollback_preserves_external_change(tmp_path, monkeypatch):
-    first = tmp_path / "first.py"
-    second = tmp_path / "second.py"
-    first.write_text("first old\n", encoding="utf-8")
-    second.write_text("second old\n", encoding="utf-8")
-    original_write = patch_module.atomic_write
-
-    def change_first_before_second(
-        path: Path, text: str, *, mode: int | None = None
-    ) -> None:
-        if path == second and text == "second new\n":
-            first.write_text("external change\n", encoding="utf-8")
-        original_write(path, text, mode=mode)
-
-    monkeypatch.setattr(patch_module, "atomic_write", change_first_before_second)
-    error = assert_error(
-        "io_error",
-        apply_patch,
-        tmp_path,
-        read_ledger(tmp_path, "first.py", "second.py"),
-        make_patch(
-            ("first.py", [["-first old", "+first new"]]),
-            ("second.py", [["-second old", "+second new"]]),
-        ),
-    )
-
-    assert "回滚未完成" in str(error)
-    assert first.read_text(encoding="utf-8") == "external change\n"
-    assert second.read_text(encoding="utf-8") == "second old\n"
-    assert journal.recover_journal(tmp_path).needs_attention
-
-
-def test_add_rollback_preserves_external_file(tmp_path, monkeypatch):
+def test_add_verification_failure_reports_uncertain_file(tmp_path, monkeypatch):
     target = tmp_path / "new.py"
     original_write = patch_module.atomic_write
 
@@ -1146,12 +1274,14 @@ def test_add_rollback_preserves_external_file(tmp_path, monkeypatch):
         "io_error", apply_patch, tmp_path, ReadLedger(), make_add("new.py", "+new")
     )
 
-    assert "回滚未完成" in str(error)
+    assert error.retryable is True
+    assert error.applied == ()
+    assert error.failed == "new.py"
+    assert error.uncertain == ("new.py",)
     assert target.read_text(encoding="utf-8") == "external\n"
-    assert journal.recover_journal(tmp_path).needs_attention
 
 
-def test_delete_rollback_preserves_external_file(tmp_path, monkeypatch):
+def test_delete_verification_failure_reports_uncertain_file(tmp_path, monkeypatch):
     source = tmp_path / "old.py"
     source.write_text("old\n", encoding="utf-8")
     original_unlink = patch_module._unlink_file
@@ -1170,12 +1300,13 @@ def test_delete_rollback_preserves_external_file(tmp_path, monkeypatch):
         make_delete("old.py"),
     )
 
-    assert "回滚未完成" in str(error)
+    assert error.applied == ()
+    assert error.failed == "old.py"
+    assert error.uncertain == ("old.py",)
     assert source.read_text(encoding="utf-8") == "external\n"
-    assert journal.recover_journal(tmp_path).needs_attention
 
 
-def test_move_rollback_preserves_external_target(tmp_path, monkeypatch):
+def test_move_verification_failure_reports_uncertain_paths(tmp_path, monkeypatch):
     source = tmp_path / "source.py"
     target = tmp_path / "target.py"
     source.write_text("old\n", encoding="utf-8")
@@ -1199,13 +1330,69 @@ def test_move_rollback_preserves_external_target(tmp_path, monkeypatch):
         make_move("source.py", "target.py"),
     )
 
-    assert "回滚未完成" in str(error)
+    assert error.failed == "source.py"
+    assert error.uncertain == ("source.py", "target.py")
     assert not source.exists()
     assert target.read_text(encoding="utf-8") == "external\n"
-    assert journal.recover_journal(tmp_path).needs_attention
 
 
-def test_target_appearing_after_preflight_preserves_conflict(tmp_path, monkeypatch):
+def test_move_source_still_exists_reports_target_applied(tmp_path, monkeypatch):
+    source = tmp_path / "source.py"
+    target = tmp_path / "target.py"
+    source.write_text("old\n", encoding="utf-8")
+
+    def keep_source(path: Path, *, missing_ok: bool = False) -> None:
+        return None
+
+    monkeypatch.setattr(patch_module, "_unlink_file", keep_source)
+    error = assert_error(
+        "io_error",
+        apply_patch,
+        tmp_path,
+        read_ledger(tmp_path, "source.py"),
+        make_move("source.py", "target.py"),
+    )
+
+    assert error.applied == ("target.py",)
+    assert error.failed == "source.py"
+    assert error.uncertain == ("source.py",)
+    assert source.read_text(encoding="utf-8") == "old\n"
+    assert target.read_text(encoding="utf-8") == "old\n"
+
+
+def test_pending_move_reports_both_source_and_target(tmp_path, monkeypatch):
+    source = tmp_path / "source.py"
+    source.write_text("old\n", encoding="utf-8")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Add File: first.py\n"
+        "+new\n"
+        "*** Update File: source.py\n"
+        "*** Move to: target.py\n"
+        "*** End Patch"
+    )
+
+    def fail_add(path: Path, text: str, *, mode: int | None = None) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(patch_module, "atomic_write", fail_add)
+    error = assert_error(
+        "io_error",
+        apply_patch,
+        tmp_path,
+        read_ledger(tmp_path, "source.py"),
+        patch,
+    )
+
+    assert error.failed == "first.py"
+    assert error.pending == ("source.py", "target.py")
+    assert source.read_text(encoding="utf-8") == "old\n"
+    assert not (tmp_path / "target.py").exists()
+
+
+def test_target_appearing_after_preflight_stops_without_rollback(
+    tmp_path, monkeypatch
+):
     first = tmp_path / "first.py"
     target = tmp_path / "target.py"
     first.write_text("old\n", encoding="utf-8")
@@ -1228,16 +1415,19 @@ def test_target_appearing_after_preflight_preserves_conflict(tmp_path, monkeypat
 
     monkeypatch.setattr(patch_module, "atomic_write", create_target_before_add)
     error = assert_error(
-        "io_error", apply_patch, tmp_path, read_ledger(tmp_path, "first.py"), patch
+        "stale_read", apply_patch, tmp_path, read_ledger(tmp_path, "first.py"), patch
     )
 
-    assert "回滚未完成" in str(error)
+    assert error.applied == ("first.py",)
+    assert error.failed == "target.py"
+    assert error.uncertain == ()
     assert first.read_text(encoding="utf-8") == "new\n"
     assert target.read_text(encoding="utf-8") == "external\n"
-    assert journal.recover_journal(tmp_path).needs_attention
 
 
-def test_move_source_changed_after_preflight_preserves_conflict(tmp_path, monkeypatch):
+def test_move_source_changed_after_preflight_stops_without_rollback(
+    tmp_path, monkeypatch
+):
     first = tmp_path / "first.py"
     source = tmp_path / "source.py"
     target = tmp_path / "target.py"
@@ -1262,25 +1452,25 @@ def test_move_source_changed_after_preflight_preserves_conflict(tmp_path, monkey
 
     monkeypatch.setattr(patch_module, "atomic_write", change_source)
     error = assert_error(
-        "io_error",
+        "stale_read",
         apply_patch,
         tmp_path,
         read_ledger(tmp_path, "first.py", "source.py"),
         patch,
     )
 
-    assert "回滚未完成" in str(error)
+    assert error.applied == ("first.py",)
+    assert error.failed == "source.py"
+    assert error.uncertain == ()
     assert first.read_text(encoding="utf-8") == "first new\n"
     assert source.read_text(encoding="utf-8") == "external\n"
     assert not target.exists()
-    assert journal.recover_journal(tmp_path).needs_attention
 
 
-def test_delete_rollback_restores_permissions(tmp_path, monkeypatch, assert_mode):
+def test_delete_stays_applied_when_later_update_fails(tmp_path, monkeypatch):
     deleted = tmp_path / "deleted.py"
     second = tmp_path / "second.py"
     deleted.write_text("old\n", encoding="utf-8")
-    deleted.chmod(0o755)
     second.write_text("old\n", encoding="utf-8")
     patch = (
         "*** Begin Patch\n"
@@ -1294,12 +1484,12 @@ def test_delete_rollback_restores_permissions(tmp_path, monkeypatch, assert_mode
     original_write = patch_module.atomic_write
 
     def fail_second(path: Path, text: str, *, mode: int | None = None) -> None:
-        if path == second and text == "new\n":
+        if path == second:
             raise OSError("disk full")
         original_write(path, text, mode=mode)
 
     monkeypatch.setattr(patch_module, "atomic_write", fail_second)
-    assert_error(
+    error = assert_error(
         "io_error",
         apply_patch,
         tmp_path,
@@ -1307,12 +1497,13 @@ def test_delete_rollback_restores_permissions(tmp_path, monkeypatch, assert_mode
         patch,
     )
 
-    assert deleted.read_text(encoding="utf-8") == "old\n"
-    assert_mode(deleted, 0o755)
+    assert error.applied == ("deleted.py",)
+    assert error.failed == "second.py"
+    assert not deleted.exists()
     assert second.read_text(encoding="utf-8") == "old\n"
 
 
-def test_apply_patch_cleans_journal_on_success(tmp_path):
+def test_apply_patch_creates_no_state_directory(tmp_path):
     source = tmp_path / "file.py"
     source.write_text("old\n", encoding="utf-8")
 
@@ -1322,116 +1513,9 @@ def test_apply_patch_cleans_journal_on_success(tmp_path):
         make_patch(("file.py", [["-old", "+new"]])),
     )
 
-    transactions = tmp_path / journal.TRANSACTION_DIRECTORY
-    assert not transactions.exists() or not any(transactions.iterdir())
+    assert not (tmp_path / ".porry_agent").exists()
+    assert leftover_temporaries(tmp_path) == []
     assert source.read_text(encoding="utf-8") == "new\n"
-
-
-def test_apply_patch_succeeds_when_committed_cleanup_fails(
-    tmp_path, monkeypatch, caplog
-):
-    source = tmp_path / "file.py"
-    source.write_text("old\n", encoding="utf-8")
-
-    def fail_cleanup(root: Path, transaction_id: str) -> None:
-        raise OSError("cleanup failed")
-
-    with monkeypatch.context() as scoped:
-        scoped.setattr(journal, "cleanup_transaction", fail_cleanup)
-        applied = apply_patch(
-            tmp_path,
-            read_ledger(tmp_path, "file.py"),
-            make_patch(("file.py", [["-old", "+new"]])),
-        )
-
-    assert len(applied) == 1
-    assert source.read_text(encoding="utf-8") == "new\n"
-    assert "清理失败" in caplog.text
-    transactions = tmp_path / journal.TRANSACTION_DIRECTORY
-    assert len(list(transactions.iterdir())) == 1
-
-    report = journal.recover_journal(tmp_path)
-
-    assert report.cleaned
-    assert source.read_text(encoding="utf-8") == "new\n"
-
-
-def test_apply_patch_recovers_applying_journal_before_next_write(tmp_path):
-    source = tmp_path / "file.py"
-    source.write_text("old\n", encoding="utf-8")
-    transaction_id = journal.begin_transaction(
-        tmp_path,
-        [journal.JournalFile("file.py", "update", b"old\n", 0o644, b"crash\n", 0o644)],
-    )
-    journal.mark_state(tmp_path, transaction_id, "applying")
-    source.write_text("crash\n", encoding="utf-8")
-    ledger = ReadLedger()
-    ledger.record(source.resolve(), b"old\n")
-
-    apply_patch(
-        tmp_path,
-        ledger,
-        make_patch(("file.py", [["-old", "+final"]])),
-    )
-
-    assert source.read_text(encoding="utf-8") == "final\n"
-    transactions = tmp_path / journal.TRANSACTION_DIRECTORY
-    assert not transactions.exists() or not any(transactions.iterdir())
-
-
-def test_apply_patch_recovers_committed_journal_without_rollback(tmp_path):
-    source = tmp_path / "file.py"
-    source.write_text("old\n", encoding="utf-8")
-    transaction_id = journal.begin_transaction(
-        tmp_path,
-        [journal.JournalFile("file.py", "update", b"old\n", 0o644, b"new\n", 0o644)],
-    )
-    journal.mark_state(tmp_path, transaction_id, "applying")
-    source.write_text("new\n", encoding="utf-8")
-    journal.mark_state(tmp_path, transaction_id, "committed")
-
-    apply_patch(
-        tmp_path,
-        read_ledger(tmp_path, "file.py"),
-        make_patch(("file.py", [["-new", "+final"]])),
-    )
-
-    assert source.read_text(encoding="utf-8") == "final\n"
-
-
-def test_apply_patch_blocks_when_journal_needs_attention(tmp_path):
-    source = tmp_path / "file.py"
-    source.write_text("old\n", encoding="utf-8")
-    transaction_id = journal.begin_transaction(
-        tmp_path,
-        [journal.JournalFile("file.py", "update", b"old\n", 0o644, b"new\n", 0o644)],
-    )
-    journal.mark_state(tmp_path, transaction_id, "applying")
-    source.write_text("external\n", encoding="utf-8")
-
-    error = assert_error(
-        "needs_attention",
-        apply_patch,
-        tmp_path,
-        read_ledger(tmp_path, "file.py"),
-        make_patch(("file.py", [["-external", "+final"]])),
-    )
-
-    assert transaction_id in str(error)
-    assert source.read_text(encoding="utf-8") == "external\n"
-
-
-def test_apply_patch_maps_journal_lock_busy(tmp_path):
-    with journal.journal_lock(tmp_path):
-        error = assert_error(
-            "journal_locked",
-            apply_patch,
-            tmp_path,
-            ReadLedger(),
-            make_patch(("file.py", [["-old", "+new"]])),
-        )
-
-    assert error.retryable is True
 
 
 def test_delete_only_line_yields_empty_file(tmp_path):
@@ -1492,7 +1576,7 @@ def test_multiple_matches_error_is_bounded(tmp_path):
     assert source.read_bytes() == b"x\n" * 5000
 
 
-def test_add_rollback_removes_created_directories(tmp_path, monkeypatch):
+def test_partial_add_keeps_created_directory_and_first_file(tmp_path, monkeypatch):
     original_write = patch_module.atomic_write
 
     def fail_second(path: Path, text: str, *, mode: int | None = None) -> None:
@@ -1512,9 +1596,12 @@ def test_add_rollback_removes_created_directories(tmp_path, monkeypatch):
         ]
     )
 
-    assert_error("io_error", apply_patch, tmp_path, ReadLedger(), patch)
+    error = assert_error("io_error", apply_patch, tmp_path, ReadLedger(), patch)
 
-    assert not (tmp_path / "newdir").exists()
+    assert error.applied == ("newdir/first.py",)
+    assert error.failed == "newdir/second.py"
+    assert (tmp_path / "newdir" / "first.py").read_text(encoding="utf-8") == "one\n"
+    assert not (tmp_path / "newdir" / "second.py").exists()
 
 
 def test_add_preflight_failure_creates_no_directories(tmp_path):
@@ -1581,3 +1668,47 @@ def test_two_adds_share_created_directory(tmp_path):
 
     assert (tmp_path / "tests" / "test_one.py").read_text(encoding="utf-8") == "one\n"
     assert (tmp_path / "tests" / "test_two.py").read_text(encoding="utf-8") == "two\n"
+
+
+@pytest.mark.parametrize(
+    "paths", [("node", "node/child.txt"), ("node/child.txt", "node")]
+)
+def test_add_rejects_batch_file_parent_conflict_before_writing(tmp_path, paths):
+    patch = "\n".join(
+        [
+            "*** Begin Patch",
+            f"*** Add File: {paths[0]}",
+            "+first",
+            f"*** Add File: {paths[1]}",
+            "+second",
+            "*** End Patch",
+        ]
+    )
+
+    error = assert_error("invalid_patch", apply_patch, tmp_path, ReadLedger(), patch)
+
+    assert "文件/父目录冲突" in str(error)
+    assert not any(tmp_path.iterdir())
+
+
+def test_add_rejects_case_aliases_on_case_insensitive_filesystem(tmp_path):
+    probe = tmp_path / "case_probe"
+    probe.write_text("", encoding="utf-8")
+    if not (tmp_path / "CASE_PROBE").exists():
+        pytest.skip("当前文件系统区分大小写")
+    patch = "\n".join(
+        [
+            "*** Begin Patch",
+            "*** Add File: Foo.txt",
+            "+one",
+            "*** Add File: foo.txt",
+            "+two",
+            "*** End Patch",
+        ]
+    )
+
+    error = assert_error("invalid_patch", apply_patch, tmp_path, ReadLedger(), patch)
+
+    assert "可能指向同一目标" in str(error)
+    assert not (tmp_path / "Foo.txt").exists()
+    assert not (tmp_path / "foo.txt").exists()

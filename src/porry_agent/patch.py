@@ -1,19 +1,21 @@
-"""多文件文本补丁解析、整体预检与回滚写入。"""
+"""多文件文本补丁解析、全批预检与顺序原子写入。"""
 
 from __future__ import annotations
 
-import logging
+import os
 import stat
-from contextlib import suppress
-from dataclasses import dataclass, field
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from porry_agent import journal
+from porry_agent.atomic_write import (
+    AtomicWriteError,
+    atomic_write_text,
+    fsync_directory,
+)
 from porry_agent.file_state import ReadLedger
 from porry_agent.resource_budget import ResourceBudget, ResourceLimitError
-
-logger = logging.getLogger(__name__)
 
 MAX_PATCH_CHARACTERS = 200_000
 MAX_PATCH_FILES = 50
@@ -27,14 +29,42 @@ PatchOperation = Literal["update", "add", "delete", "move"]
 
 
 class PatchError(Exception):
-    """补丁解析或应用失败，携带工具层需要的错误分类。"""
+    """补丁解析或应用失败，携带错误分类与部分提交回执。"""
 
     def __init__(
-        self, error_type: str, message: str, *, retryable: bool = False
+        self,
+        error_type: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        applied: tuple[str, ...] = (),
+        failed: str | None = None,
+        uncertain: tuple[str, ...] = (),
+        pending: tuple[str, ...] = (),
     ) -> None:
         super().__init__(message)
         self.error_type = error_type
         self.retryable = retryable
+        self.applied = applied
+        self.failed = failed
+        self.uncertain = uncertain
+        self.pending = pending
+
+
+class _ChangeFailure(Exception):
+    """单个文件变更失败；written 为已确认写入的路径，uncertain 为状态不确定的路径。"""
+
+    def __init__(
+        self,
+        cause: BaseException,
+        *,
+        written: tuple[str, ...] = (),
+        uncertain: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.written = written
+        self.uncertain = uncertain
 
 
 @dataclass(frozen=True)
@@ -77,7 +107,6 @@ class _PreparedChange:
     updated: str | None
     mode: int | None
     hunk_count: int
-    created_dirs: list[Path] = field(default_factory=list)
 
 
 def _validate_patch_path(raw_path: str, label: str) -> None:
@@ -95,7 +124,8 @@ def parse_patch(patch_text: str) -> tuple[FilePatch, ...]:
             f"patch 过长：最多支持 {MAX_PATCH_CHARACTERS} 个字符。",
         )
 
-    lines = patch_text.splitlines()
+    # 仅规范化协议换行；splitlines 会误拆正文中的 Unicode 行分隔符。
+    lines = patch_text.replace("\r\n", "\n").split("\n")
     if len(lines) < 3 or lines[0] != "*** Begin Patch":
         raise PatchError("invalid_patch", "patch 必须以 *** Begin Patch 开始。")
     if lines[-1] != "*** End Patch":
@@ -270,12 +300,12 @@ def parse_patch(patch_text: str) -> tuple[FilePatch, ...]:
 
 def atomic_write(path: Path, text: str, *, mode: int | None = None) -> None:
     """保留或指定文件权限，原子写入并同步文件和父目录。"""
-    journal.atomic_write_text(path, text, mode=mode)
+    atomic_write_text(path, text, mode=mode)
 
 
 def _unlink_file(path: Path, *, missing_ok: bool = False) -> None:
     path.unlink(missing_ok=missing_ok)
-    journal.fsync_directory(path.parent)
+    fsync_directory(path.parent)
 
 
 def _resolve_file(root: Path, raw_path: str) -> Path:
@@ -357,10 +387,6 @@ def _read_source(
 ) -> tuple[Path, str, str, int]:
     path = _resolve_file(root, raw_path)
     display_path = path.relative_to(root).as_posix()
-    if not read_ledger.contains(path):
-        raise PatchError(
-            "stale_read", f"{display_path} 尚未 read_file；整批补丁未写入。"
-        )
     if not path.is_file():
         raise PatchError(
             "not_found", f"文件不存在：{display_path}；整批补丁未写入。"
@@ -373,7 +399,7 @@ def _read_source(
                 f"文件 {display_path} 超过 {MAX_FILE_BYTES} 字节，暂不支持 apply_patch。",
             )
         data = path.read_bytes()
-        if not read_ledger.matches(path, data):
+        if read_ledger.contains(path) and not read_ledger.matches(path, data):
             raise PatchError(
                 "stale_read",
                 f"{display_path} 在 read_file 后已变化；整批补丁未写入。",
@@ -527,7 +553,7 @@ def _assert_source_current(change: _PreparedChange) -> None:
     if current != change.original:
         raise PatchError(
             "stale_read",
-            f"文件 {change.display_path} 在预检后发生变化；整批补丁未写入。",
+            f"文件 {change.display_path} 在预检后发生变化；已停止后续修改。",
         )
 
 
@@ -535,12 +561,12 @@ def _assert_target_absent(change: _PreparedChange) -> None:
     if change.target is not None and change.target.exists():
         raise PatchError(
             "stale_read",
-            f"目标文件 {change.target_display} 在预检后出现；整批补丁未写入。",
+            f"目标文件 {change.target_display} 在预检后出现；已停止后续修改。",
         )
 
 
-def _ensure_parent_dirs(target: Path, created: list[Path]) -> None:
-    """写入前创建缺失的父目录，逐层记录已创建目录供回滚清理。"""
+def _ensure_parent_dirs(target: Path) -> None:
+    """写入前创建缺失的父目录；已创建的目录不随失败清理。"""
     missing: list[Path] = []
     ancestor = target.parent
     while not ancestor.exists():
@@ -548,53 +574,150 @@ def _ensure_parent_dirs(target: Path, created: list[Path]) -> None:
         ancestor = ancestor.parent
     for directory in reversed(missing):
         directory.mkdir(exist_ok=True)
-        created.append(directory)
+
+
+def _touched_paths(change: _PreparedChange) -> tuple[str, ...]:
+    """变更可能改动的全部显示路径；move 同时涉及源和目标。"""
+    if change.operation == "move":
+        return (change.display_path, change.target_display)
+    return (change.display_path,)
+
+
+def _applied_path(change: _PreparedChange) -> str:
+    """变更完整成功后记入已提交列表的显示路径。"""
+    if change.operation == "move":
+        return change.target_display
+    return change.display_path
 
 
 def _apply_change(change: _PreparedChange) -> None:
-    if change.operation == "add":
-        _assert_target_absent(change)
-        _ensure_parent_dirs(change.target, change.created_dirs)
-        atomic_write(change.target, change.updated, mode=change.mode)
-        return
+    """执行单个文件变更；失败抛 _ChangeFailure 或 PatchError，不做任何回滚。"""
+    try:
+        if change.operation == "add":
+            _assert_target_absent(change)
+        else:
+            _assert_source_current(change)
+            if change.operation == "move":
+                _assert_target_absent(change)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise _ChangeFailure(exc) from exc
+
     if change.operation == "delete":
-        _assert_source_current(change)
-        _unlink_file(change.source)
+        try:
+            _unlink_file(change.source)
+        except OSError as exc:
+            raise _ChangeFailure(exc, uncertain=(change.display_path,)) from exc
         return
-    if change.operation == "move":
-        _assert_source_current(change)
-        _assert_target_absent(change)
-        _ensure_parent_dirs(change.target, change.created_dirs)
+
+    try:
+        _ensure_parent_dirs(change.target)
+    except OSError as exc:
+        raise _ChangeFailure(exc) from exc
+
+    try:
         atomic_write(change.target, change.updated, mode=change.mode)
-        _unlink_file(change.source)
-        return
-    _assert_source_current(change)
-    atomic_write(change.source, change.updated, mode=change.mode)
+    except AtomicWriteError as exc:
+        uncertain = () if exc.target_untouched else (change.target_display,)
+        raise _ChangeFailure(exc, uncertain=uncertain) from exc
+    except OSError as exc:
+        raise _ChangeFailure(exc, uncertain=(change.target_display,)) from exc
+
+    if change.operation == "move":
+        try:
+            _unlink_file(change.source)
+        except OSError as exc:
+            raise _ChangeFailure(
+                exc,
+                written=(change.target_display,),
+                uncertain=(change.display_path,),
+            ) from exc
 
 
 def _verify_change(change: _PreparedChange) -> None:
+    """写后校验；按实际确认结果区分已写入与状态不确定的路径。"""
     if change.operation == "delete":
         if change.source.exists():
-            raise PatchError(
-                "io_error", f"文件 {change.display_path} 删除后校验失败。", retryable=True
+            raise _ChangeFailure(
+                PatchError("io_error", f"文件 {change.display_path} 删除后校验失败。"),
+                uncertain=_touched_paths(change),
             )
         return
-    current = change.target.read_bytes().decode("utf-8")
+    try:
+        current = change.target.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _ChangeFailure(
+            PatchError(
+                "io_error",
+                f"文件 {change.target_display} 写后校验失败：内容不是 UTF-8 文本。",
+            ),
+            uncertain=_touched_paths(change),
+        ) from exc
     if current != change.updated:
-        raise PatchError(
-            "io_error", f"文件 {change.target_display} 写后校验失败。", retryable=True
+        raise _ChangeFailure(
+            PatchError("io_error", f"文件 {change.target_display} 写后校验失败。"),
+            uncertain=_touched_paths(change),
         )
     if change.operation == "move" and change.source.exists():
-        raise PatchError(
-            "io_error", f"文件 {change.display_path} 移动后源文件仍存在。", retryable=True
+        raise _ChangeFailure(
+            PatchError("io_error", f"文件 {change.display_path} 移动后源文件仍存在。"),
+            written=(change.target_display,),
+            uncertain=(change.display_path,),
         )
+
+
+def _path_identity_parts(path: Path, root: Path) -> tuple[str, ...]:
+    """生成路径比较键；Windows 与 macOS 保守按大小写不敏感处理。"""
+    parts = path.relative_to(root).parts
+    if os.name == "nt" or sys.platform == "darwin":
+        return tuple(os.path.normcase(part).casefold() for part in parts)
+    return parts
+
+
+def _is_ancestor(parent: tuple[str, ...], child: tuple[str, ...]) -> bool:
+    return len(parent) < len(child) and child[: len(parent)] == parent
+
+
+def _validate_batch_path_conflicts(
+    root: Path, prepared: list[_PreparedChange]
+) -> None:
+    """拒绝批次内目标别名与文件/父目录冲突，避免写入阶段才失败。"""
+    entries: list[tuple[Path, str, tuple[str, ...]]] = []
+    # 收集所有“可能被碰到的路径”
+    for change in prepared:
+        candidates = [(change.source, change.display_path)]
+        if change.target is not None and change.target != change.source:
+            candidates.append((change.target, change.target_display))
+        for path, display in candidates:
+            if path is None or display is None:
+                continue
+            entries.append((path, display, _path_identity_parts(path, root)))
+
+    # 两两比较
+    for index, (_, left_display, left_parts) in enumerate(entries):
+        for _, right_display, right_parts in entries[index + 1 :]:
+            if left_parts == right_parts:
+                raise PatchError(
+                    "invalid_patch",
+                    f"路径 {left_display} 与 {right_display} 在当前文件系统上"
+                    "可能指向同一目标；整批补丁未写入。",
+                )
+            if _is_ancestor(left_parts, right_parts):
+                parent_display, child_display = left_display, right_display
+            elif _is_ancestor(right_parts, left_parts):
+                parent_display, child_display = right_display, left_display
+            else:
+                continue
+            raise PatchError(
+                "invalid_patch",
+                f"路径 {parent_display} 与 {child_display} 存在文件/父目录冲突；"
+                "整批补丁未写入。",
+            )
 
 
 def _prepare_all(
     root: Path, read_ledger: ReadLedger, file_patches: tuple[FilePatch, ...]
 ) -> list[_PreparedChange]:
     prepared: list[_PreparedChange] = []
-    seen_paths: set[Path] = set()
     content_budget = ResourceBudget(MAX_PATCH_CONTENT_BYTES, "整批补丁新旧内容总字节数")
     for file_patch in file_patches:
         change = _prepare_change(root, read_ledger, file_patch)
@@ -602,160 +725,62 @@ def _prepare_all(
             content_budget.consume(len(change.original.encode("utf-8")))
         if change.updated is not None:
             content_budget.consume(len(change.updated.encode("utf-8")))
-        touched_paths = [change.source]
-        if change.target is not None and change.target != change.source:
-            touched_paths.append(change.target)
-        for path in touched_paths:
-            if path is None:
-                continue
-            if path in seen_paths:
-                display = path.relative_to(root).as_posix()
-                raise PatchError(
-                    "invalid_patch",
-                    f"路径 {display} 在补丁中重复出现或发生目标冲突；整批补丁未写入。",
-                )
-            seen_paths.add(path)
         prepared.append(change)
+    _validate_batch_path_conflicts(root, prepared)
     return prepared
-
-
-def _journal_files(prepared: list[_PreparedChange]) -> list[journal.JournalFile]:
-    files: list[journal.JournalFile] = []
-    for change in prepared:
-        if change.operation == "add":
-            files.append(
-                journal.JournalFile(
-                    path=change.target_display,
-                    kind="add",
-                    old=None,
-                    mode=None,
-                    new=change.updated.encode("utf-8"),
-                    new_mode=change.mode,
-                )
-            )
-        elif change.operation == "delete":
-            files.append(
-                journal.JournalFile(
-                    path=change.display_path,
-                    kind="delete",
-                    old=change.original.encode("utf-8"),
-                    mode=change.mode,
-                    new=None,
-                    new_mode=None,
-                )
-            )
-        elif change.operation == "move":
-            files.append(
-                journal.JournalFile(
-                    path=change.display_path,
-                    kind="delete",
-                    old=change.original.encode("utf-8"),
-                    mode=change.mode,
-                    new=None,
-                    new_mode=None,
-                )
-            )
-            files.append(
-                journal.JournalFile(
-                    path=change.target_display,
-                    kind="add",
-                    old=None,
-                    mode=None,
-                    new=change.updated.encode("utf-8"),
-                    new_mode=change.mode,
-                )
-            )
-        else:
-            files.append(
-                journal.JournalFile(
-                    path=change.display_path,
-                    kind="update",
-                    old=change.original.encode("utf-8"),
-                    mode=change.mode,
-                    new=change.updated.encode("utf-8"),
-                    new_mode=change.mode,
-                )
-            )
-    return files
 
 
 def apply_patch(
     root: Path, read_ledger: ReadLedger, patch_text: str
 ) -> tuple[AppliedFile, ...]:
-    """整体预检后在事务日志保护下应用补丁；失败回滚，崩溃后可恢复。"""
+    """全批预检后顺序原子写入；失败即停，并报告已提交与状态不确定的文件。"""
     resolved_root = root.resolve()
     file_patches = parse_patch(patch_text)
     try:
-        with journal.journal_lock(resolved_root):
-            report = journal.recover_journal_unlocked(resolved_root)
-            if report.needs_attention:
-                raise PatchError(
-                    "needs_attention",
-                    "工作区存在需要人工处理的事务日志："
-                    f"{', '.join(report.needs_attention)}；已停止写入。",
-                )
-            if report.errors:
-                raise PatchError(
-                    "journal_corrupt",
-                    f"事务日志恢复失败：{'；'.join(report.errors)}",
-                    retryable=True,
-                )
-            prepared = _prepare_all(resolved_root, read_ledger, file_patches)
-            transaction_id = journal.begin_transaction(
-                resolved_root, _journal_files(prepared)
-            )
-            try:
-                journal.mark_state(resolved_root, transaction_id, "applying")
-                for change in prepared:
-                    _apply_change(change)
-                for change in prepared:
-                    _verify_change(change)
-            except journal.JournalError:
-                with suppress(OSError, journal.JournalError):
-                    journal.cleanup_transaction(resolved_root, transaction_id)
-                raise
-            except Exception as exc:
-                recovery = journal.recover_journal_unlocked(resolved_root)
-                if (
-                    recovery.needs_attention
-                    or recovery.errors
-                    or transaction_id not in recovery.rolled_back
-                ):
-                    details = list(recovery.errors)
-                    if recovery.needs_attention:
-                        details.append(
-                            "需要人工处理：" + ", ".join(recovery.needs_attention)
-                        )
-                    detail = "；".join(details) or "事务未确认回滚"
-                    raise PatchError(
-                        "io_error",
-                        f"补丁写入失败：{exc}；回滚未完成：{detail}",
-                        retryable=True,
-                    ) from exc
-                for change in reversed(prepared):
-                    for directory in reversed(change.created_dirs):
-                        with suppress(OSError):
-                            directory.rmdir()
-                if isinstance(exc, PatchError):
-                    raise
-                raise PatchError(
-                    "io_error", f"补丁写入失败：{exc}；已回滚已写文件。", retryable=True
-                ) from exc
-            journal.mark_state(resolved_root, transaction_id, "committed")
-            try:
-                journal.cleanup_transaction(resolved_root, transaction_id)
-            except (OSError, journal.JournalError) as exc:
-                logger.warning("补丁已提交，但事务日志清理失败：%s", exc)
-    except journal.JournalError as exc:
-        raise PatchError(
-            exc.error_type, str(exc), retryable=exc.retryable
-        ) from exc
+        prepared = _prepare_all(resolved_root, read_ledger, file_patches)
     except ResourceLimitError as exc:
         raise PatchError("resource_limit", str(exc)) from exc
-    except OSError as exc:
-        raise PatchError(
-            "io_error", f"事务日志失败：{exc}", retryable=True
-        ) from exc
+
+    applied: list[str] = []
+    for index, change in enumerate(prepared):
+        pending = tuple(
+            path for item in prepared[index + 1 :] for path in _touched_paths(item)
+        )
+        try:
+            _apply_change(change)
+            _verify_change(change)
+        except _ChangeFailure as failure:
+            applied.extend(failure.written)
+            raise PatchError(
+                "io_error",
+                f"补丁应用失败，已停止后续修改。{failure.cause}",
+                retryable=True,
+                applied=tuple(applied),
+                failed=change.display_path,
+                uncertain=failure.uncertain,
+                pending=pending,
+            ) from failure.cause
+        except PatchError as exc:
+            raise PatchError(
+                exc.error_type,
+                str(exc),
+                retryable=exc.retryable,
+                applied=tuple(applied),
+                failed=change.display_path,
+                uncertain=(),
+                pending=pending,
+            ) from exc
+        except OSError as exc:
+            raise PatchError(
+                "io_error",
+                f"补丁应用失败，已停止后续修改。{exc}",
+                retryable=True,
+                applied=tuple(applied),
+                failed=change.display_path,
+                uncertain=_touched_paths(change),
+                pending=pending,
+            ) from exc
+        applied.append(_applied_path(change))
 
     return tuple(
         AppliedFile(
