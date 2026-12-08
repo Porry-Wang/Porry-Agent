@@ -621,6 +621,268 @@ def test_edit_file(executor, workspace):
     assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nthere\n"
 
 
+def test_write_file_tool_declares_write_authorization(workspace):
+    spec = build_default_tools(workspace)["write_file"]
+
+    assert spec.read_only is False
+    assert spec.parameters["required"] == ["path", "content"]
+    assert "只能在用户明确要求修改文件时调用" in spec.description
+    assert "自动创建缺失的父目录" in spec.description
+
+
+def test_write_file_creates_parent_directories_and_preserves_content(
+    executor, workspace
+):
+    content = "first\r\nsecond\nthird"
+
+    out = call(executor, "write_file", path="nested/deep/file.txt", content=content)
+
+    assert "已新建 nested/deep/file.txt" in out
+    assert (workspace / "nested/deep/file.txt").read_bytes() == content.encode("utf-8")
+
+
+def test_write_file_overwrites_existing_file_without_prior_read(executor, workspace):
+    out = call(executor, "write_file", path="a.txt", content="replacement")
+
+    assert "已覆盖 a.txt" in out
+    assert (workspace / "a.txt").read_bytes() == b"replacement"
+
+
+def test_write_file_allows_empty_content(executor, workspace):
+    out = call(executor, "write_file", path="empty.txt", content="")
+
+    assert "已新建 empty.txt，共 0 字节" in out
+    assert (workspace / "empty.txt").read_bytes() == b""
+
+
+def test_write_file_allows_exact_byte_budget(executor, workspace, monkeypatch):
+    monkeypatch.setattr(tools_module, "MAX_FILE_BYTES", 5)
+
+    out = call(executor, "write_file", path="exact.txt", content="12345")
+
+    assert "已新建 exact.txt" in out
+    assert (workspace / "exact.txt").read_bytes() == b"12345"
+
+
+def test_write_file_rejects_content_over_byte_budget(executor, workspace, monkeypatch):
+    monkeypatch.setattr(tools_module, "MAX_FILE_BYTES", 5)
+
+    out = call(executor, "write_file", path="nested/large.txt", content="123456")
+
+    assert "[工具错误 resource_limit]" in out
+    assert "超过单次写入上限 5 字节" in out
+    assert not (workspace / "nested").exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {},
+        {"path": "a.txt"},
+        {"path": "a.txt", "content": 1},
+        {"path": "", "content": "text"},
+        {"path": "a.txt", "content": "\ud800"},
+    ],
+)
+def test_write_file_rejects_invalid_arguments(executor, args):
+    assert "[工具错误 invalid_args]" in call(executor, "write_file", **args)
+
+
+def test_write_file_rejects_path_escape(executor):
+    out = call(executor, "write_file", path="../outside.txt", content="text")
+
+    assert "[工具错误 outside_workspace]" in out
+
+
+def test_write_file_rejects_symlink_escape(executor, workspace, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside") / "secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (workspace / "link.txt").symlink_to(outside)
+
+    out = call(executor, "write_file", path="link.txt", content="changed")
+
+    assert "[工具错误 outside_workspace]" in out
+    assert outside.read_text(encoding="utf-8") == "secret"
+
+
+def test_write_file_rejects_directory_target(executor, workspace):
+    (workspace / "target").mkdir()
+
+    out = call(executor, "write_file", path="target", content="text")
+
+    assert "[工具错误 invalid_args]" in out
+    assert "不是普通文件" in out
+
+
+def test_write_file_rejects_external_change_after_read(executor, workspace):
+    call(executor, "read_file", path="a.txt")
+    source = workspace / "a.txt"
+    status = source.stat()
+    source.write_text("external\n", encoding="utf-8")
+    os.utime(source, ns=(status.st_atime_ns, status.st_mtime_ns))
+
+    out = call(executor, "write_file", path="a.txt", content="replacement")
+
+    assert "[工具错误 stale_read]" in out
+    assert source.read_text(encoding="utf-8") == "external\n"
+
+
+def test_write_file_rejects_recreation_after_read_file_was_deleted(executor, workspace):
+    call(executor, "read_file", path="a.txt")
+    (workspace / "a.txt").unlink()
+
+    out = call(executor, "write_file", path="a.txt", content="replacement")
+
+    assert "[工具错误 stale_read]" in out
+    assert not (workspace / "a.txt").exists()
+
+
+def test_write_file_invalidates_previous_read(executor, workspace):
+    call(executor, "read_file", path="a.txt")
+    written = call(executor, "write_file", path="a.txt", content="new\n")
+    assert "已覆盖 a.txt" in written
+    (workspace / "a.txt").write_text("external\n", encoding="utf-8")
+
+    edited = call(
+        executor,
+        "edit_file",
+        path="a.txt",
+        old_string="external",
+        new_string="changed",
+    )
+
+    assert "已编辑 a.txt" in edited
+
+
+def test_write_file_preserves_permissions(executor, workspace, assert_mode):
+    source = workspace / "a.txt"
+    source.chmod(0o755)
+
+    call(executor, "write_file", path="a.txt", content="replacement")
+
+    assert_mode(source, 0o755)
+
+
+def test_write_file_rejects_non_utf8_existing_file(executor, workspace):
+    source = workspace / "blob.bin"
+    source.write_bytes(b"\xff\xfe")
+
+    out = call(executor, "write_file", path="blob.bin", content="text")
+
+    assert "[工具错误 unsupported_format]" in out
+    assert source.read_bytes() == b"\xff\xfe"
+
+
+def test_write_file_rejects_existing_file_over_byte_budget(
+    executor, workspace, monkeypatch
+):
+    monkeypatch.setattr(tools_module, "MAX_FILE_BYTES", 5)
+    source = workspace / "large.txt"
+    source.write_bytes(b"123456")
+
+    out = call(executor, "write_file", path="large.txt", content="new")
+
+    assert "[工具错误 resource_limit]" in out
+    assert source.read_bytes() == b"123456"
+
+
+def test_write_file_maps_atomic_write_failure(executor, workspace, monkeypatch):
+    original = (workspace / "a.txt").read_bytes()
+
+    def fail_write(path: Path, text: str, *, mode: int | None = None) -> None:
+        raise tools_module.AtomicWriteError("disk full", target_untouched=True)
+
+    monkeypatch.setattr(tools_module, "atomic_write", fail_write)
+    out = call(executor, "write_file", path="a.txt", content="replacement")
+
+    assert out.startswith("[工具错误 io_error]")
+    assert "目标文件未修改" in out
+    assert (workspace / "a.txt").read_bytes() == original
+
+
+def test_write_file_reports_uncertain_atomic_write_failure(
+    executor, workspace, monkeypatch
+):
+    def fail_write(path: Path, text: str, *, mode: int | None = None) -> None:
+        raise tools_module.AtomicWriteError("replace failed", target_untouched=False)
+
+    monkeypatch.setattr(tools_module, "atomic_write", fail_write)
+    out = call(executor, "write_file", path="a.txt", content="replacement")
+
+    assert out.startswith("[工具错误 io_error]")
+    assert "文件状态不确定" in out
+
+
+def test_write_file_rolls_back_when_verify_read_fails(executor, workspace, monkeypatch):
+    target = workspace / "a.txt"
+    original = target.read_bytes()
+    real_open = Path.open
+    real_atomic_write = tools_module.atomic_write
+    writes = {"count": 0}
+
+    def growing_write(path, text, **kwargs):
+        writes["count"] += 1
+        real_atomic_write(path, text, **kwargs)
+        if writes["count"] == 1:
+            with real_open(target, "ab") as stream:
+                stream.write(b"unexpected")
+
+    monkeypatch.setattr(tools_module, "atomic_write", growing_write)
+
+    out = call(executor, "write_file", path="a.txt", content="replacement")
+
+    assert "[工具错误 io_error]" in out
+    assert "已回滚原内容" in out
+    with real_open(target, "rb") as stream:
+        assert stream.read() == original
+
+
+def test_write_file_deletes_new_file_when_verification_fails(
+    executor, workspace, monkeypatch
+):
+    def corrupt_write(path: Path, text: str, *, mode: int | None = None) -> None:
+        path.write_text("corrupt", encoding="utf-8")
+
+    monkeypatch.setattr(tools_module, "atomic_write", corrupt_write)
+
+    out = call(executor, "write_file", path="new.txt", content="expected")
+
+    assert "[工具错误 io_error]" in out
+    assert "已删除新建文件" in out
+    assert not (workspace / "new.txt").exists()
+
+
+def test_write_file_reports_when_rollback_fails(executor, workspace, monkeypatch):
+    target = workspace / "a.txt"
+    real_open = Path.open
+    real_atomic_write = tools_module.atomic_write
+    writes = {"count": 0}
+
+    def fail_rollback(path, text, **kwargs):
+        writes["count"] += 1
+        if writes["count"] == 1:
+            real_atomic_write(path, text, **kwargs)
+            with real_open(target, "ab") as stream:
+                stream.write(b"unexpected")
+            return
+        raise OSError("rollback failed")
+
+    monkeypatch.setattr(tools_module, "atomic_write", fail_rollback)
+
+    out = call(executor, "write_file", path="a.txt", content="replacement")
+
+    assert "[工具错误 io_error]" in out
+    assert "回滚失败" in out
+    assert "人工检查" in out
+    assert target.read_bytes() == b"replacementunexpected"
+
+
+def test_write_file_creates_no_state_directory(executor, workspace):
+    call(executor, "write_file", path="new.txt", content="new")
+
+    assert not (workspace / ".porry_agent").exists()
+
+
 def test_edit_file_allows_exact_byte_budget(executor, workspace, monkeypatch):
     monkeypatch.setattr(tools_module, "MAX_FILE_BYTES", 5)
     source = workspace / "exact.txt"

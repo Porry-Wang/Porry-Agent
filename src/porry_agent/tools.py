@@ -718,6 +718,123 @@ def build_default_tools(
             ok=True, content=f"已编辑 {path.relative_to(root)}，替换 1 处。"
         )
 
+    def write_file(args: dict) -> ToolResult:
+        """新建或覆盖 UTF-8 文本文件，原子写入并在失败时回滚。"""
+        path = _resolve_in(root, args.get("path"))
+        content = args.get("content")
+        if not isinstance(content, str):
+            raise ToolError("invalid_args", "content 必须是字符串。")
+        try:
+            content_bytes = content.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ToolError("invalid_args", "content 必须是合法的 UTF-8 文本。") from exc
+        if len(content_bytes) > MAX_FILE_BYTES:
+            raise ToolError(
+                "resource_limit",
+                f"文件 {path.relative_to(root)} 超过单次写入上限 "
+                f"{MAX_FILE_BYTES} 字节。",
+            )
+        if path.exists() and not path.is_file():
+            raise ToolError(
+                "invalid_args", f"目标路径不是普通文件：{path.relative_to(root)}"
+            )
+
+        previous_text: str | None = None
+        if path.is_file():
+            try:
+                with path.open("rb") as stream:
+                    previous_bytes = stream.read(MAX_FILE_BYTES + 1)
+            except OSError as exc:
+                raise ToolError(
+                    "io_error", f"无法读取文件 {path.relative_to(root)}：{exc}"
+                ) from exc
+            if len(previous_bytes) > MAX_FILE_BYTES:
+                raise ToolError(
+                    "resource_limit",
+                    f"文件 {path.relative_to(root)} 超过单次写入上限 "
+                    f"{MAX_FILE_BYTES} 字节。",
+                )
+            try:
+                previous_text = previous_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ToolError(
+                    "unsupported_format",
+                    f"文件不是 UTF-8 文本：{path.relative_to(root)}",
+                ) from exc
+            if read_ledger.contains(path) and not read_ledger.matches(
+                path, previous_bytes
+            ):
+                raise ToolError(
+                    "stale_read",
+                    f"{path.relative_to(root)} 在 read_file 后已变化，请重新读取。",
+                )
+        elif read_ledger.contains(path):
+            raise ToolError(
+                "stale_read",
+                f"{path.relative_to(root)} 在 read_file 后已被删除，请重新读取。",
+            )
+
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ToolError(
+                "io_error",
+                f"无法创建父目录 {path.parent.relative_to(root)}：{exc}",
+            ) from exc
+        try:
+            atomic_write(path, content)
+        except AtomicWriteError as exc:
+            if exc.target_untouched:
+                raise ToolError(
+                    "io_error",
+                    f"原子写入失败，目标文件未修改：{exc}",
+                    retryable=True,
+                ) from exc
+            raise ToolError(
+                "io_error",
+                f"原子写入失败，文件状态不确定；请人工检查 "
+                f"{path.relative_to(root)}：{exc}",
+                retryable=True,
+            ) from exc
+        except OSError as exc:
+            raise ToolError(
+                "io_error",
+                f"原子写入失败，文件状态不确定；请人工检查 "
+                f"{path.relative_to(root)}：{exc}",
+                retryable=True,
+            ) from exc
+        try:
+            with path.open("rb") as stream:
+                verified_bytes = stream.read(MAX_FILE_BYTES + 1)
+            verified = verified_bytes == content_bytes
+        except OSError:
+            verified = False
+        if not verified:
+            try:
+                if previous_text is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_write(path, previous_text)
+            except OSError as exc:
+                read_ledger.invalidate(path)
+                raise ToolError(
+                    "io_error",
+                    "写后校验失败且回滚失败，文件可能停留在修改后状态；"
+                    f"请人工检查 {path.relative_to(root)}：{exc}",
+                    retryable=True,
+                ) from exc
+            if previous_text is None:
+                raise ToolError(
+                    "io_error", "写后校验失败，已删除新建文件。", retryable=True
+                )
+            raise ToolError("io_error", "写后校验失败，已回滚原内容。", retryable=True)
+        read_ledger.invalidate(path)
+        action = "覆盖" if previous_text is not None else "新建"
+        return ToolResult(
+            ok=True,
+            content=f"已{action} {path.relative_to(root)}，共 {len(content_bytes)} 字节。",
+        )
+
     def apply_patch(args: dict) -> ToolResult:
         """应用多文件补丁；失败即停，失效已改动路径并回执部分提交。"""
         patch_text = _required_text(args, "patch")
@@ -988,6 +1105,31 @@ def build_default_tools(
                 "required": ["path", "old_string", "new_string"],
             },
             handler=edit_file,
+        ),
+        "write_file": ToolSpec(
+            name="write_file",
+            description="新建或覆盖工作目录内的 UTF-8 文本文件；"
+            "自动创建缺失的父目录；"
+            "content 按原样写入，不自动添加换行；"
+            f"单文件最多 {MAX_FILE_BYTES} 字节；"
+            "原子写入并执行写后校验，校验失败时回滚；"
+            "已 read_file 的文件会校验读取后的版本；"
+            "会修改文件，只能在用户明确要求修改文件时调用",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "相对工作目录的文件路径",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "要写入的完整 UTF-8 文本内容",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+            handler=write_file,
         ),
         "apply_patch": ToolSpec(
             name="apply_patch",

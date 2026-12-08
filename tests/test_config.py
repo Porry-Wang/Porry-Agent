@@ -8,6 +8,7 @@ def test_defaults():
     assert s.model == "mock"
     assert s.max_turns == 50
     assert s.log_level == "INFO"
+    assert s.command_approval == "confirm"
 
 
 def test_env_override(monkeypatch):
@@ -15,13 +16,28 @@ def test_env_override(monkeypatch):
     assert load_settings().max_turns == 3
 
 
+def test_command_approval_env_override(monkeypatch):
+    monkeypatch.setenv("PORRY_AGENT_COMMAND_APPROVAL", "allow")
+    assert load_settings().command_approval == "allow"
+
+
+def test_invalid_command_approval_mentions_env_var(monkeypatch):
+    monkeypatch.setenv("PORRY_AGENT_COMMAND_APPROVAL", "sometimes")
+    with pytest.raises(ConfigError, match="PORRY_AGENT_COMMAND_APPROVAL"):
+        load_settings()
+
+
 def test_env_file_loaded(tmp_path):
-    (tmp_path / ".env").write_text("PORRY_AGENT_MODEL=deepseek-chat\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        "PORRY_AGENT_MODEL=deepseek-chat\n", encoding="utf-8"
+    )
     assert load_settings().model == "deepseek-chat"
 
 
 def test_env_file_found_from_subdirectory(tmp_path, monkeypatch):
-    (tmp_path / ".env").write_text("PORRY_AGENT_MODEL=deepseek-chat\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        "PORRY_AGENT_MODEL=deepseek-chat\n", encoding="utf-8"
+    )
     sub = tmp_path / "src" / "pkg"
     sub.mkdir(parents=True)
     monkeypatch.chdir(sub)
