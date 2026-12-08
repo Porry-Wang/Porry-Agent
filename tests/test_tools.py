@@ -8,7 +8,7 @@ import pytest
 import porry_agent.command_runner as command_module
 import porry_agent.patch as patch_module
 import porry_agent.tools as tools_module
-from porry_agent.command_runner import CommandResult
+from porry_agent.command_runner import CommandResult, CommandSessions
 from porry_agent.messages import ToolCall
 from porry_agent.tools import (
     ToolError,
@@ -31,9 +31,20 @@ def executor(workspace):
 
 
 @pytest.fixture()
-def command_executor(workspace):
+def command_sessions(workspace):
+    sessions = CommandSessions(workspace)
+    yield sessions
+    sessions.close()
+
+
+@pytest.fixture()
+def command_executor(workspace, command_sessions):
     return make_executor(
-        build_default_tools(workspace, approve_command=lambda request: True)
+        build_default_tools(
+            workspace,
+            approve_command=lambda request: True,
+            command_sessions=command_sessions,
+        )
     )
 
 
@@ -1079,9 +1090,12 @@ def test_run_command_tool_declares_execution_boundary(workspace):
         "command",
         "cwd",
         "timeout_seconds",
+        "background",
     }
     assert "不是操作系统沙箱" in spec.description
     assert "read_file" in spec.description
+    assert "write_stdin" in spec.description
+    assert "stop_command" in spec.description
 
 
 def test_run_command_executes_argv(command_executor):
@@ -1094,6 +1108,96 @@ def test_run_command_executes_argv(command_executor):
     assert "status=completed exit_code=0" in out
     assert "hello" in out
     assert "output_path=.porry_agent/commands/" in out
+
+
+def test_background_command_accepts_stdin_and_polls(command_executor):
+    started = call(
+        command_executor,
+        "run_command",
+        command=[
+            sys.executable,
+            "-u",
+            "-c",
+            "import sys; print('ready', flush=True); "
+            "print('echo=' + sys.stdin.readline().strip(), flush=True)",
+        ],
+        background=True,
+    )
+    session_id = started.split("session_id=", 1)[1].split()[0]
+
+    written = call(
+        command_executor,
+        "write_stdin",
+        session_id=session_id,
+        chars="hello\n",
+        yield_time_seconds=0.2,
+    )
+    completed = call(
+        command_executor,
+        "write_stdin",
+        session_id=session_id,
+        yield_time_seconds=0.2,
+    )
+
+    assert "status=running" in started or "status=completed" in started
+    assert f"session_id={session_id}" in written
+    assert "status=completed exit_code=0" in completed
+    assert "ready" in completed
+    assert "echo=hello" in completed
+
+
+def test_stop_command_terminates_background_process(command_executor):
+    started = call(
+        command_executor,
+        "run_command",
+        command=[
+            sys.executable,
+            "-u",
+            "-c",
+            "import time; print('started', flush=True); time.sleep(30)",
+        ],
+        background=True,
+    )
+    session_id = started.split("session_id=", 1)[1].split()[0]
+
+    stopped = call(command_executor, "stop_command", session_id=session_id)
+    repeated = call(command_executor, "stop_command", session_id=session_id)
+
+    assert "status=stopped" in stopped
+    assert "status=stopped" in repeated
+
+
+def test_background_session_tools_reject_unknown_session(command_executor):
+    polled = call(command_executor, "write_stdin", session_id="missing")
+    stopped = call(command_executor, "stop_command", session_id="missing")
+
+    assert "[工具错误 not_found]" in polled
+    assert "[工具错误 not_found]" in stopped
+
+
+def test_write_stdin_rejects_input_after_session_completion(command_executor):
+    started = call(
+        command_executor,
+        "run_command",
+        command=[sys.executable, "-c", "print('done')"],
+        background=True,
+    )
+    session_id = started.split("session_id=", 1)[1].split()[0]
+    call(
+        command_executor,
+        "write_stdin",
+        session_id=session_id,
+        yield_time_seconds=0.2,
+    )
+
+    out = call(
+        command_executor,
+        "write_stdin",
+        session_id=session_id,
+        chars="late input",
+    )
+
+    assert "[工具错误 session_closed]" in out
 
 
 def test_run_command_returns_nonzero_exit_code(command_executor):

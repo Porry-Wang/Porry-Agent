@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from porry_agent.command_runner import CommandRequest
+from porry_agent.command_runner import CommandRequest, CommandSessions
 from porry_agent.config import ConfigError, Settings, load_settings
 from porry_agent.logging_setup import setup_logging
 from porry_agent.loop import LoopError, run_loop
@@ -38,6 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     settings: Settings | None = None
+    sessions: CommandSessions | None = None
     try:
         overrides = {"model": args.model} if args.model is not None else {}
         settings = load_settings(**overrides)
@@ -60,9 +61,11 @@ def main(argv: list[str] | None = None) -> int:
                 return False
             return answer.strip().lower() in {"y", "yes"}
 
+        sessions = CommandSessions(settings.resolved_workspace_root)
         tools = build_default_tools(
             settings.resolved_workspace_root,
             approve_command=approve_command,
+            command_sessions=sessions,
         )
         provider = build_provider(settings, tools)
     except (ConfigError, ProviderError) as exc:
@@ -114,6 +117,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"运行失败：{exc}", file=sys.stderr)
         return 1
     finally:
+        if sessions is not None:
+            sessions.close()
         provider.close()
 
     print(f"[done] turns={result.turns} stop={result.stop_reason}")

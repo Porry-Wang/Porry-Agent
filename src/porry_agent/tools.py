@@ -16,10 +16,15 @@ from pydantic import BaseModel
 from porry_agent.atomic_write import AtomicWriteError
 from porry_agent.command_runner import (
     DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    DEFAULT_COMMAND_YIELD_SECONDS,
     MAX_COMMAND_ARGUMENTS,
+    MAX_COMMAND_INPUT_BYTES,
     MAX_COMMAND_TIMEOUT_SECONDS,
+    MAX_COMMAND_YIELD_SECONDS,
     CommandApproval,
     CommandError,
+    CommandResult,
+    CommandSessions,
     render_command_result,
     run_workspace_command,
 )
@@ -402,10 +407,12 @@ def build_default_tools(
     workspace_root: Path,
     *,
     approve_command: CommandApproval | None = None,
+    command_sessions: CommandSessions | None = None,
 ) -> dict[str, ToolSpec]:
     """构造默认工具集；handler 绑定工作目录，读取版本账本每套独立。"""
     root = workspace_root.resolve()
     read_ledger = ReadLedger()
+    sessions = command_sessions or CommandSessions(root)
 
     def read_file(args: dict) -> ToolResult:
         """分页读取文本文件，并把成功读取的路径记入版本账本。"""
@@ -777,6 +784,14 @@ def build_default_tools(
                 lines.append(f"- {item.path}（{item.hunk_count} 个 hunk）")
         return ToolResult(ok=True, content="\n".join(lines))
 
+    def render_command_tool_result(result: CommandResult) -> ToolResult:
+        content = render_command_result(result, root)
+        if result.stop_reason == "timeout":
+            return ToolResult(ok=False, content=content, error_type="command_timeout")
+        if result.stop_reason == "output_limit":
+            return ToolResult(ok=False, content=content, error_type="output_limit")
+        return ToolResult(ok=True, content=content)
+
     def run_command(args: dict) -> ToolResult:
         """执行一个获批准的 argv 命令，并返回内联预览与完整输出路径。"""
         try:
@@ -788,15 +803,34 @@ def build_default_tools(
                     "timeout_seconds", DEFAULT_COMMAND_TIMEOUT_SECONDS
                 ),
                 approve=approve_command,
+                background=args.get("background", False),
+                sessions=sessions,
             )
         except CommandError as exc:
             raise ToolError(exc.error_type, str(exc)) from exc
-        content = render_command_result(result, root)
-        if result.stop_reason == "timeout":
-            return ToolResult(ok=False, content=content, error_type="command_timeout")
-        if result.stop_reason == "output_limit":
-            return ToolResult(ok=False, content=content, error_type="output_limit")
-        return ToolResult(ok=True, content=content)
+        return render_command_tool_result(result)
+
+    def write_stdin(args: dict) -> ToolResult:
+        """向后台命令会话写入 stdin，或轮询当前状态与输出。"""
+        try:
+            result = sessions.write_stdin(
+                session_id=args.get("session_id"),
+                chars=args.get("chars", ""),
+                yield_time_seconds=args.get(
+                    "yield_time_seconds", DEFAULT_COMMAND_YIELD_SECONDS
+                ),
+            )
+        except CommandError as exc:
+            raise ToolError(exc.error_type, str(exc)) from exc
+        return render_command_tool_result(result)
+
+    def stop_command(args: dict) -> ToolResult:
+        """停止一个仍在运行的后台命令会话。"""
+        try:
+            result = sessions.stop(session_id=args.get("session_id"))
+        except CommandError as exc:
+            raise ToolError(exc.error_type, str(exc)) from exc
+        return render_command_tool_result(result)
 
     return {
         "list_directory": ToolSpec(
@@ -990,7 +1024,8 @@ def build_default_tools(
                 "只返回最多 16KiB 的尾部预览和 output_path，可用 read_file 续读完整日志；"
                 f"默认超时 {int(DEFAULT_COMMAND_TIMEOUT_SECONDS)} 秒，"
                 f"最大 {int(MAX_COMMAND_TIMEOUT_SECONDS)} 秒；"
-                "非零退出码是正常执行结果"
+                "background=true 时返回 session_id，用 write_stdin 轮询或输入、"
+                "用 stop_command 停止；非零退出码是正常执行结果"
             ),
             parameters={
                 "type": "object",
@@ -1014,10 +1049,63 @@ def build_default_tools(
                         "exclusiveMinimum": 0,
                         "maximum": MAX_COMMAND_TIMEOUT_SECONDS,
                     },
+                    "background": {
+                        "type": "boolean",
+                        "description": "是否后台运行；后台模式返回 session_id",
+                        "default": False,
+                    },
                 },
                 "required": ["command"],
             },
             handler=run_command,
+        ),
+        "write_stdin": ToolSpec(
+            name="write_stdin",
+            description=(
+                "向后台命令会话写入 stdin；chars 为空时只轮询状态；"
+                f"chars 最多 {MAX_COMMAND_INPUT_BYTES} 字节；"
+                "需要按行读取时 chars 应自行包含换行符；"
+                "返回当前状态、尾部预览和 output_path；会话结束后不能写入非空 chars"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "run_command 后台模式返回的会话 ID",
+                    },
+                    "chars": {
+                        "type": "string",
+                        "description": "要写入的原始文本，默认空字符串表示只轮询；"
+                        "按行读取时需自行包含换行符",
+                        "default": "",
+                    },
+                    "yield_time_seconds": {
+                        "type": "number",
+                        "description": "写入后等待多少秒再返回，默认 0.1",
+                        "default": DEFAULT_COMMAND_YIELD_SECONDS,
+                        "minimum": 0,
+                        "maximum": MAX_COMMAND_YIELD_SECONDS,
+                    },
+                },
+                "required": ["session_id"],
+            },
+            handler=write_stdin,
+        ),
+        "stop_command": ToolSpec(
+            name="stop_command",
+            description="停止一个仍在运行的后台命令会话；已结束的会话可重复调用",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "run_command 后台模式返回的会话 ID",
+                    }
+                },
+                "required": ["session_id"],
+            },
+            handler=stop_command,
         ),
     }
 
