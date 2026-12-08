@@ -323,6 +323,18 @@ def _resolve_file(root: Path, raw_path: str) -> Path:
     return path
 
 
+def _read_bounded(path: Path, display_path: str) -> bytes:
+    """最多读取单文件预算加一字节，防止检查后增长导致无界分配。"""
+    with path.open("rb") as stream:
+        data = stream.read(MAX_FILE_BYTES + 1)
+    if len(data) > MAX_FILE_BYTES:
+        raise PatchError(
+            "invalid_args",
+            f"文件 {display_path} 超过 {MAX_FILE_BYTES} 字节，暂不支持 apply_patch。",
+        )
+    return data
+
+
 def _source_lines(text: str, newline: str) -> tuple[list[str], bool]:
     if not text:
         return [], False
@@ -398,7 +410,7 @@ def _read_source(
                 "invalid_args",
                 f"文件 {display_path} 超过 {MAX_FILE_BYTES} 字节，暂不支持 apply_patch。",
             )
-        data = path.read_bytes()
+        data = _read_bounded(path, display_path)
         if read_ledger.contains(path) and not read_ledger.matches(path, data):
             raise PatchError(
                 "stale_read",
@@ -549,7 +561,7 @@ def _prepare_change(
 def _assert_source_current(change: _PreparedChange) -> None:
     if change.source is None or change.original is None:
         return
-    current = change.source.read_bytes().decode("utf-8")
+    current = _read_bounded(change.source, change.display_path).decode("utf-8")
     if current != change.original:
         raise PatchError(
             "stale_read",
@@ -643,7 +655,9 @@ def _verify_change(change: _PreparedChange) -> None:
             )
         return
     try:
-        current = change.target.read_bytes().decode("utf-8")
+        current = _read_bounded(change.target, change.target_display).decode("utf-8")
+    except PatchError as exc:
+        raise _ChangeFailure(exc, uncertain=_touched_paths(change)) from exc
     except UnicodeDecodeError as exc:
         raise _ChangeFailure(
             PatchError(

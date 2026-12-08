@@ -230,6 +230,108 @@ def test_patch_content_budget_allows_exact_boundary(tmp_path, monkeypatch):
     assert source.read_text(encoding="utf-8") == "new\n"
 
 
+def test_source_growth_after_stat_is_bounded(tmp_path, monkeypatch):
+    source = tmp_path / "file.py"
+    source.write_bytes(b"old\n")
+    monkeypatch.setattr(patch_module, "MAX_FILE_BYTES", 4)
+    real_open = Path.open
+    read_sizes = []
+
+    class GrowingStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size=-1):
+            read_sizes.append(size)
+            return b"x" * size
+
+    def growing_open(self, *args, **kwargs):
+        if self == source:
+            return GrowingStream()
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", growing_open)
+
+    error = assert_error(
+        "invalid_args",
+        apply_patch,
+        tmp_path,
+        ReadLedger(),
+        make_patch(("file.py", [["-old", "+new"]])),
+    )
+
+    assert "超过 4 字节" in str(error)
+    assert read_sizes == [5]
+    with real_open(source, "rb") as stream:
+        assert stream.read() == b"old\n"
+
+
+def test_source_growth_after_preflight_stops_before_second_write(
+    tmp_path, monkeypatch
+):
+    first = tmp_path / "first.py"
+    second = tmp_path / "second.py"
+    first.write_bytes(b"old\n")
+    second.write_bytes(b"old\n")
+    monkeypatch.setattr(patch_module, "MAX_FILE_BYTES", 4)
+    original_write = patch_module.atomic_write
+
+    def grow_second_after_first_write(path, text, **kwargs):
+        original_write(path, text, **kwargs)
+        if path == first:
+            second.write_bytes(b"xxxxx")
+
+    monkeypatch.setattr(patch_module, "atomic_write", grow_second_after_first_write)
+
+    error = assert_error(
+        "invalid_args",
+        apply_patch,
+        tmp_path,
+        ReadLedger(),
+        make_patch(
+            ("first.py", [["-old", "+new"]]),
+            ("second.py", [["-old", "+new"]]),
+        ),
+    )
+
+    assert error.applied == ("first.py",)
+    assert error.failed == "second.py"
+    assert error.uncertain == ()
+    assert error.pending == ()
+    assert first.read_bytes() == b"new\n"
+    assert second.read_bytes() == b"xxxxx"
+
+
+def test_target_growth_after_write_is_reported_as_uncertain(tmp_path, monkeypatch):
+    source = tmp_path / "file.py"
+    source.write_bytes(b"old\n")
+    monkeypatch.setattr(patch_module, "MAX_FILE_BYTES", 4)
+    original_write = patch_module.atomic_write
+
+    def grow_after_write(path, text, **kwargs):
+        original_write(path, text, **kwargs)
+        path.write_bytes(b"new\nxxxxx")
+
+    monkeypatch.setattr(patch_module, "atomic_write", grow_after_write)
+
+    error = assert_error(
+        "io_error",
+        apply_patch,
+        tmp_path,
+        ReadLedger(),
+        make_patch(("file.py", [["-old", "+new"]])),
+    )
+
+    assert error.applied == ()
+    assert error.failed == "file.py"
+    assert error.uncertain == ("file.py",)
+    assert error.pending == ()
+    assert source.read_bytes() == b"new\nxxxxx"
+
+
 def test_patch_content_budget_rejects_before_any_write(tmp_path, monkeypatch):
     source = tmp_path / "file.py"
     source.write_text("old\n", encoding="utf-8")
