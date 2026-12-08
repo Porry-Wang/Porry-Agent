@@ -17,6 +17,7 @@ from porry_agent.atomic_write import AtomicWriteError
 from porry_agent.file_state import ReadLedger
 from porry_agent.messages import ToolCall
 from porry_agent.patch import (
+    MAX_FILE_BYTES,
     MAX_MATCH_CANDIDATES,
     PatchError,
     apply_patch as apply_workspace_patch,
@@ -604,15 +605,23 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
         if not path.is_file():
             raise ToolError("not_found", f"文件不存在：{path.relative_to(root)}")
         try:
-            data = path.read_bytes()
+            with path.open("rb") as stream:
+                data = stream.read(MAX_FILE_BYTES + 1)
+        except OSError as exc:
+            raise ToolError(
+                "io_error", f"无法读取文件 {path.relative_to(root)}：{exc}"
+            ) from exc
+        if len(data) > MAX_FILE_BYTES:
+            raise ToolError(
+                "resource_limit",
+                f"文件 {path.relative_to(root)} 超过单次编辑上限 "
+                f"{MAX_FILE_BYTES} 字节。",
+            )
+        try:
             text = data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ToolError(
                 "unsupported_format", f"文件不是 UTF-8 文本：{path.relative_to(root)}"
-            ) from exc
-        except OSError as exc:
-            raise ToolError(
-                "io_error", f"无法读取文件 {path.relative_to(root)}：{exc}"
             ) from exc
         if read_ledger.contains(path) and not read_ledger.matches(path, data):
             raise ToolError(
@@ -645,6 +654,12 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
                 "请加长上下文使其唯一。",
             )
         updated = text.replace(old, new, 1)
+        if len(updated.encode("utf-8")) > MAX_FILE_BYTES:
+            raise ToolError(
+                "resource_limit",
+                f"文件 {path.relative_to(root)} 修改后超过单次编辑上限 "
+                f"{MAX_FILE_BYTES} 字节。",
+            )
         try:
             atomic_write(path, updated)
         except AtomicWriteError as exc:

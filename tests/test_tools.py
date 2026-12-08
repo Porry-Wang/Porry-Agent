@@ -601,6 +601,51 @@ def test_edit_file(executor, workspace):
     assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nthere\n"
 
 
+def test_edit_file_allows_exact_byte_budget(executor, workspace, monkeypatch):
+    monkeypatch.setattr(tools_module, "MAX_FILE_BYTES", 5)
+    source = workspace / "exact.txt"
+    source.write_bytes(b"12345")
+
+    out = call(
+        executor, "edit_file", path="exact.txt", old_string="1", new_string="x"
+    )
+
+    assert "已编辑 exact.txt" in out
+    assert source.read_bytes() == b"x2345"
+
+
+def test_edit_file_rejects_source_over_byte_budget(
+    executor, workspace, monkeypatch
+):
+    monkeypatch.setattr(tools_module, "MAX_FILE_BYTES", 5)
+    source = workspace / "large.txt"
+    source.write_bytes(b"123456")
+
+    out = call(
+        executor, "edit_file", path="large.txt", old_string="1", new_string="x"
+    )
+
+    assert "[工具错误 resource_limit]" in out
+    assert "超过单次编辑上限 5 字节" in out
+    assert source.read_bytes() == b"123456"
+
+
+def test_edit_file_rejects_updated_content_over_byte_budget(
+    executor, workspace, monkeypatch
+):
+    monkeypatch.setattr(tools_module, "MAX_FILE_BYTES", 5)
+    source = workspace / "growing.txt"
+    source.write_bytes(b"12345")
+
+    out = call(
+        executor, "edit_file", path="growing.txt", old_string="1", new_string="abcdef"
+    )
+
+    assert "[工具错误 resource_limit]" in out
+    assert "修改后超过单次编辑上限 5 字节" in out
+    assert source.read_bytes() == b"12345"
+
+
 def test_edit_without_prior_read(executor, workspace):
     out = call(
         executor, "edit_file", path="a.txt", old_string="world", new_string="there"
@@ -1247,7 +1292,7 @@ def test_edit_file_rolls_back_when_verify_read_fails(
     def flaky_read_bytes(self):
         if self == target:
             reads["count"] += 1
-            if reads["count"] >= 2:
+            if reads["count"] >= 1:
                 raise OSError("模拟校验读取失败")
         return real_read_bytes(self)
 
@@ -1271,7 +1316,7 @@ def test_edit_file_reports_when_rollback_fails(workspace, executor, monkeypatch)
     def flaky_read_bytes(self):
         if self == target:
             reads["count"] += 1
-            if reads["count"] >= 2:
+            if reads["count"] >= 1:
                 raise OSError("模拟校验读取失败")
         return real_read_bytes(self)
 
