@@ -1,13 +1,15 @@
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
 
+import porry_agent.command_runner as command_module
 import porry_agent.patch as patch_module
 import porry_agent.tools as tools_module
+from porry_agent.command_runner import CommandResult
 from porry_agent.messages import ToolCall
-from porry_agent.test_runner import TestRunResult as PytestRunResult
 from porry_agent.tools import (
     ToolError,
     ToolSpec,
@@ -26,6 +28,13 @@ def workspace(tmp_path):
 @pytest.fixture()
 def executor(workspace):
     return make_executor(build_default_tools(workspace))
+
+
+@pytest.fixture()
+def command_executor(workspace):
+    return make_executor(
+        build_default_tools(workspace, approve_command=lambda request: True)
+    )
 
 
 def call(executor, name, **args):
@@ -1059,70 +1068,185 @@ def test_search_tool_requires_query(workspace):
     assert tools["search_content"].parameters["required"] == ["query"]
 
 
-def test_run_tests_tool_declares_execution_boundary(workspace):
+def test_run_command_tool_declares_execution_boundary(workspace):
     tools = build_default_tools(workspace)
-    spec = tools["run_tests"]
+    spec = tools["run_command"]
 
+    assert "run_tests" not in tools
     assert spec.read_only is False
-    assert set(spec.parameters["properties"]) == {"path"}
-    assert "required" not in spec.parameters
-    assert "只能在用户明确要求运行测试时调用" in spec.description
-    assert "不是安全沙箱" in spec.description
-    assert "不接受自定义参数或 shell 命令" in spec.description
+    assert spec.parameters["required"] == ["command"]
+    assert set(spec.parameters["properties"]) == {
+        "command",
+        "cwd",
+        "timeout_seconds",
+    }
+    assert "不是操作系统沙箱" in spec.description
+    assert "read_file" in spec.description
 
 
-def test_run_tests_executes_pytest(executor, workspace):
-    tests = workspace / "tests"
-    tests.mkdir()
-    (tests / "test_ok.py").write_text(
-        "def test_ok():\n    assert True\n", encoding="utf-8"
+def test_run_command_executes_argv(command_executor):
+    out = call(
+        command_executor,
+        "run_command",
+        command=[sys.executable, "-c", "print('hello')"],
     )
-
-    out = call(executor, "run_tests", path="tests")
 
     assert "status=completed exit_code=0" in out
-    assert "1 passed" in out
+    assert "hello" in out
+    assert "output_path=.porry_agent/commands/" in out
 
 
-def test_run_tests_returns_failure_exit_code(executor, workspace):
-    tests = workspace / "tests"
-    tests.mkdir()
-    (tests / "test_bad.py").write_text(
-        "def test_bad():\n    assert False\n", encoding="utf-8"
+def test_run_command_returns_nonzero_exit_code(command_executor):
+    out = call(
+        command_executor,
+        "run_command",
+        command=[sys.executable, "-c", "raise SystemExit(3)"],
     )
 
-    out = call(executor, "run_tests", path="tests")
-
-    assert "status=completed exit_code=1" in out
-    assert "1 failed" in out
+    assert "status=completed exit_code=3" in out
     assert "[工具错误" not in out
 
 
-def test_run_tests_maps_path_error(executor):
-    out = call(executor, "run_tests", path="missing")
+def test_run_command_maps_missing_cwd(command_executor):
+    out = call(
+        command_executor,
+        "run_command",
+        command=[sys.executable, "-c", "pass"],
+        cwd="missing",
+    )
 
     assert "[工具错误 not_found]" in out
 
 
-def test_run_tests_maps_timeout(executor, monkeypatch):
-    def timeout_result(root, raw_path):
-        return PytestRunResult(None, "partial", 0.1, "timeout")
+def test_run_command_rejects_cwd_escape(command_executor):
+    out = call(
+        command_executor,
+        "run_command",
+        command=[sys.executable, "-c", "pass"],
+        cwd="../outside",
+    )
 
-    monkeypatch.setattr(tools_module, "run_pytest", timeout_result)
+    assert "[工具错误 outside_workspace]" in out
 
-    out = call(executor, "run_tests")
 
-    assert "[工具错误 test_timeout]" in out
+def test_run_command_requires_approval(workspace):
+    requests = []
+
+    def deny(request):
+        requests.append(request)
+        return False
+
+    executor = make_executor(build_default_tools(workspace, approve_command=deny))
+
+    out = call(
+        executor,
+        "run_command",
+        command=[sys.executable, "-c", "print('must not run')"],
+    )
+
+    assert "[工具错误 permission_denied]" in out
+    assert len(requests) == 1
+    assert requests[0].argv[0] == sys.executable
+    assert not (workspace / ".porry_agent").exists()
+
+
+def test_run_command_writes_large_output_to_artifact(command_executor, workspace):
+    out = call(
+        command_executor,
+        "run_command",
+        command=[sys.executable, "-c", "print('x' * 100000)"],
+    )
+
+    output_path = out.split("output_path=", 1)[1].split()[0]
+    artifact = workspace / output_path
+
+    assert artifact.is_file()
+    assert artifact.stat().st_size == 100_001
+    assert len(out) < 20_000
+    assert "preview=tail" in out
+    assert "read_file" in build_default_tools(workspace)["run_command"].description
+
+
+def test_run_command_filters_environment(command_executor, monkeypatch):
+    monkeypatch.setenv("OPENLUX_API_KEY", "not-real")
+    monkeypatch.setenv("PORRY_AGENT_SECRET_TEST_VALUE", "do-not-inherit")
+
+    out = call(
+        command_executor,
+        "run_command",
+        command=[
+            sys.executable,
+            "-c",
+            "import os; print('OPENLUX_API_KEY' in os.environ); "
+            "print('PORRY_AGENT_SECRET_TEST_VALUE' in os.environ)",
+        ],
+    )
+
+    assert "status=completed exit_code=0" in out
+    assert "False\nFalse" in out
+
+
+def test_run_command_times_out_and_returns_partial_output(command_executor):
+    out = call(
+        command_executor,
+        "run_command",
+        command=[
+            sys.executable,
+            "-c",
+            "import time; print('started', flush=True); time.sleep(5)",
+        ],
+        timeout_seconds=0.1,
+    )
+
+    assert "[工具错误 command_timeout]" in out
+    assert "status=timeout" in out
+    assert "started" in out
+
+
+def test_run_command_limits_output_on_disk(command_executor, workspace, monkeypatch):
+    monkeypatch.setattr(command_module, "MAX_COMMAND_OUTPUT_BYTES", 1024)
+
+    out = call(
+        command_executor,
+        "run_command",
+        command=[sys.executable, "-c", "print('x' * 10000)"],
+    )
+
+    output_path = out.split("output_path=", 1)[1].split()[0]
+    assert "[工具错误 output_limit]" in out
+    assert "output_truncated=true" in out
+    assert (workspace / output_path).stat().st_size == 1024
+
+
+def test_run_command_maps_timeout(workspace, monkeypatch):
+    output_path = workspace / ".porry_agent" / "commands" / "timeout.log"
+
+    def timeout_result(root, **kwargs):
+        return CommandResult(None, 0.1, "timeout", output_path, 7, "partial")
+
+    monkeypatch.setattr(tools_module, "run_workspace_command", timeout_result)
+    executor = make_executor(
+        build_default_tools(workspace, approve_command=lambda request: True)
+    )
+
+    out = call(executor, "run_command", command=["anything"])
+
+    assert "[工具错误 command_timeout]" in out
     assert "status=timeout" in out
 
 
-def test_run_tests_maps_output_limit(executor, monkeypatch):
-    def limited_result(root, raw_path):
-        return PytestRunResult(-15, "partial", 0.1, "output_limit")
+def test_run_command_maps_output_limit(workspace, monkeypatch):
+    output_path = workspace / ".porry_agent" / "commands" / "limited.log"
 
-    monkeypatch.setattr(tools_module, "run_pytest", limited_result)
+    def limited_result(root, **kwargs):
+        return CommandResult(-15, 0.1, "output_limit", output_path, 7, "partial")
 
-    out = call(executor, "run_tests")
+    monkeypatch.setattr(tools_module, "run_workspace_command", limited_result)
+    executor = make_executor(
+        build_default_tools(workspace, approve_command=lambda request: True)
+    )
+
+    out = call(executor, "run_command", command=["anything"])
 
     assert "[工具错误 output_limit]" in out
     assert "output_truncated=true" in out

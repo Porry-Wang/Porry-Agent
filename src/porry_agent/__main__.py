@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+from porry_agent.command_runner import CommandRequest
 from porry_agent.config import ConfigError, Settings, load_settings
 from porry_agent.logging_setup import setup_logging
 from porry_agent.loop import LoopError, run_loop
@@ -41,7 +42,28 @@ def main(argv: list[str] | None = None) -> int:
         overrides = {"model": args.model} if args.model is not None else {}
         settings = load_settings(**overrides)
         setup_logging(settings.log_level)
-        tools = build_default_tools(settings.resolved_workspace_root)
+
+        def approve_command(request: CommandRequest) -> bool:
+            if settings.command_approval == "allow":
+                return True
+            print(
+                f"[command] cwd={request.cwd} argv={request.argv!r}",
+                file=sys.stderr,
+            )
+            print(
+                "[command] 命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。",
+                file=sys.stderr,
+            )
+            try:
+                answer = input("允许执行该命令？[y/N] ")
+            except (EOFError, KeyboardInterrupt):
+                return False
+            return answer.strip().lower() in {"y", "yes"}
+
+        tools = build_default_tools(
+            settings.resolved_workspace_root,
+            approve_command=approve_command,
+        )
         provider = build_provider(settings, tools)
     except (ConfigError, ProviderError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)

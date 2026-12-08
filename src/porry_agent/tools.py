@@ -14,6 +14,15 @@ from typing import TypeVar
 from pydantic import BaseModel
 
 from porry_agent.atomic_write import AtomicWriteError
+from porry_agent.command_runner import (
+    DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    MAX_COMMAND_ARGUMENTS,
+    MAX_COMMAND_TIMEOUT_SECONDS,
+    CommandApproval,
+    CommandError,
+    render_command_result,
+    run_workspace_command,
+)
 from porry_agent.file_state import ReadLedger
 from porry_agent.messages import ToolCall
 from porry_agent.patch import (
@@ -25,13 +34,6 @@ from porry_agent.patch import (
     detect_newline,
 )
 from porry_agent.resource_budget import ResourceBudget, ResourceLimitError
-from porry_agent.test_runner import (
-    DEFAULT_TEST_TIMEOUT_SECONDS,
-    MAX_TEST_OUTPUT_BYTES,
-    TestRunError,
-    render_test_result,
-    run_pytest,
-)
 
 DEFAULT_RESULT_LIMIT = 100
 MAX_RESULT_LIMIT = 500
@@ -396,7 +398,11 @@ def _render_patch_receipt(exc: PatchError) -> str:
     return "\n".join(lines)
 
 
-def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
+def build_default_tools(
+    workspace_root: Path,
+    *,
+    approve_command: CommandApproval | None = None,
+) -> dict[str, ToolSpec]:
     """构造默认工具集；handler 绑定工作目录，读取版本账本每套独立。"""
     root = workspace_root.resolve()
     read_ledger = ReadLedger()
@@ -771,15 +777,23 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
                 lines.append(f"- {item.path}（{item.hunk_count} 个 hunk）")
         return ToolResult(ok=True, content="\n".join(lines))
 
-    def run_tests(args: dict) -> ToolResult:
-        """运行固定的 pytest 命令，并映射路径、超时和输出限制错误。"""
+    def run_command(args: dict) -> ToolResult:
+        """执行一个获批准的 argv 命令，并返回内联预览与完整输出路径。"""
         try:
-            result = run_pytest(root, args.get("path", "."))
-        except TestRunError as exc:
+            result = run_workspace_command(
+                root,
+                command=args.get("command"),
+                cwd=args.get("cwd", "."),
+                timeout_seconds=args.get(
+                    "timeout_seconds", DEFAULT_COMMAND_TIMEOUT_SECONDS
+                ),
+                approve=approve_command,
+            )
+        except CommandError as exc:
             raise ToolError(exc.error_type, str(exc)) from exc
-        content = render_test_result(result)
+        content = render_command_result(result, root)
         if result.stop_reason == "timeout":
-            return ToolResult(ok=False, content=content, error_type="test_timeout")
+            return ToolResult(ok=False, content=content, error_type="command_timeout")
         if result.stop_reason == "output_limit":
             return ToolResult(ok=False, content=content, error_type="output_limit")
         return ToolResult(ok=True, content=content)
@@ -965,28 +979,45 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
             },
             handler=apply_patch,
         ),
-        "run_tests": ToolSpec(
-            name="run_tests",
+        "run_command": ToolSpec(
+            name="run_command",
             description=(
-                "只运行 pytest，不接受自定义参数或 shell 命令；"
-                "path 必须是工作区内的目录或 test_*.py、*_test.py 文件；"
-                f"默认超时 {int(DEFAULT_TEST_TIMEOUT_SECONDS)} 秒，"
-                f"输出最多 {MAX_TEST_OUTPUT_BYTES} 字节；"
-                "测试失败会返回 pytest 退出码；"
-                "测试代码仍可任意执行 Python、读写文件和联网，不是安全沙箱；"
-                "只能在用户明确要求运行测试时调用"
+                "在工作区内执行 argv 命令；command 是参数数组，不是 shell 字符串；"
+                "需要管道、重定向或 shell 语法时，显式把 bash 或 powershell 作为命令；"
+                "命令可能修改文件、启动子进程和访问网络，不是操作系统沙箱；"
+                "只继承 PATH、HOME、TEMP 等基础环境变量，不继承供应商密钥或代理；"
+                "执行前按当前权限策略审批；stdout 与 stderr 合并写入工作区输出文件；"
+                "只返回最多 16KiB 的尾部预览和 output_path，可用 read_file 续读完整日志；"
+                f"默认超时 {int(DEFAULT_COMMAND_TIMEOUT_SECONDS)} 秒，"
+                f"最大 {int(MAX_COMMAND_TIMEOUT_SECONDS)} 秒；"
+                "非零退出码是正常执行结果"
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "path": {
+                    "command": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": MAX_COMMAND_ARGUMENTS,
+                        "description": "可执行文件及其参数，例如 [\"uv\", \"run\", \"pytest\"]",
+                    },
+                    "cwd": {
                         "type": "string",
-                        "description": "相对工作目录的测试目录或测试文件，默认当前工作目录",
+                        "description": "相对工作目录的命令工作目录，默认当前工作目录",
                         "default": ".",
-                    }
+                    },
+                    "timeout_seconds": {
+                        "type": "number",
+                        "description": "超时秒数，超过后终止整个进程组",
+                        "default": DEFAULT_COMMAND_TIMEOUT_SECONDS,
+                        "exclusiveMinimum": 0,
+                        "maximum": MAX_COMMAND_TIMEOUT_SECONDS,
+                    },
                 },
+                "required": ["command"],
             },
-            handler=run_tests,
+            handler=run_command,
         ),
     }
 

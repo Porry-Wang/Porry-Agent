@@ -1,0 +1,224 @@
+import sys
+import time
+
+import pytest
+
+from porry_agent.command_runner import (
+    MAX_COMMAND_INPUT_BYTES,
+    CommandError,
+    CommandSessions,
+)
+
+
+@pytest.fixture()
+def sessions(tmp_path):
+    manager = CommandSessions(tmp_path)
+    yield manager
+    manager.close()
+
+
+def start_sleep(sessions, *, timeout_seconds=5):
+    return sessions.start(
+        command=[
+            sys.executable,
+            "-u",
+            "-c",
+            "import time; print('started', flush=True); time.sleep(30)",
+        ],
+        timeout_seconds=timeout_seconds,
+        approve=lambda request: True,
+    )
+
+
+def poll_until_finished(sessions, session_id, *, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = sessions.write_stdin(session_id=session_id, yield_time_seconds=0.01)
+        if result.stop_reason != "running":
+            return result
+    raise AssertionError("命令会话在预期时间内没有结束。")
+
+
+def test_background_start_returns_session_and_output_path(sessions, tmp_path):
+    result = start_sleep(sessions)
+
+    assert result.session_id is not None
+    assert result.stop_reason == "running"
+    assert result.exit_code is None
+    assert result.output_path.is_relative_to(tmp_path)
+    assert result.output_path.is_file()
+
+
+def test_background_stdin_round_trip(sessions):
+    started = sessions.start(
+        command=[
+            sys.executable,
+            "-u",
+            "-c",
+            "import sys; print('ready', flush=True); "
+            "print('echo=' + sys.stdin.readline().strip(), flush=True)",
+        ],
+        approve=lambda request: True,
+    )
+    assert started.session_id is not None
+
+    written = sessions.write_stdin(
+        session_id=started.session_id,
+        chars="hello\n",
+        yield_time_seconds=0.1,
+    )
+    completed = poll_until_finished(sessions, started.session_id)
+
+    assert written.session_id == started.session_id
+    assert completed.stop_reason == "completed"
+    assert completed.exit_code == 0
+    assert "ready" in completed.preview
+    assert "echo=hello" in completed.preview
+
+
+def test_background_stop_is_idempotent(sessions):
+    started = start_sleep(sessions)
+    assert started.session_id is not None
+    process = sessions._sessions[started.session_id].process
+
+    stopped = sessions.stop(session_id=started.session_id)
+    repeated = sessions.stop(session_id=started.session_id)
+
+    assert stopped.stop_reason == "stopped"
+    assert repeated.stop_reason == "stopped"
+    assert process.poll() is not None
+    assert process.stdin is not None and process.stdin.closed
+
+
+def test_background_timeout_returns_partial_output(sessions):
+    started = sessions.start(
+        command=[
+            sys.executable,
+            "-u",
+            "-c",
+            "import time; print('before-timeout', flush=True); time.sleep(30)",
+        ],
+        timeout_seconds=0.1,
+        approve=lambda request: True,
+    )
+    assert started.session_id is not None
+
+    result = poll_until_finished(sessions, started.session_id)
+
+    assert result.stop_reason == "timeout"
+    assert "before-timeout" in result.preview
+
+
+def test_monitor_enforces_timeout_without_polling(sessions):
+    started = sessions.start(
+        command=[
+            sys.executable,
+            "-u",
+            "-c",
+            "import time; print('started', flush=True); time.sleep(30)",
+        ],
+        timeout_seconds=0.2,
+        approve=lambda request: True,
+    )
+    assert started.session_id is not None
+    process = sessions._sessions[started.session_id].process
+    deadline = time.monotonic() + 3
+
+    while process.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert process.poll() is not None
+    result = poll_until_finished(sessions, started.session_id)
+    assert result.stop_reason == "timeout"
+
+
+def test_background_output_limit_truncates_artifact(sessions, monkeypatch):
+    monkeypatch.setattr("porry_agent.command_runner.MAX_COMMAND_OUTPUT_BYTES", 1024)
+    started = sessions.start(
+        command=[
+            sys.executable,
+            "-u",
+            "-c",
+            "import time; print('x' * 10000, flush=True); time.sleep(30)",
+        ],
+        approve=lambda request: True,
+    )
+    assert started.session_id is not None
+
+    result = poll_until_finished(sessions, started.session_id)
+
+    assert result.stop_reason == "output_limit"
+    assert result.output_bytes == 1024
+    assert result.output_path.stat().st_size == 1024
+    assert len(result.preview.encode("utf-8")) <= 16 * 1024
+
+
+def test_completed_background_output_limit_is_reported(sessions, monkeypatch):
+    monkeypatch.setattr("porry_agent.command_runner.MAX_COMMAND_OUTPUT_BYTES", 1024)
+    started = sessions.start(
+        command=[sys.executable, "-c", "print('x' * 10000)"],
+        approve=lambda request: True,
+    )
+    assert started.session_id is not None
+
+    result = poll_until_finished(sessions, started.session_id)
+
+    assert result.stop_reason == "output_limit"
+    assert result.output_path.stat().st_size == 1024
+
+
+def test_unknown_session_is_rejected(sessions):
+    with pytest.raises(CommandError) as polled:
+        sessions.write_stdin(session_id="missing")
+    with pytest.raises(CommandError) as stopped:
+        sessions.stop(session_id="missing")
+
+    assert polled.value.error_type == "not_found"
+    assert stopped.value.error_type == "not_found"
+
+
+def test_finished_session_rejects_nonempty_stdin(sessions):
+    started = sessions.start(
+        command=[sys.executable, "-c", "print('done')"],
+        approve=lambda request: True,
+    )
+    assert started.session_id is not None
+    process = sessions._sessions[started.session_id].process
+    completed = poll_until_finished(sessions, started.session_id)
+    assert completed.stop_reason == "completed"
+    assert process.stdin is not None and process.stdin.closed
+
+    with pytest.raises(CommandError) as raised:
+        sessions.write_stdin(session_id=started.session_id, chars="late")
+
+    assert raised.value.error_type == "session_closed"
+    repeated = sessions.write_stdin(session_id=started.session_id)
+    assert repeated.stop_reason == "completed"
+
+
+def test_stdin_limit_counts_utf8_bytes(sessions):
+    started = start_sleep(sessions)
+    assert started.session_id is not None
+
+    with pytest.raises(CommandError) as raised:
+        sessions.write_stdin(
+            session_id=started.session_id,
+            chars="é" * (MAX_COMMAND_INPUT_BYTES // 2 + 1),
+        )
+
+    assert raised.value.error_type == "invalid_args"
+    assert "字节" in str(raised.value)
+
+
+def test_close_stops_active_process_and_rejects_new_sessions(sessions):
+    started = start_sleep(sessions)
+    assert started.session_id is not None
+    process = sessions._sessions[started.session_id].process
+
+    sessions.close()
+    sessions.close()
+
+    assert process.poll() is not None
+    with pytest.raises(CommandError) as raised:
+        start_sleep(sessions)
+    assert raised.value.error_type == "session_closed"

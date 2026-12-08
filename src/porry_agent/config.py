@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     # 运行上限
     max_turns: int = Field(default=50, gt=0)
 
+    # 命令执行权限：confirm 逐次确认；allow 供明确的自动化场景使用
+    command_approval: Literal["confirm", "allow"] = "confirm"
+
     # 路径
     workspace_root: Path | None = None
 
