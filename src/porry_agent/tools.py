@@ -654,7 +654,8 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
                 "请加长上下文使其唯一。",
             )
         updated = text.replace(old, new, 1)
-        if len(updated.encode("utf-8")) > MAX_FILE_BYTES:
+        updated_bytes = updated.encode("utf-8")
+        if len(updated_bytes) > MAX_FILE_BYTES:
             raise ToolError(
                 "resource_limit",
                 f"文件 {path.relative_to(root)} 修改后超过单次编辑上限 "
@@ -683,7 +684,9 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
                 retryable=True,
             ) from exc
         try:
-            verified = path.read_bytes() == updated.encode("utf-8")
+            with path.open("rb") as stream:
+                verified_bytes = stream.read(MAX_FILE_BYTES + 1)
+            verified = verified_bytes == updated_bytes
         except OSError:
             verified = False
         if not verified:

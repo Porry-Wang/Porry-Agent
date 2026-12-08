@@ -646,6 +646,57 @@ def test_edit_file_rejects_updated_content_over_byte_budget(
     assert source.read_bytes() == b"12345"
 
 
+def test_edit_file_bounds_verify_read_when_file_grows_after_write(
+    executor, workspace, monkeypatch
+):
+    monkeypatch.setattr(tools_module, "MAX_FILE_BYTES", 12)
+    target = workspace / "a.txt"
+    original = target.read_bytes()
+    real_open = Path.open
+    real_atomic_write = tools_module.atomic_write
+    reads = {"count": 0}
+    writes = {"count": 0}
+    read_sizes: list[int] = []
+
+    class OversizedStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size: int = -1) -> bytes:
+            read_sizes.append(size)
+            return b"x" * size
+
+    def growing_write(path, text, **kwargs):
+        writes["count"] += 1
+        real_atomic_write(path, text, **kwargs)
+        if writes["count"] == 1:
+            with real_open(target, "ab") as stream:
+                stream.write(b"x" * 100)
+
+    def growing_open(self, *args, **kwargs):
+        if self == target:
+            reads["count"] += 1
+            if reads["count"] >= 2:
+                return OversizedStream()
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(tools_module, "atomic_write", growing_write)
+    monkeypatch.setattr(Path, "open", growing_open)
+
+    out = call(
+        executor, "edit_file", path="a.txt", old_string="world", new_string="x"
+    )
+
+    assert "[工具错误 io_error]" in out
+    assert "已回滚原内容" in out
+    assert read_sizes == [13]
+    with real_open(target, "rb") as stream:
+        assert stream.read() == original
+
+
 def test_edit_without_prior_read(executor, workspace):
     out = call(
         executor, "edit_file", path="a.txt", old_string="world", new_string="there"
@@ -1286,17 +1337,24 @@ def test_edit_file_rolls_back_when_verify_read_fails(
 ):
     target = workspace / "a.txt"
     call(executor, "read_file", path="a.txt")
-    real_read_bytes = Path.read_bytes
+    real_open = Path.open
     reads = {"count": 0}
 
-    def flaky_read_bytes(self):
+    class FailingStream:
+        def __enter__(self):
+            raise OSError("模拟校验读取失败")
+
+        def __exit__(self, *args):
+            return False
+
+    def flaky_open(self, *args, **kwargs):
         if self == target:
             reads["count"] += 1
-            if reads["count"] >= 1:
-                raise OSError("模拟校验读取失败")
-        return real_read_bytes(self)
+            if reads["count"] >= 2:
+                return FailingStream()
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", flaky_read_bytes)
+    monkeypatch.setattr(Path, "open", flaky_open)
 
     out = call(
         executor, "edit_file", path="a.txt", old_string="world", new_string="there"
@@ -1304,23 +1362,31 @@ def test_edit_file_rolls_back_when_verify_read_fails(
 
     assert "[工具错误 io_error]" in out
     assert "已回滚原内容" in out
-    assert real_read_bytes(target) == b"hello\nworld\n"
+    with real_open(target, "rb") as stream:
+        assert stream.read() == b"hello\nworld\n"
 
 
 def test_edit_file_reports_when_rollback_fails(workspace, executor, monkeypatch):
     target = workspace / "a.txt"
     call(executor, "read_file", path="a.txt")
-    real_read_bytes = Path.read_bytes
+    real_open = Path.open
     reads = {"count": 0}
 
-    def flaky_read_bytes(self):
+    class FailingStream:
+        def __enter__(self):
+            raise OSError("模拟校验读取失败")
+
+        def __exit__(self, *args):
+            return False
+
+    def flaky_open(self, *args, **kwargs):
         if self == target:
             reads["count"] += 1
-            if reads["count"] >= 1:
-                raise OSError("模拟校验读取失败")
-        return real_read_bytes(self)
+            if reads["count"] >= 2:
+                return FailingStream()
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", flaky_read_bytes)
+    monkeypatch.setattr(Path, "open", flaky_open)
     real_atomic_write = tools_module.atomic_write
     writes = {"count": 0}
 
@@ -1339,7 +1405,8 @@ def test_edit_file_reports_when_rollback_fails(workspace, executor, monkeypatch)
     assert "[工具错误 io_error]" in out
     assert "回滚失败" in out
     assert "人工检查" in out
-    assert real_read_bytes(target) == b"hello\nthere\n"
+    with real_open(target, "rb") as stream:
+        assert stream.read() == b"hello\nthere\n"
 
 
 def test_edit_file_multiple_matches_error_is_bounded(workspace, executor):
