@@ -37,6 +37,7 @@ MAX_RESULT_LIMIT = 500
 DEFAULT_READ_LIMIT = 100
 MAX_READ_LIMIT = 500
 MAX_READ_CHARACTERS = 32_000
+MAX_READ_FILE_BYTES = 4_000_000
 DEFAULT_SEARCH_LIMIT = 50
 MAX_SEARCH_LIMIT = 200
 MAX_SEARCH_LINE_LENGTH = 500
@@ -421,16 +422,24 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
                 f"char_offset 必须是非负整数，当前值：{char_offset!r}。",
             )
         try:
-            data = path.read_bytes()
+            with path.open("rb") as stream:
+                data = stream.read(MAX_READ_FILE_BYTES + 1)
+        except OSError as exc:
+            raise ToolError(
+                "io_error", f"无法读取文件 {path.relative_to(root)}：{exc}"
+            ) from exc
+        if len(data) > MAX_READ_FILE_BYTES:
+            raise ToolError(
+                "resource_limit",
+                f"文件 {path.relative_to(root)} 超过单次读取上限 "
+                f"{MAX_READ_FILE_BYTES} 字节。",
+            )
+        try:
             text = data.decode("utf-8")
             text = text.replace("\r\n", "\n").replace("\r", "\n")
         except UnicodeDecodeError as exc:
             raise ToolError(
                 "unsupported_format", f"文件不是 UTF-8 文本：{path.relative_to(root)}"
-            ) from exc
-        except OSError as exc:
-            raise ToolError(
-                "io_error", f"无法读取文件 {path.relative_to(root)}：{exc}"
             ) from exc
         lines, trailing_newline = _split_text_lines(text)
         if offset > len(lines) or (offset == len(lines) and char_offset):
@@ -867,7 +876,9 @@ def build_default_tools(workspace_root: Path) -> dict[str, ToolSpec]:
         "read_file": ToolSpec(
             name="read_file",
             description="分页读取工作目录内的 UTF-8 文本文件；默认 100 行、最多 500 行；"
-            "单次输出最多 32000 字符；未读完时返回 next_offset 与 next_char_offset 续读信息",
+            f"单文件最多 {MAX_READ_FILE_BYTES} 字节；"
+            "单次输出最多 32000 字符；"
+            "未读完时返回 next_offset 与 next_char_offset 续读信息",
             parameters={
                 "type": "object",
                 "properties": {

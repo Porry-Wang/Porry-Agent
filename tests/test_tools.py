@@ -135,6 +135,39 @@ def test_read_file_rejects_non_utf8(executor, workspace):
     assert "unsupported_format" in call(executor, "read_file", path="blob.bin")
 
 
+def test_read_file_allows_exact_byte_budget(executor, workspace, monkeypatch):
+    monkeypatch.setattr(tools_module, "MAX_READ_FILE_BYTES", 5)
+    (workspace / "exact.txt").write_bytes(b"12345")
+
+    assert call(executor, "read_file", path="exact.txt") == "12345"
+
+
+def test_read_file_rejects_content_over_byte_budget(executor, workspace, monkeypatch):
+    monkeypatch.setattr(tools_module, "MAX_READ_FILE_BYTES", 5)
+    (workspace / "large.txt").write_bytes(b"123456")
+
+    out = call(executor, "read_file", path="large.txt")
+
+    assert "[工具错误 resource_limit]" in out
+    assert "超过单次读取上限 5 字节" in out
+
+
+def test_read_file_budget_failure_does_not_record_version(
+    executor, workspace, monkeypatch
+):
+    monkeypatch.setattr(tools_module, "MAX_READ_FILE_BYTES", 5)
+    source = workspace / "large.txt"
+    source.write_bytes(b"123456")
+    assert "resource_limit" in call(executor, "read_file", path="large.txt")
+
+    edited = call(
+        executor, "edit_file", path="large.txt", old_string="1", new_string="x"
+    )
+
+    assert "已编辑 large.txt" in edited
+    assert source.read_bytes() == b"x23456"
+
+
 def test_read_missing(executor):
     out = call(executor, "read_file", path="nope.txt")
     assert "not_found" in out
