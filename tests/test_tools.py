@@ -447,7 +447,7 @@ def test_search_content_skips_non_utf8_files(executor, workspace):
     )
 
 
-def test_search_content_truncates_long_lines(executor, workspace):
+def test_search_content_truncates_long_lines_around_match(executor, workspace):
     (workspace / "long.py").write_text(
         "x" * 600 + "needle\n", encoding="utf-8"
     )
@@ -455,7 +455,52 @@ def test_search_content_truncates_long_lines(executor, workspace):
     assert "[file] long.py" in out
     assert "  1:" in out
     assert "…" in out
-    assert "needle" not in out
+    assert "needle" in out
+    assert "x" * 600 not in out
+
+
+def test_search_content_keeps_query_crossing_truncation_boundary(
+    executor, workspace
+):
+    query = "n" * 20
+    (workspace / "boundary.py").write_text(
+        "x" * 490 + query + "y" * 600 + "\n", encoding="utf-8"
+    )
+
+    out = call(executor, "search_content", query=query)
+
+    assert query in out
+    assert "…" in out
+
+
+def test_search_content_keeps_prefix_truncation_when_match_is_near_start(
+    executor, workspace
+):
+    (workspace / "prefix.py").write_text(
+        "needle" + "x" * 600 + "\n", encoding="utf-8"
+    )
+
+    out = call(executor, "search_content", query="needle")
+
+    assert "needle" in out
+    assert "needle" + "x" * 494 in out
+    assert "…" in out
+
+
+def test_search_content_bounds_snippet_when_query_exceeds_line_budget(
+    executor, workspace, monkeypatch
+):
+    monkeypatch.setattr(tools_module, "MAX_SEARCH_LINE_LENGTH", 32)
+    query = "q" * 40
+    (workspace / "query.py").write_text(
+        "x" * 100 + query + "y" * 100 + "\n", encoding="utf-8"
+    )
+
+    out = call(executor, "search_content", query=query)
+
+    assert "q" * 32 in out
+    assert "q" * 33 not in out
+    assert "…" in out
 
 
 @pytest.mark.parametrize("args", [{}, {"query": ""}, {"query": 1}])

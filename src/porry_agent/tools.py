@@ -414,6 +414,28 @@ def _format_search_matches(
     return content
 
 
+def _truncate_search_line(line: str, query: str) -> str:
+    """截断超长命中行，并在预算允许时完整保留首个查询词。"""
+    if len(line) <= MAX_SEARCH_LINE_LENGTH:
+        return line
+    match_start = line.find(query)
+    if match_start + len(query) <= MAX_SEARCH_LINE_LENGTH:
+        return line[:MAX_SEARCH_LINE_LENGTH] + "…"
+    if len(query) >= MAX_SEARCH_LINE_LENGTH:
+        start = match_start
+    else:
+        context = MAX_SEARCH_LINE_LENGTH - len(query)
+        start = max(0, match_start - context // 2)
+    end = min(len(line), start + MAX_SEARCH_LINE_LENGTH)
+    start = max(0, end - MAX_SEARCH_LINE_LENGTH)
+    snippet = line[start:end]
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(line):
+        snippet += "…"
+    return snippet
+
+
 def _render_patch_receipt(exc: PatchError) -> str:
     """把部分提交回执渲染成工具层错误文本；预检阶段失败不附带回执。"""
 
@@ -624,8 +646,7 @@ def build_default_tools(
                         continue
                     match_budget.consume(1)
                     line = line.rstrip("\r\n")
-                    if len(line) > MAX_SEARCH_LINE_LENGTH:
-                        line = line[:MAX_SEARCH_LINE_LENGTH] + "…"
+                    line = _truncate_search_line(line, query)
                     if offset <= total < offset + limit:
                         matches.append((relative, f"{line_number}: {line}"))
                     total += 1
