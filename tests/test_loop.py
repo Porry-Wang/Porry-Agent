@@ -63,6 +63,89 @@ def test_tool_calls_without_executor_raises():
         run_loop(LoopingProvider(), "go", max_turns=3)
 
 
+@pytest.mark.parametrize(
+    ("calls", "message"),
+    [
+        ([ToolCall(id="", name="noop")], "id 不能为空"),
+        ([ToolCall(id="c1", name=" ")], "名称不能为空"),
+        (
+            [ToolCall(id="c1", name="noop"), ToolCall(id="c1", name="noop")],
+            "id 重复",
+        ),
+    ],
+)
+def test_invalid_tool_call_batch_rejected_before_execution(calls, message):
+    class InvalidProvider:
+        def complete(self, messages: list[Message]) -> Message:
+            return Message(role="assistant", tool_calls=calls)
+
+    executed: list[ToolCall] = []
+
+    with pytest.raises(LoopError, match=message):
+        run_loop(
+            InvalidProvider(),
+            "go",
+            max_turns=3,
+            execute_tool=lambda call: executed.append(call) or "done",
+        )
+
+    assert executed == []
+
+
+def test_stream_invalid_tool_call_batch_rejected_before_execution():
+    class InvalidStreamingProvider:
+        def stream_complete(self, messages, *, on_text):
+            return Message(
+                role="assistant",
+                tool_calls=[ToolCall(id="", name="noop")],
+            )
+
+        def complete(self, messages):
+            raise AssertionError("不应走非流式路径")
+
+    executed: list[ToolCall] = []
+
+    with pytest.raises(LoopError, match="id 不能为空"):
+        run_loop(
+            InvalidStreamingProvider(),
+            "go",
+            max_turns=3,
+            execute_tool=lambda call: executed.append(call) or "done",
+            on_text=lambda text: None,
+        )
+
+    assert executed == []
+
+
+def test_same_tool_can_be_called_twice_with_distinct_ids():
+    class BatchProvider:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def complete(self, messages: list[Message]) -> Message:
+            self.step += 1
+            if self.step > 1:
+                return Message(role="assistant", content="done")
+            return Message(
+                role="assistant",
+                tool_calls=[
+                    ToolCall(id="c1", name="noop"),
+                    ToolCall(id="c2", name="noop"),
+                ],
+            )
+
+    result = run_loop(
+        BatchProvider(),
+        "go",
+        max_turns=3,
+        execute_tool=lambda call: f"done:{call.id}",
+    )
+
+    tool_messages = [message for message in result.messages if message.role == "tool"]
+    assert [message.tool_call_id for message in tool_messages] == ["c1", "c2"]
+    assert [message.content for message in tool_messages] == ["done:c1", "done:c2"]
+
+
 def test_invalid_max_turns_raises():
     with pytest.raises(LoopError):
         run_loop(MockProvider(), "x", max_turns=0)

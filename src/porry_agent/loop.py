@@ -21,6 +21,18 @@ class LoopResult(BaseModel):
     stop_reason: Literal["completed", "max_turns"]
 
 
+def _validate_tool_calls(calls: list[ToolCall]) -> None:
+    seen_ids: set[str] = set()
+    for index, call in enumerate(calls, start=1):
+        if not call.id.strip():
+            raise LoopError(f"第 {index} 个工具调用的 id 不能为空。")
+        if not call.name.strip():
+            raise LoopError(f"第 {index} 个工具调用的名称不能为空。")
+        if call.id in seen_ids:
+            raise LoopError(f"工具调用 id 重复：{call.id}。")
+        seen_ids.add(call.id)
+
+
 def run_loop(
     provider: Provider,
     user_input: str,
@@ -50,6 +62,7 @@ def run_loop(
             reply = provider.stream_complete(messages, on_text=on_text)
         else:
             reply = provider.complete(messages)
+        _validate_tool_calls(reply.tool_calls)
         messages.append(reply)
         if not reply.tool_calls:
             return LoopResult(messages=messages, turns=turn, stop_reason="completed")
