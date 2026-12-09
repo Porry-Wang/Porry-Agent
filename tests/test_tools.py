@@ -737,6 +737,66 @@ def test_write_file_rejects_recreation_after_read_file_was_deleted(executor, wor
     assert not (workspace / "a.txt").exists()
 
 
+def test_write_file_rejects_change_between_read_and_write(
+    executor, workspace, monkeypatch
+):
+    target = workspace / "a.txt"
+    real_mkdir = Path.mkdir
+
+    def mutate_before_mkdir(self, *args, **kwargs):
+        if self == workspace:
+            target.write_text("external\n", encoding="utf-8")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", mutate_before_mkdir)
+
+    out = call(executor, "write_file", path="a.txt", content="replacement")
+
+    assert "[工具错误 stale_read]" in out
+    assert target.read_text(encoding="utf-8") == "external\n"
+
+
+def test_write_file_rejects_target_created_between_check_and_write(
+    executor, workspace, monkeypatch
+):
+    target = workspace / "new.txt"
+    real_mkdir = Path.mkdir
+
+    def create_before_mkdir(self, *args, **kwargs):
+        if self == workspace:
+            target.write_text("external\n", encoding="utf-8")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", create_before_mkdir)
+
+    out = call(executor, "write_file", path="new.txt", content="replacement")
+
+    assert "[工具错误 stale_read]" in out
+    assert target.read_text(encoding="utf-8") == "external\n"
+
+
+def test_write_file_allows_unchanged_content_before_write(
+    executor, workspace, monkeypatch
+):
+    target = workspace / "a.txt"
+    status = target.stat()
+    real_mkdir = Path.mkdir
+
+    def touch_before_mkdir(self, *args, **kwargs):
+        if self == workspace:
+            os.utime(
+                target, ns=(status.st_atime_ns, status.st_mtime_ns + 1_000_000_000)
+            )
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", touch_before_mkdir)
+
+    out = call(executor, "write_file", path="a.txt", content="replacement")
+
+    assert "已覆盖 a.txt" in out
+    assert target.read_text(encoding="utf-8") == "replacement"
+
+
 def test_write_file_invalidates_previous_read(executor, workspace):
     call(executor, "read_file", path="a.txt")
     written = call(executor, "write_file", path="a.txt", content="new\n")
@@ -961,7 +1021,7 @@ def test_edit_file_bounds_verify_read_when_file_grows_after_write(
     def growing_open(self, *args, **kwargs):
         if self == target:
             reads["count"] += 1
-            if reads["count"] >= 2:
+            if reads["count"] >= 3:
                 return OversizedStream()
         return real_open(self, *args, **kwargs)
 
@@ -1001,6 +1061,46 @@ def test_edit_rejects_external_change_after_read(executor, workspace):
 
     assert "[工具错误 stale_read]" in out
     assert source.read_text(encoding="utf-8") == "hello\nexternal\n"
+
+
+def test_edit_rejects_change_between_read_and_write(
+    executor, workspace, monkeypatch
+):
+    target = workspace / "a.txt"
+    real_detect_newline = tools_module.detect_newline
+
+    def mutate_before_detect(text):
+        target.write_text("hello\nexternal\n", encoding="utf-8")
+        return real_detect_newline(text)
+
+    monkeypatch.setattr(tools_module, "detect_newline", mutate_before_detect)
+
+    out = call(
+        executor, "edit_file", path="a.txt", old_string="world", new_string="there"
+    )
+
+    assert "[工具错误 stale_read]" in out
+    assert target.read_text(encoding="utf-8") == "hello\nexternal\n"
+
+
+def test_edit_rejects_deletion_between_read_and_write(
+    executor, workspace, monkeypatch
+):
+    target = workspace / "a.txt"
+    real_detect_newline = tools_module.detect_newline
+
+    def delete_before_detect(text):
+        target.unlink()
+        return real_detect_newline(text)
+
+    monkeypatch.setattr(tools_module, "detect_newline", delete_before_detect)
+
+    out = call(
+        executor, "edit_file", path="a.txt", old_string="world", new_string="there"
+    )
+
+    assert "[工具错误 stale_read]" in out
+    assert not target.exists()
 
 
 def test_edit_allows_followup_without_reread(executor, workspace):
@@ -1840,7 +1940,7 @@ def test_edit_file_rolls_back_when_verify_read_fails(
     def flaky_open(self, *args, **kwargs):
         if self == target:
             reads["count"] += 1
-            if reads["count"] >= 2:
+            if reads["count"] >= 3:
                 return FailingStream()
         return real_open(self, *args, **kwargs)
 
@@ -1872,7 +1972,7 @@ def test_edit_file_reports_when_rollback_fails(workspace, executor, monkeypatch)
     def flaky_open(self, *args, **kwargs):
         if self == target:
             reads["count"] += 1
-            if reads["count"] >= 2:
+            if reads["count"] >= 3:
                 return FailingStream()
         return real_open(self, *args, **kwargs)
 

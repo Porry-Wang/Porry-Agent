@@ -109,6 +109,40 @@ def _resolve_in(root: Path, raw: object) -> Path:
     return candidate
 
 
+def _assert_file_unchanged(path: Path, display_path: str, expected: bytes) -> None:
+    """原子写入前再次核对内容，避免覆盖读取后发生的外部修改。"""
+    try:
+        with path.open("rb") as stream:
+            current = stream.read(MAX_FILE_BYTES + 1)
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+        raise ToolError(
+            "stale_read",
+            f"{display_path} 在写入前已消失或不再是普通文件，请重新读取。",
+        ) from exc
+    except OSError as exc:
+        raise ToolError(
+            "io_error", f"无法复核文件 {display_path}：{exc}"
+        ) from exc
+    if len(current) > MAX_FILE_BYTES or current != expected:
+        raise ToolError(
+            "stale_read", f"{display_path} 在写入前已变化，请重新读取。"
+        )
+
+
+def _assert_new_target_absent(path: Path, display_path: str) -> None:
+    """新建文件写入前确认目标没有出现，避免覆盖并发创建的文件。"""
+    try:
+        present = path.exists() or path.is_symlink()
+    except OSError as exc:
+        raise ToolError(
+            "io_error", f"无法复核目标 {display_path}：{exc}"
+        ) from exc
+    if present:
+        raise ToolError(
+            "stale_read", f"{display_path} 在写入前已出现，请重新读取。"
+        )
+
+
 def _pagination(
     args: dict, *, default_limit: int, max_limit: int
 ) -> tuple[int, int]:
@@ -674,6 +708,7 @@ def build_default_tools(
                 f"文件 {path.relative_to(root)} 修改后超过单次编辑上限 "
                 f"{MAX_FILE_BYTES} 字节。",
             )
+        _assert_file_unchanged(path, path.relative_to(root).as_posix(), data)
         try:
             atomic_write(path, updated)
         except AtomicWriteError as exc:
@@ -740,6 +775,7 @@ def build_default_tools(
             )
 
         previous_text: str | None = None
+        previous_bytes: bytes | None = None
         if path.is_file():
             try:
                 with path.open("rb") as stream:
@@ -781,6 +817,11 @@ def build_default_tools(
                 "io_error",
                 f"无法创建父目录 {path.parent.relative_to(root)}：{exc}",
             ) from exc
+        display_path = path.relative_to(root).as_posix()
+        if previous_bytes is None:
+            _assert_new_target_absent(path, display_path)
+        else:
+            _assert_file_unchanged(path, display_path, previous_bytes)
         try:
             atomic_write(path, content)
         except AtomicWriteError as exc:
