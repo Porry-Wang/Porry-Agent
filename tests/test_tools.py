@@ -1630,7 +1630,15 @@ def test_run_command_writes_large_output_to_artifact(command_executor, workspace
     assert artifact.stat().st_size == 100_001
     assert len(out) < 20_000
     assert "preview=tail" in out
-    assert "read_file" in build_default_tools(workspace)["run_command"].description
+    description = build_default_tools(workspace)["run_command"].description
+    assert "UTF-8 文本日志可用 read_file 分页续读" in description
+
+
+def test_command_output_budget_does_not_exceed_read_file_budget():
+    assert (
+        command_module.MAX_COMMAND_OUTPUT_BYTES
+        <= tools_module.MAX_READ_FILE_BYTES
+    )
 
 
 def test_run_command_filters_environment(command_executor, monkeypatch):
@@ -1671,6 +1679,7 @@ def test_run_command_times_out_and_returns_partial_output(command_executor):
 
 def test_run_command_limits_output_on_disk(command_executor, workspace, monkeypatch):
     monkeypatch.setattr(command_module, "MAX_COMMAND_OUTPUT_BYTES", 1024)
+    monkeypatch.setattr(tools_module, "MAX_READ_FILE_BYTES", 1024)
 
     out = call(
         command_executor,
@@ -1682,6 +1691,8 @@ def test_run_command_limits_output_on_disk(command_executor, workspace, monkeypa
     assert "[工具错误 output_limit]" in out
     assert "output_truncated=true" in out
     assert (workspace / output_path).stat().st_size == 1024
+    content = call(command_executor, "read_file", path=output_path)
+    assert content == "x" * 1024
 
 
 def test_run_command_maps_timeout(workspace, monkeypatch):
