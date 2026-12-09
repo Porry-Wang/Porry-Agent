@@ -7,6 +7,7 @@ from porry_agent.command_runner import (
     MAX_COMMAND_INPUT_BYTES,
     CommandError,
     CommandSessions,
+    run_workspace_command,
 )
 
 
@@ -47,6 +48,74 @@ def test_background_start_returns_session_and_output_path(sessions, tmp_path):
     assert result.exit_code is None
     assert result.output_path.is_relative_to(tmp_path)
     assert result.output_path.is_file()
+
+
+@pytest.mark.parametrize("component", [".porry_agent", "commands"])
+@pytest.mark.parametrize("background", [False, True])
+def test_command_rejects_symlinked_output_directory(
+    sessions, tmp_path, tmp_path_factory, component, background
+):
+    outside = tmp_path_factory.mktemp("command-output")
+    state_directory = tmp_path / ".porry_agent"
+    if component == ".porry_agent":
+        state_directory.symlink_to(outside, target_is_directory=True)
+    else:
+        state_directory.mkdir()
+        (state_directory / "commands").symlink_to(
+            outside, target_is_directory=True
+        )
+    marker = tmp_path / "executed"
+    command = [
+        sys.executable,
+        "-c",
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('x')",
+    ]
+
+    with pytest.raises(CommandError, match="符号链接") as raised:
+        if background:
+            sessions.start(command=command, approve=lambda request: True)
+        else:
+            run_workspace_command(
+                tmp_path, command=command, approve=lambda request: True
+            )
+
+    assert raised.value.error_type == "outside_workspace"
+    assert not marker.exists()
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("component", [".porry_agent", "commands"])
+@pytest.mark.parametrize("background", [False, True])
+def test_command_rejects_dangling_output_directory_symlink(
+    sessions, tmp_path, tmp_path_factory, component, background
+):
+    outside = tmp_path_factory.mktemp("command-output")
+    missing = outside / "missing"
+    state_directory = tmp_path / ".porry_agent"
+    if component == ".porry_agent":
+        state_directory.symlink_to(missing, target_is_directory=True)
+    else:
+        state_directory.mkdir()
+        (state_directory / "commands").symlink_to(
+            missing, target_is_directory=True
+        )
+
+    with pytest.raises(CommandError, match="符号链接") as raised:
+        if background:
+            sessions.start(
+                command=[sys.executable, "-c", "print('unexpected')"],
+                approve=lambda request: True,
+            )
+        else:
+            run_workspace_command(
+                tmp_path,
+                command=[sys.executable, "-c", "print('unexpected')"],
+                approve=lambda request: True,
+            )
+
+    assert raised.value.error_type == "outside_workspace"
+    assert not missing.exists()
+    assert list(outside.iterdir()) == []
 
 
 def test_background_stdin_round_trip(sessions):

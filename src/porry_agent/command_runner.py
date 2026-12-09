@@ -248,12 +248,31 @@ def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
 
 def _create_output_path(root: Path) -> Path:
     directory = root / ".porry_agent" / "commands"
+    current = root
+    for part in (".porry_agent", "commands"):
+        current = current / part
+        try:
+            is_symlink = current.is_symlink()
+        except OSError as exc:
+            raise CommandError(
+                "io_error", f"无法检查命令输出目录：{exc}"
+            ) from exc
+        if is_symlink:
+            raise CommandError(
+                "outside_workspace",
+                f"命令输出目录不能包含符号链接：{current.relative_to(root)}。",
+            )
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     path = directory / f"{stamp}-{uuid.uuid4().hex[:8]}.log"
     try:
         directory.mkdir(parents=True, exist_ok=True)
+        resolved_directory = directory.resolve(strict=True)
     except OSError as exc:
         raise CommandError("io_error", f"无法创建命令输出目录：{exc}") from exc
+    if not resolved_directory.is_relative_to(root):
+        raise CommandError(
+            "outside_workspace", "命令输出目录越界：不在工作区内。"
+        )
     return path
 
 
