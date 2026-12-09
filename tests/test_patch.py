@@ -1097,6 +1097,48 @@ def test_delete_file_without_prior_read(tmp_path):
     assert not source.exists()
 
 
+def test_delete_rejects_symlink_source_before_writing(tmp_path):
+    target = tmp_path / "target.py"
+    target.write_text("keep\n", encoding="utf-8")
+    (tmp_path / "link.py").symlink_to(target)
+    other = tmp_path / "other.py"
+    other.write_text("old\n", encoding="utf-8")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: other.py\n"
+        "@@\n"
+        "-old\n"
+        "+new\n"
+        "*** Delete File: link.py\n"
+        "*** End Patch"
+    )
+
+    assert_error("invalid_patch", apply_patch, tmp_path, ReadLedger(), patch)
+
+    assert target.read_text(encoding="utf-8") == "keep\n"
+    assert (tmp_path / "link.py").is_symlink()
+    assert other.read_text(encoding="utf-8") == "old\n"
+
+
+def test_delete_rejects_symlink_parent_before_writing(tmp_path):
+    directory = tmp_path / "real"
+    directory.mkdir()
+    target = directory / "target.py"
+    target.write_text("keep\n", encoding="utf-8")
+    (tmp_path / "link").symlink_to(directory, target_is_directory=True)
+
+    assert_error(
+        "invalid_patch",
+        apply_patch,
+        tmp_path,
+        ReadLedger(),
+        make_delete("link/target.py"),
+    )
+
+    assert target.read_text(encoding="utf-8") == "keep\n"
+    assert (tmp_path / "link").is_symlink()
+
+
 def test_delete_missing_file_is_rejected(tmp_path):
     ledger = ReadLedger()
     ledger.record((tmp_path / "missing.py").resolve(), b"old\n")
@@ -1151,6 +1193,31 @@ def test_move_without_prior_read(tmp_path):
     assert [item.path for item in applied] == ["source.py"]
     assert not source.exists()
     assert (tmp_path / "target.py").read_text(encoding="utf-8") == "old\n"
+
+
+def test_move_rejects_symlink_source_before_writing(tmp_path):
+    target = tmp_path / "target.py"
+    target.write_text("keep\n", encoding="utf-8")
+    (tmp_path / "link.py").symlink_to(target)
+    other = tmp_path / "other.py"
+    other.write_text("old\n", encoding="utf-8")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: other.py\n"
+        "@@\n"
+        "-old\n"
+        "+new\n"
+        "*** Update File: link.py\n"
+        "*** Move to: moved.py\n"
+        "*** End Patch"
+    )
+
+    assert_error("invalid_patch", apply_patch, tmp_path, ReadLedger(), patch)
+
+    assert target.read_text(encoding="utf-8") == "keep\n"
+    assert (tmp_path / "link.py").is_symlink()
+    assert not (tmp_path / "moved.py").exists()
+    assert other.read_text(encoding="utf-8") == "old\n"
 
 
 def test_move_rejects_existing_target(tmp_path):

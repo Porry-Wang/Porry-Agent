@@ -394,10 +394,29 @@ def _match_hunk(
     return positions[0]
 
 
+def _reject_symlink_source(root: Path, raw_path: str) -> None:
+    """删除或移动前拒绝符号链接源，避免误删链接指向的目标。"""
+    current = root
+    for part in Path(raw_path).parts:
+        current = current / part
+        if current.is_symlink():
+            raise PatchError(
+                "invalid_patch",
+                f"删除或移动源文件不能经过符号链接：{raw_path}；"
+                "整批补丁未写入。",
+            )
+
+
 def _read_source(
-    root: Path, read_ledger: ReadLedger, raw_path: str
+    root: Path,
+    read_ledger: ReadLedger,
+    raw_path: str,
+    *,
+    reject_symlink: bool = False,
 ) -> tuple[Path, str, str, int]:
     path = _resolve_file(root, raw_path)
+    if reject_symlink:
+        _reject_symlink_source(root, raw_path)
     display_path = path.relative_to(root).as_posix()
     if not path.is_file():
         raise PatchError(
@@ -509,7 +528,12 @@ def _prepare_change(
         )
 
     source, display_path, original, mode = _read_source(
-        root, read_ledger, file_patch.path
+        root,
+        read_ledger,
+        file_patch.path,
+        reject_symlink=(
+            file_patch.operation == "delete" or file_patch.move_to is not None
+        ),
     )
     if file_patch.operation == "delete":
         return _PreparedChange(
