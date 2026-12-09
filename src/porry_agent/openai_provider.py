@@ -19,10 +19,20 @@ _TRUNCATED_MESSAGE = (
     "回复被截断（finish_reason=length）：输出达到 max_tokens 上限，"
     "可让模型分步输出或缩小单次任务。"
 )
+_FILTERED_MESSAGE = (
+    "回复被内容过滤拦截（finish_reason=content_filter），未返回可用结果。"
+)
 
 
 class ProviderError(Exception):
     """模型请求或连接配置错误。"""
+
+
+def _check_finish_reason(reason: str | None) -> None:
+    if reason == "length":
+        raise ProviderError(_TRUNCATED_MESSAGE)
+    if reason == "content_filter":
+        raise ProviderError(_FILTERED_MESSAGE)
 
 
 def _tool_to_wire(spec: ToolSpec) -> dict:
@@ -80,8 +90,7 @@ def _parse_reply(completion: ChatCompletion) -> Message:
     if not completion.choices:
         raise ProviderError("响应不是预期的 OpenAI 兼容格式：缺少 choices。")
     choice = completion.choices[0]
-    if choice.finish_reason == "length":
-        raise ProviderError(_TRUNCATED_MESSAGE)
+    _check_finish_reason(choice.finish_reason)
     message = choice.message
     tool_calls = [
         ToolCall(
@@ -220,8 +229,7 @@ class OpenAIProvider:
         except json.JSONDecodeError:
             raise ProviderError("流式数据不是合法 JSON，无法解析。") from None
 
-        if finish_reason == "length":
-            raise ProviderError(_TRUNCATED_MESSAGE)
+        _check_finish_reason(finish_reason)
         tool_calls = [
             ToolCall(id=slot["id"], name=slot["name"], arguments=slot["arguments"])
             for _, slot in sorted(calls.items())

@@ -173,7 +173,9 @@ def test_follows_redirect():
         calls["n"] += 1
         if request.url.scheme == "http":
             return httpx2.Response(
-                307, headers={"Location": "https://api.deepseek.com/v1/chat/completions"})
+                307,
+                headers={"Location": "https://api.deepseek.com/v1/chat/completions"},
+            )
         return httpx2.Response(200, json=TEXT_REPLY)
 
     provider = make_provider(handler, base_url="http://api.deepseek.com/v1")
@@ -221,6 +223,20 @@ def test_length_finish_reason_raises():
         return httpx2.Response(200, json=body)
 
     with pytest.raises(ProviderError, match="截断"):
+        make_provider(handler).complete([Message(role="user", content="hi")])
+    assert calls["n"] == 1
+
+
+def test_content_filter_finish_reason_raises_without_retry():
+    body = {"choices": [{"finish_reason": "content_filter",
+                         "message": {"role": "assistant", "content": ""}}]}
+    calls = {"n": 0}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        calls["n"] += 1
+        return httpx2.Response(200, json=body)
+
+    with pytest.raises(ProviderError, match="内容过滤"):
         make_provider(handler).complete([Message(role="user", content="hi")])
     assert calls["n"] == 1
 
@@ -294,6 +310,20 @@ def test_stream_truncation_raises():
     with pytest.raises(ProviderError, match="截断"):
         provider.stream_complete(
             [Message(role="user", content="hi")], on_text=lambda t: None)
+
+
+def test_stream_content_filter_raises_without_retry():
+    calls = {"n": 0}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        calls["n"] += 1
+        return _sse_response([
+            _sse_chunk(content="半句话", finish="content_filter")])
+
+    with pytest.raises(ProviderError, match="内容过滤"):
+        make_provider(handler).stream_complete(
+            [Message(role="user", content="hi")], on_text=lambda t: None)
+    assert calls["n"] == 1
 
 
 def test_stream_break_after_text_no_retry():
