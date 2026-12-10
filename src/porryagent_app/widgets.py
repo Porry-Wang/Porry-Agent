@@ -119,11 +119,27 @@ class Transcript(VerticalScroll):
         return entry
 
 
+class ComposerInput(TextArea):
+    """任务输入框：Enter 发送，Ctrl+J 换行。"""
+
+    BINDINGS = [
+        Binding("enter", "submit", "发送", priority=True),
+        Binding("ctrl+j", "insert_newline", "换行", show=False, priority=True),
+    ]
+
+    def action_submit(self) -> None:
+        self.post_message(Composer.Submitted())
+
+    def action_insert_newline(self) -> None:
+        start, end = self.selection
+        self.replace("\n", start, end, maintain_selection_offset=False)
+
+
 class Composer(Vertical):
     """底部输入区：多行输入加发送按钮。"""
 
     class Submitted(Message):
-        """用户点击发送按钮。"""
+        """用户提交当前任务。"""
 
     DEFAULT_CSS = """
     Composer {
@@ -139,7 +155,10 @@ class Composer(Vertical):
     """
 
     def compose(self) -> ComposeResult:
-        yield TextArea(id="composer-input", placeholder="输入任务，Ctrl+Enter 发送")
+        yield ComposerInput(
+            id="composer-input",
+            placeholder="输入任务，Enter 发送 / Ctrl+J 换行",
+        )
         yield Button("发送", id="composer-send")
 
     @property

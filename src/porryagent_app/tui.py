@@ -31,7 +31,7 @@ STATE_LABELS: dict[TuiState, str] = {
 }
 
 SHORTCUT_HINTS: dict[TuiState, str] = {
-    "idle": "Ctrl+Enter 发送｜Ctrl+Q 退出",
+    "idle": "Enter 发送｜Ctrl+J 换行｜Ctrl+Q 退出",
     "running": "Ctrl+Q 请求退出（等当前操作结束）",
     "awaiting_approval": "Enter 触发当前按钮｜Esc 拒绝",
     "exiting": "正在等待当前操作结束",
@@ -45,7 +45,6 @@ class PorryTui(App[None]):
 
     BINDINGS = [
         Binding("ctrl+q", "request_exit", "退出", priority=True),
-        Binding("ctrl+enter", "submit", "发送", priority=True),
     ]
 
     def __init__(self, settings: Settings) -> None:

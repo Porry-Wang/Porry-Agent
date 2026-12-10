@@ -12,7 +12,12 @@ from porry_agent.openai_provider import ProviderError
 from porry_agent.runtime import build_runtime
 from porry_agent.tools import ToolResult, ToolSpec
 from porryagent_app.tui import EXIT_NOTICE, PorryTui
-from porryagent_app.widgets import ApprovalScreen, Composer, StatusBar, Transcript
+from porryagent_app.widgets import (
+    ApprovalScreen,
+    Composer,
+    StatusBar,
+    Transcript,
+)
 
 REQUEST = CommandRequest(argv=("git", "status"), cwd=".")
 
@@ -133,7 +138,8 @@ async def test_startup_shows_model_and_idle_state(make_app):
         assert "模型：mock" in bar
         assert "状态：空闲" in bar
         assert app.state == "idle"
-        assert "Ctrl+Enter 发送" in app.query_one("#shortcuts").content.plain
+        assert "Enter 发送" in app.query_one("#shortcuts").content.plain
+        assert "Ctrl+J 换行" in app.query_one("#shortcuts").content.plain
         assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
 
 
@@ -143,7 +149,7 @@ async def test_input_regains_focus_after_turn(make_app):
     app, _ = make_app(provider)
     async with app.run_test() as pilot:
         _type(app, "在吗")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
         assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
@@ -155,10 +161,33 @@ async def test_send_streams_reply_into_single_entry(make_app):
     app, _ = make_app(provider)
     async with app.run_test() as pilot:
         _type(app, "在吗")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
         assert _entries(app) == ["你：在吗", "助手：你好世界"]
+
+
+@pytest.mark.asyncio
+async def test_ctrl_j_inserts_newline_and_enter_submits(make_app):
+    provider = _ScriptedProvider([Message(role="assistant", content="收到")])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "第一行")
+        area = app.query_one(Composer).query_one("#composer-input", TextArea)
+        area.move_cursor(area.document.end)
+        await pilot.press("ctrl+j")
+        area.insert("第二行")
+        await pilot.pause()
+
+        composer = app.query_one(Composer)
+        assert composer.text == "第一行\n第二行"
+        assert provider.requests == []
+        assert app.state == "idle"
+
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+
+        assert _entries(app) == ["你：第一行\n第二行", "助手：收到"]
 
 
 @pytest.mark.asyncio
@@ -192,7 +221,7 @@ async def test_tool_call_and_result_shown_without_empty_assistant_entry(make_app
     app, _ = make_app(provider)
     async with app.run_test() as pilot:
         _type(app, "看看目录")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
@@ -216,12 +245,12 @@ async def test_history_accumulates_across_turns(make_app):
     app, _ = make_app(provider)
     async with app.run_test() as pilot:
         _type(app, "一")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 1
         )
         _type(app, "二")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
@@ -243,11 +272,11 @@ async def test_busy_state_ignores_second_submit(make_app):
     app, _ = make_app(provider)
     async with app.run_test() as pilot:
         _type(app, "第一条")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(pilot, lambda: provider.requests)
 
         _type(app, "第二条")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await pilot.pause()
 
         assert app.state == "running"
@@ -266,14 +295,14 @@ async def test_turn_failure_shows_error_and_keeps_history_clean(make_app):
     app, _ = make_app(provider)
     async with app.run_test() as pilot:
         _type(app, "会失败")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
         assert _entries(app) == ["你：会失败", "[错误] 模型请求失败：连接失败"]
         assert app.query_one(Composer).query_one("#composer-input", TextArea).disabled is False
 
         _type(app, "再来")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
@@ -299,7 +328,7 @@ async def test_max_turns_shows_notice(make_app):
     app, _ = make_app(provider, max_turns=1)
     async with app.run_test() as pilot:
         _type(app, "循环")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
         assert _entries(app)[-1] == "[提示] 已达最大轮数 1，本轮未完成。"
@@ -325,7 +354,7 @@ async def test_approval_allow_runs_tool(make_app):
     runtime.tools["needs_approval"] = _approval_tool(app, decisions)
     async with app.run_test() as pilot:
         _type(app, "执行命令")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "awaiting_approval")
         await pilot.pause()
 
@@ -357,7 +386,7 @@ async def test_approval_escape_denies(make_app):
     runtime.tools["needs_approval"] = _approval_tool(app, decisions)
     async with app.run_test() as pilot:
         _type(app, "执行命令")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "awaiting_approval")
         await pilot.press("escape")
         await _wait_until(pilot, lambda: app.state == "idle")
@@ -383,7 +412,7 @@ async def test_exit_during_approval_denies_and_closes(make_app):
     runtime.tools["needs_approval"] = _approval_tool(app, decisions)
     async with app.run_test() as pilot:
         _type(app, "执行命令")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "awaiting_approval")
         await pilot.press("ctrl+q")
         await _wait_until(pilot, lambda: provider.close_count == 1)
@@ -415,7 +444,7 @@ async def test_exit_during_model_request_waits_for_boundary(make_app):
     app, _ = make_app(provider)
     async with app.run_test() as pilot:
         _type(app, "慢慢来")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(pilot, lambda: provider.requests)
         await pilot.press("ctrl+q")
         await pilot.pause()
@@ -450,7 +479,7 @@ async def test_exit_at_tool_boundary_skips_remaining_tools(make_app):
     provider = runtime.provider
     async with app.run_test() as pilot:
         _type(app, "两个工具")
-        await pilot.press("ctrl+enter")
+        await pilot.press("enter")
         await _wait_until(pilot, lambda: executed == ["first"])
         await pilot.press("ctrl+q")
         await pilot.pause()
