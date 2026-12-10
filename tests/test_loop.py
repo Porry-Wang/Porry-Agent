@@ -4,7 +4,7 @@ import pytest
 
 from porry_agent.messages import Message, ToolCall
 from porry_agent.provider import MockProvider
-from porry_agent.loop import LoopError, run_loop
+from porry_agent.loop import CANCELLED_TOOL_RESULT, LoopError, run_loop
 from porry_agent.tools import build_default_tools, make_executor, render_system_prompt
 
 
@@ -237,3 +237,165 @@ def test_mock_streams_single_fragment():
 def test_no_on_text_uses_complete():
     result = run_loop(DualProvider(), "hi", max_turns=5)
     assert result.messages[-1].content == "走 complete"
+
+
+class TwoToolProvider:
+    """第一轮请求两个工具调用，之后不再被调用。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def complete(self, messages: list[Message]) -> Message:
+        self.calls += 1
+        return Message(
+            role="assistant",
+            tool_calls=[
+                ToolCall(id="c1", name="noop"),
+                ToolCall(id="c2", name="noop"),
+            ],
+        )
+
+
+def test_stop_before_first_request_skips_model_call():
+    class ExplodingProvider:
+        def complete(self, messages):
+            raise AssertionError("不应请求模型")
+
+        def stream_complete(self, messages, *, on_text):
+            raise AssertionError("不应请求模型")
+
+    result = run_loop(
+        ExplodingProvider(), "go", max_turns=3, should_stop=lambda: True
+    )
+
+    assert result.stop_reason == "cancelled"
+    assert result.turns == 0
+    assert [message.role for message in result.messages] == ["user"]
+
+
+def test_stop_before_first_tool_call_skips_all_tools():
+    stop = {"value": False}
+
+    class FlaggingProvider(TwoToolProvider):
+        def complete(self, messages):
+            stop["value"] = True
+            return super().complete(messages)
+
+    executed: list[str] = []
+    result = run_loop(
+        FlaggingProvider(),
+        "go",
+        max_turns=3,
+        execute_tool=lambda call: executed.append(call.id) or "done",
+        should_stop=lambda: stop["value"],
+    )
+
+    assert result.stop_reason == "cancelled"
+    assert result.turns == 1
+    assert executed == []
+    tool_messages = [m for m in result.messages if m.role == "tool"]
+    assert [m.tool_call_id for m in tool_messages] == ["c1", "c2"]
+    assert [m.content for m in tool_messages] == [CANCELLED_TOOL_RESULT] * 2
+
+
+def test_stop_before_second_tool_call_fills_remaining_results():
+    stop = {"value": False}
+    executed: list[str] = []
+
+    def execute(call: ToolCall) -> str:
+        executed.append(call.id)
+        stop["value"] = True
+        return f"done:{call.id}"
+
+    provider = TwoToolProvider()
+    result = run_loop(
+        provider,
+        "go",
+        max_turns=3,
+        execute_tool=execute,
+        should_stop=lambda: stop["value"],
+    )
+
+    assert result.stop_reason == "cancelled"
+    assert result.turns == 1
+    assert provider.calls == 1
+    assert executed == ["c1"]
+    tool_messages = [m for m in result.messages if m.role == "tool"]
+    assert [m.tool_call_id for m in tool_messages] == ["c1", "c2"]
+    assert tool_messages[0].content == "done:c1"
+    assert tool_messages[1].content == CANCELLED_TOOL_RESULT
+
+
+def test_stop_before_next_request_ends_after_finished_turn():
+    stop = {"value": False}
+
+    def execute(call: ToolCall) -> str:
+        stop["value"] = True
+        return "done"
+
+    provider = TwoToolProvider()
+    result = run_loop(
+        provider,
+        "go",
+        max_turns=5,
+        execute_tool=execute,
+        should_stop=lambda: stop["value"],
+    )
+
+    assert provider.calls == 1
+    assert result.stop_reason == "cancelled"
+    assert result.turns == 1
+    assert result.messages[-1].role == "tool"
+
+
+def test_stop_during_final_answer_still_completes():
+    stop = {"value": False}
+
+    class FinalProvider:
+        def complete(self, messages):
+            stop["value"] = True
+            return Message(role="assistant", content="done")
+
+    result = run_loop(
+        FinalProvider(), "go", max_turns=3, should_stop=lambda: stop["value"]
+    )
+
+    assert result.stop_reason == "completed"
+    assert result.turns == 1
+    assert result.messages[-1].content == "done"
+
+
+def test_should_stop_false_runs_to_completion():
+    result = run_loop(
+        ScriptedProvider(),
+        "把 world 改成 there",
+        max_turns=5,
+        execute_tool=lambda call: "done",
+        should_stop=lambda: False,
+    )
+
+    assert result.stop_reason == "completed"
+    assert result.turns == 3
+
+
+def test_cancelled_history_continues_next_turn():
+    stop = {"value": False}
+
+    def execute(call: ToolCall) -> str:
+        stop["value"] = True
+        return f"done:{call.id}"
+
+    cancelled = run_loop(
+        TwoToolProvider(),
+        "go",
+        max_turns=3,
+        execute_tool=execute,
+        should_stop=lambda: stop["value"],
+    )
+    second = run_loop(
+        MockProvider(), "下一问", max_turns=3, history=cancelled.messages
+    )
+
+    assert cancelled.stop_reason == "cancelled"
+    assert second.stop_reason == "completed"
+    assert second.messages[-1].content == "mock: 下一问"

@@ -10,6 +10,8 @@ from pydantic import BaseModel
 from porry_agent.messages import Message, ToolCall
 from porry_agent.provider import Provider
 
+CANCELLED_TOOL_RESULT = "[未执行 cancelled] 收到停止请求，该工具调用未执行。"
+
 
 class LoopError(Exception):
     """主循环错误。"""
@@ -18,7 +20,7 @@ class LoopError(Exception):
 class LoopResult(BaseModel):
     messages: list[Message]
     turns: int
-    stop_reason: Literal["completed", "max_turns"]
+    stop_reason: Literal["completed", "max_turns", "cancelled"]
 
 
 def _validate_tool_calls(calls: list[ToolCall]) -> None:
@@ -42,11 +44,15 @@ def run_loop(
     execute_tool: Callable[[ToolCall], str] | None = None,
     history: list[Message] | None = None,
     on_text: Callable[[str], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> LoopResult:
     """跑 think→act→observe 循环，模型不再请求工具即完成，max_turns 兜底。
 
     on_text 非空走流式，文本碎片实时回调；否则走 complete。
     两条路径产出的历史结构一致。
+    should_stop 非空时在每次模型请求前和每个工具调用前询问，返回 True 即停止：
+    未执行的工具调用各补一条 CANCELLED_TOOL_RESULT，保持调用与结果成对，
+    stop_reason 为 cancelled；模型已给出最终回答时仍算 completed。
     """
     if max_turns < 1:
         raise LoopError("max_turns 必须大于 0。")
@@ -58,6 +64,10 @@ def run_loop(
             messages.append(Message(role="system", content=system))
     messages.append(Message(role="user", content=user_input))
     for turn in range(1, max_turns + 1):
+        if should_stop is not None and should_stop():
+            return LoopResult(
+                messages=messages, turns=turn - 1, stop_reason="cancelled"
+            )
         if on_text is not None:
             reply = provider.stream_complete(messages, on_text=on_text)
         else:
@@ -68,7 +78,19 @@ def run_loop(
             return LoopResult(messages=messages, turns=turn, stop_reason="completed")
         if execute_tool is None:
             raise LoopError("模型请求了工具调用，但没有接入工具执行器。")
-        for call in reply.tool_calls:
+        for index, call in enumerate(reply.tool_calls):
+            if should_stop is not None and should_stop():
+                messages.extend(
+                    Message(
+                        role="tool",
+                        content=CANCELLED_TOOL_RESULT,
+                        tool_call_id=pending.id,
+                    )
+                    for pending in reply.tool_calls[index:]
+                )
+                return LoopResult(
+                    messages=messages, turns=turn, stop_reason="cancelled"
+                )
             messages.append(
                 Message(role="tool", content=execute_tool(call), tool_call_id=call.id)
             )
