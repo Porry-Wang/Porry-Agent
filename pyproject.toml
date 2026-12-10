@@ -1,7 +1,7 @@
 [project]
 name = "porry-agent"
 version = "0.1.0"
-description = "生产级 CodingAgent：Task 树 / 意图变更 / 断点恢复 / 五层上下文压缩"
+description = "快速好用的CodingAgent"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "porry" }]
