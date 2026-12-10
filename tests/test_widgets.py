@@ -1,0 +1,223 @@
+import pytest
+from textual.app import App, ComposeResult
+from textual.widgets import Button, Static, TextArea
+
+from porry_agent.command_runner import CommandRequest
+from porryagent_app.widgets import (
+    MAX_TOOL_ARGUMENT_PREVIEW,
+    MAX_TOOL_RESULT_PREVIEW,
+    SANDBOX_WARNING,
+    TRUNCATION_MARK,
+    ApprovalScreen,
+    Composer,
+    StatusBar,
+    Transcript,
+)
+
+REQUEST = CommandRequest(argv=("git", "status"), cwd=".")
+
+
+class _WidgetsHost(App):
+    def compose(self) -> ComposeResult:
+        yield StatusBar(model="mock", vendor=None, workspace="/tmp/ws")
+        yield Transcript()
+        yield Composer()
+
+
+class _ApprovalHost(App):
+    def __init__(self) -> None:
+        super().__init__()
+        self.result: object = None
+
+    def compose(self) -> ComposeResult:
+        yield Button("打开", id="open")
+
+    def on_mount(self) -> None:
+        self.push_screen(ApprovalScreen(REQUEST), self._record)
+
+    def _record(self, result: object) -> None:
+        self.result = result
+
+
+def _entries(transcript: Transcript) -> list[str]:
+    return [entry.content.plain for entry in transcript.query(".entry")]
+
+
+def _plain(widget: Static) -> str:
+    content = widget.content
+    return content if isinstance(content, str) else content.plain
+
+
+@pytest.mark.asyncio
+async def test_status_bar_shows_model_vendor_workspace_and_state():
+    async with _WidgetsHost().run_test() as pilot:
+        bar = pilot.app.query_one(StatusBar)
+        text = bar.content.plain
+        assert "模型：mock" in text
+        assert "默认厂商：未设置" in text
+        assert "工作目录：/tmp/ws" in text
+        assert "状态：空闲" in text
+
+        bar.set_state("运行中")
+        assert "状态：运行中" in bar.content.plain
+
+
+@pytest.mark.asyncio
+async def test_transcript_keeps_markup_like_text_literal():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.begin_assistant()
+        transcript.append_assistant("[bold]你好[/bold]")
+        transcript.end_assistant()
+
+        assert _entries(transcript) == ["助手：[bold]你好[/bold]"]
+
+
+@pytest.mark.asyncio
+async def test_transcript_streams_fragments_into_one_entry():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_user("在吗")
+        transcript.begin_assistant()
+        transcript.append_assistant("你")
+        transcript.append_assistant("好")
+        transcript.end_assistant()
+        transcript.add_error("出错了")
+
+        assert _entries(transcript) == ["你：在吗", "助手：你好", "[错误] 出错了"]
+
+
+@pytest.mark.asyncio
+async def test_transcript_append_without_begin_starts_entry():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_assistant("直接来")
+
+        assert _entries(transcript) == ["助手：直接来"]
+
+
+@pytest.mark.asyncio
+async def test_transcript_drops_empty_assistant_entry():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.begin_assistant()
+        transcript.end_assistant()
+        await pilot.pause()
+
+        assert _entries(transcript) == []
+
+
+@pytest.mark.asyncio
+async def test_transcript_clips_tool_previews():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_tool_call("apply_patch", "x" * (MAX_TOOL_ARGUMENT_PREVIEW + 100))
+        transcript.add_tool_result("y" * (MAX_TOOL_RESULT_PREVIEW + 100))
+
+        call_text, result_text = _entries(transcript)
+        assert call_text.startswith("[tool] apply_patch ")
+        assert call_text.endswith(TRUNCATION_MARK)
+        assert len(call_text) < MAX_TOOL_ARGUMENT_PREVIEW + 200
+        assert result_text.startswith("[result] ")
+        assert result_text.endswith(TRUNCATION_MARK)
+        assert len(result_text) < MAX_TOOL_RESULT_PREVIEW + 200
+
+
+@pytest.mark.asyncio
+async def test_transcript_keeps_short_tool_output_intact():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_tool_call("read_file", '{"path": "a.txt"}')
+        transcript.add_tool_result("hello")
+
+        assert _entries(transcript) == [
+            '[tool] read_file {"path": "a.txt"}',
+            "[result] hello",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_composer_take_text_returns_and_clears():
+    async with _WidgetsHost().run_test() as pilot:
+        composer = pilot.app.query_one(Composer)
+        composer.query_one("#composer-input", TextArea).load_text("第一行\n第二行")
+
+        assert composer.text == "第一行\n第二行"
+        assert composer.take_text() == "第一行\n第二行"
+        assert composer.text == ""
+
+
+@pytest.mark.asyncio
+async def test_composer_send_button_posts_submitted():
+    submitted: list[Composer.Submitted] = []
+
+    class Host(_WidgetsHost):
+        def on_composer_submitted(self, event: Composer.Submitted) -> None:
+            submitted.append(event)
+
+    async with Host().run_test() as pilot:
+        await pilot.click("#composer-send")
+        await pilot.pause()
+
+    assert len(submitted) == 1
+
+
+@pytest.mark.asyncio
+async def test_composer_set_enabled_disables_input_and_send():
+    async with _WidgetsHost().run_test() as pilot:
+        composer = pilot.app.query_one(Composer)
+        composer.set_enabled(False)
+
+        assert composer.query_one("#composer-input", TextArea).disabled is True
+        assert composer.query_one("#composer-send", Button).disabled is True
+
+        composer.set_enabled(True)
+
+        assert composer.query_one("#composer-input", TextArea).disabled is False
+        assert composer.query_one("#composer-send", Button).disabled is False
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_shows_request_and_warning():
+    async with _ApprovalHost().run_test() as pilot:
+        await pilot.pause()
+        dialog = pilot.app.screen.query_one("#approval-dialog")
+        text = " ".join(_plain(widget) for widget in dialog.query(Static))
+
+        assert "工作目录：." in text
+        assert "命令：('git', 'status')" in text
+        assert SANDBOX_WARNING in text
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_escape_denies():
+    app = _ApprovalHost()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+
+    assert app.result is False
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_enter_denies_by_default():
+    app = _ApprovalHost()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert pilot.app.screen.query_one("#approval-deny", Button).has_focus
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert app.result is False
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_allow_button_approves():
+    app = _ApprovalHost()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.click("#approval-allow")
+        await pilot.pause()
+
+    assert app.result is True

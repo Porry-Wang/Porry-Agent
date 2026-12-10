@@ -1,0 +1,214 @@
+"""终端界面组件：状态区、对话区、输入区与命令审批窗口。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
+from textual.screen import ModalScreen
+from textual.widgets import Button, Label, Static, TextArea
+
+from porry_agent.command_runner import CommandRequest
+
+MAX_TOOL_ARGUMENT_PREVIEW = 500
+MAX_TOOL_RESULT_PREVIEW = 2000
+TRUNCATION_MARK = "…（已截断）"
+
+SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
+
+
+def _clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + TRUNCATION_MARK
+
+
+class StatusBar(Static):
+    """顶部状态区：模型、默认厂商、工作目录与当前状态。"""
+
+    DEFAULT_CSS = """
+    StatusBar {
+        height: auto;
+        padding: 0 1;
+    }
+    """
+
+    def __init__(self, *, model: str, vendor: str | None, workspace: Path) -> None:
+        super().__init__(Text(""))
+        self._model = model
+        self._vendor = vendor or "未设置"
+        self._workspace = str(workspace)
+        self._state = "空闲"
+        self._show()
+
+    def set_state(self, label: str) -> None:
+        self._state = label
+        self._show()
+
+    def _show(self) -> None:
+        self.update(
+            Text(
+                f"模型：{self._model}｜默认厂商：{self._vendor}｜"
+                f"工作目录：{self._workspace}｜状态：{self._state}"
+            )
+        )
+
+
+class Transcript(VerticalScroll):
+    """对话区：按条目追加，内容按纯文本渲染，不解析 Markup。"""
+
+    DEFAULT_CSS = """
+    Transcript {
+        height: 1fr;
+        padding: 0 1;
+    }
+    Transcript .entry {
+        height: auto;
+    }
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._assistant: Static | None = None
+        self._assistant_text = ""
+
+    def add_user(self, text: str) -> None:
+        self._add(f"你：{text}", "user")
+
+    def begin_assistant(self) -> None:
+        self.end_assistant()
+        self._assistant = self._add("助手：", "assistant")
+        self._assistant_text = ""
+
+    def append_assistant(self, fragment: str) -> None:
+        """把流式片段接到当前助手条目；没有当前条目时先开一条。"""
+        if self._assistant is None:
+            self.begin_assistant()
+        self._assistant_text += fragment
+        self._assistant.update(Text(f"助手：{self._assistant_text}"))
+        self.scroll_end(animate=False)
+
+    def end_assistant(self) -> None:
+        """结束当前助手条目；没有任何片段时移除空条目。"""
+        if self._assistant is not None and not self._assistant_text:
+            self._assistant.remove()
+        self._assistant = None
+        self._assistant_text = ""
+
+    def add_tool_call(self, name: str, arguments: str) -> None:
+        preview = _clip(arguments, MAX_TOOL_ARGUMENT_PREVIEW)
+        self._add(f"[tool] {name} {preview}", "tool")
+
+    def add_tool_result(self, content: str) -> None:
+        self._add(f"[result] {_clip(content, MAX_TOOL_RESULT_PREVIEW)}", "tool")
+
+    def add_error(self, text: str) -> None:
+        self._add(f"[错误] {text}", "error")
+
+    def add_notice(self, text: str) -> None:
+        self._add(f"[提示] {text}", "notice")
+
+    def _add(self, content: str, kind: str) -> Static:
+        entry = Static(Text(content), classes=f"entry {kind}")
+        self.mount(entry)
+        self.scroll_end(animate=False)
+        return entry
+
+
+class Composer(Vertical):
+    """底部输入区：多行输入加发送按钮。"""
+
+    class Submitted(Message):
+        """用户点击发送按钮。"""
+
+    DEFAULT_CSS = """
+    Composer {
+        height: auto;
+        padding: 0 1;
+    }
+    Composer TextArea {
+        height: 5;
+    }
+    Composer #composer-send {
+        width: 12;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield TextArea(id="composer-input", placeholder="输入任务，Ctrl+Enter 发送")
+        yield Button("发送", id="composer-send")
+
+    @property
+    def text(self) -> str:
+        return self.query_one("#composer-input", TextArea).text
+
+    def take_text(self) -> str:
+        """取出当前输入并清空。"""
+        area = self.query_one("#composer-input", TextArea)
+        text = area.text
+        area.clear()
+        return text
+
+    def set_enabled(self, enabled: bool) -> None:
+        """启用或禁用输入与发送。"""
+        self.query_one("#composer-input", TextArea).disabled = not enabled
+        self.query_one("#composer-send", Button).disabled = not enabled
+
+    def focus_input(self) -> None:
+        """把键盘焦点放回输入框。"""
+        self.query_one("#composer-input", TextArea).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "composer-send":
+            self.post_message(self.Submitted())
+
+
+class ApprovalScreen(ModalScreen[bool]):
+    """命令审批窗口：默认拒绝，Esc 等同拒绝。"""
+
+    BINDINGS = [Binding("escape", "deny", "拒绝")]
+
+    DEFAULT_CSS = """
+    ApprovalScreen {
+        align: center middle;
+    }
+    ApprovalScreen #approval-dialog {
+        width: 70%;
+        max-width: 80;
+        height: auto;
+        padding: 1 2;
+        background: $surface;
+        border: thick $background 80%;
+    }
+    ApprovalScreen #approval-buttons {
+        height: auto;
+        align: right middle;
+    }
+    """
+
+    def __init__(self, request: CommandRequest) -> None:
+        super().__init__()
+        self._request = request
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="approval-dialog"):
+            yield Label("允许执行该命令？")
+            yield Static(Text(f"工作目录：{self._request.cwd}"))
+            yield Static(Text(f"命令：{self._request.argv!r}"))
+            yield Static(Text(SANDBOX_WARNING))
+            with Horizontal(id="approval-buttons"):
+                yield Button("拒绝", id="approval-deny", variant="error")
+                yield Button("允许", id="approval-allow", variant="success")
+
+    def on_mount(self) -> None:
+        self.query_one("#approval-deny", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "approval-allow")
+
+    def action_deny(self) -> None:
+        self.dismiss(False)
