@@ -1,0 +1,462 @@
+import asyncio
+import threading
+import time
+
+import pytest
+from textual.widgets import TextArea
+
+from porry_agent.command_runner import CommandRequest
+from porry_agent.config import Settings
+from porry_agent.messages import Message, ToolCall
+from porry_agent.openai_provider import ProviderError
+from porry_agent.runtime import build_runtime
+from porry_agent.tools import ToolResult, ToolSpec
+from porryagent_app.tui import EXIT_NOTICE, PorryTui
+from porryagent_app.widgets import ApprovalScreen, Composer, StatusBar, Transcript
+
+REQUEST = CommandRequest(argv=("git", "status"), cwd=".")
+
+
+class _ScriptedProvider:
+    """按剧本依次返回回复的测试 Provider；gate 用来把请求卡在边界上。"""
+
+    def __init__(self, replies, *, gate=None) -> None:
+        self._replies = list(replies)
+        self._gate = gate
+        self.requests: list[list[Message]] = []
+        self.close_count = 0
+
+    def complete(self, messages: list[Message]) -> Message:
+        return self._next(messages)
+
+    def stream_complete(self, messages: list[Message], *, on_text) -> Message:
+        reply = self._next(messages)
+        if reply.content:
+            cut = max(1, len(reply.content) // 2)
+            on_text(reply.content[:cut])
+            on_text(reply.content[cut:])
+        return reply
+
+    def close(self) -> None:
+        self.close_count += 1
+
+    def _next(self, messages: list[Message]) -> Message:
+        self.requests.append(list(messages))
+        if self._gate is not None:
+            self._gate.wait(timeout=5)
+        if not self._replies:
+            raise AssertionError("剧本已用尽。")
+        return self._replies.pop(0)
+
+
+class _FailingProvider(_ScriptedProvider):
+    """每个请求都抛 ProviderError 的测试 Provider。"""
+
+    def stream_complete(self, messages: list[Message], *, on_text) -> Message:
+        self.requests.append(list(messages))
+        raise ProviderError("连接失败")
+
+
+@pytest.fixture
+def make_app(monkeypatch, tmp_path):
+    """组装一个已接好运行时、Provider 被替换成剧本的界面应用。"""
+
+    def factory(provider, *, max_turns: int = 5):
+        monkeypatch.setattr(
+            "porry_agent.runtime.build_provider", lambda settings, specs: provider
+        )
+        settings = Settings(
+            _env_file=None,
+            model="mock",
+            max_turns=max_turns,
+            workspace_root=tmp_path,
+        )
+        app = PorryTui(settings)
+        runtime = build_runtime(settings, confirm_command=app.approve_command)
+        app.attach_runtime(runtime)
+        return app, runtime
+
+    return factory
+
+
+def _entries(app: PorryTui) -> list[str]:
+    return [entry.content.plain for entry in app.query_one(Transcript).query(".entry")]
+
+
+def _type(app: PorryTui, text: str) -> None:
+    app.query_one(Composer).query_one("#composer-input", TextArea).load_text(text)
+
+
+async def _wait_until(pilot, predicate, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        await pilot.pause()
+        if predicate():
+            return
+        if time.monotonic() > deadline:
+            raise AssertionError("等待条件超时。")
+        await asyncio.sleep(0.01)
+
+
+def _approval_tool(app: PorryTui, decisions: list[bool]) -> ToolSpec:
+    """走一次界面审批的测试工具，把决定记进 decisions。"""
+
+    def handler(args: dict) -> ToolResult:
+        decisions.append(app.approve_command(REQUEST))
+        return ToolResult(ok=True, content="已处理")
+
+    return ToolSpec(
+        name="needs_approval",
+        description="测试用：触发一次命令审批",
+        parameters={"type": "object", "properties": {}},
+        handler=handler,
+    )
+
+
+def _two_tool_reply() -> Message:
+    return Message(
+        role="assistant",
+        content="",
+        tool_calls=[
+            ToolCall(id="c1", name="probe", arguments='{"name": "first"}'),
+            ToolCall(id="c2", name="probe", arguments='{"name": "second"}'),
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_startup_shows_model_and_idle_state(make_app):
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test() as pilot:
+        bar = app.query_one(StatusBar).content.plain
+
+        assert "模型：mock" in bar
+        assert "状态：空闲" in bar
+        assert app.state == "idle"
+        assert "Ctrl+Enter 发送" in app.query_one("#shortcuts").content.plain
+        assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
+
+
+@pytest.mark.asyncio
+async def test_input_regains_focus_after_turn(make_app):
+    provider = _ScriptedProvider([Message(role="assistant", content="好的")])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "在吗")
+        await pilot.press("ctrl+enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+
+        assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
+
+
+@pytest.mark.asyncio
+async def test_send_streams_reply_into_single_entry(make_app):
+    provider = _ScriptedProvider([Message(role="assistant", content="你好世界")])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "在吗")
+        await pilot.press("ctrl+enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+
+        assert _entries(app) == ["你：在吗", "助手：你好世界"]
+
+
+@pytest.mark.asyncio
+async def test_send_button_submits_task(make_app):
+    provider = _ScriptedProvider([Message(role="assistant", content="收到")])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "按钮发送")
+        await pilot.click("#composer-send")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+
+        assert _entries(app) == ["你：按钮发送", "助手：收到"]
+
+
+@pytest.mark.asyncio
+async def test_tool_call_and_result_shown_without_empty_assistant_entry(make_app):
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c1", name="list_directory", arguments='{"path": "."}'
+                    )
+                ],
+            ),
+            Message(role="assistant", content="目录已列出"),
+        ]
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "看看目录")
+        await pilot.press("ctrl+enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+
+        entries = _entries(app)
+        assert entries[0] == "你：看看目录"
+        assert entries[1] == '[tool] list_directory {"path": "."}'
+        assert entries[2].startswith("[result] ")
+        assert entries[3] == "助手：目录已列出"
+        assert len(entries) == 4
+
+
+@pytest.mark.asyncio
+async def test_history_accumulates_across_turns(make_app):
+    provider = _ScriptedProvider(
+        [
+            Message(role="assistant", content="第一轮"),
+            Message(role="assistant", content="第二轮"),
+        ]
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "一")
+        await pilot.press("ctrl+enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 1
+        )
+        _type(app, "二")
+        await pilot.press("ctrl+enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+
+        assert [m.role for m in provider.requests[1]] == [
+            "system",
+            "user",
+            "assistant",
+            "user",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_busy_state_ignores_second_submit(make_app):
+    gate = threading.Event()
+    provider = _ScriptedProvider(
+        [Message(role="assistant", content="好的")], gate=gate
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "第一条")
+        await pilot.press("ctrl+enter")
+        await _wait_until(pilot, lambda: provider.requests)
+
+        _type(app, "第二条")
+        await pilot.press("ctrl+enter")
+        await pilot.pause()
+
+        assert app.state == "running"
+        assert app.query_one(Composer).text == "第二条"
+        assert len(provider.requests) == 1
+
+        gate.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+        assert _entries(app) == ["你：第一条", "助手：好的"]
+
+
+@pytest.mark.asyncio
+async def test_turn_failure_shows_error_and_keeps_history_clean(make_app):
+    provider = _FailingProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "会失败")
+        await pilot.press("ctrl+enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+
+        assert _entries(app) == ["你：会失败", "[错误] 模型请求失败：连接失败"]
+        assert app.query_one(Composer).query_one("#composer-input", TextArea).disabled is False
+
+        _type(app, "再来")
+        await pilot.press("ctrl+enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+
+        assert [m.role for m in provider.requests[1]] == ["system", "user"]
+
+
+@pytest.mark.asyncio
+async def test_max_turns_shows_notice(make_app):
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c1", name="list_directory", arguments='{"path": "."}'
+                    )
+                ],
+            )
+        ]
+    )
+    app, _ = make_app(provider, max_turns=1)
+    async with app.run_test() as pilot:
+        _type(app, "循环")
+        await pilot.press("ctrl+enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+
+        assert _entries(app)[-1] == "[提示] 已达最大轮数 1，本轮未完成。"
+        assert len(provider.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_approval_allow_runs_tool(make_app):
+    decisions: list[bool] = []
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(id="c1", name="needs_approval", arguments="{}")
+                ],
+            ),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.tools["needs_approval"] = _approval_tool(app, decisions)
+    async with app.run_test() as pilot:
+        _type(app, "执行命令")
+        await pilot.press("ctrl+enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+        await pilot.pause()
+
+        assert isinstance(app.screen, ApprovalScreen)
+
+        await pilot.click("#approval-allow")
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+        assert decisions == [True]
+        assert "[result] 已处理" in _entries(app)
+
+
+@pytest.mark.asyncio
+async def test_approval_escape_denies(make_app):
+    decisions: list[bool] = []
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(id="c1", name="needs_approval", arguments="{}")
+                ],
+            ),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.tools["needs_approval"] = _approval_tool(app, decisions)
+    async with app.run_test() as pilot:
+        _type(app, "执行命令")
+        await pilot.press("ctrl+enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+        await pilot.press("escape")
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+        assert decisions == [False]
+
+
+@pytest.mark.asyncio
+async def test_exit_during_approval_denies_and_closes(make_app):
+    decisions: list[bool] = []
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(id="c1", name="needs_approval", arguments="{}")
+                ],
+            )
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.tools["needs_approval"] = _approval_tool(app, decisions)
+    async with app.run_test() as pilot:
+        _type(app, "执行命令")
+        await pilot.press("ctrl+enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+        await pilot.press("ctrl+q")
+        await _wait_until(pilot, lambda: provider.close_count == 1)
+
+        assert decisions == [False]
+        assert len(provider.requests) == 1
+        assert not any(entry.startswith("[错误]") for entry in _entries(app))
+
+
+@pytest.mark.asyncio
+async def test_exit_while_idle_closes_runtime_once(make_app):
+    provider = _ScriptedProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+q")
+        await _wait_until(pilot, lambda: provider.close_count == 1)
+
+        app.action_request_exit()
+
+        assert provider.close_count == 1
+
+
+@pytest.mark.asyncio
+async def test_exit_during_model_request_waits_for_boundary(make_app):
+    gate = threading.Event()
+    provider = _ScriptedProvider(
+        [Message(role="assistant", content="已完成")], gate=gate
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "慢慢来")
+        await pilot.press("ctrl+enter")
+        await _wait_until(pilot, lambda: provider.requests)
+        await pilot.press("ctrl+q")
+        await pilot.pause()
+
+        assert app.state == "exiting"
+
+        gate.set()
+        await _wait_until(pilot, lambda: provider.close_count == 1)
+
+        entries = _entries(app)
+        assert f"[提示] {EXIT_NOTICE}" in entries
+        assert not any(entry.startswith("[错误]") for entry in entries)
+
+
+@pytest.mark.asyncio
+async def test_exit_at_tool_boundary_skips_remaining_tools(make_app):
+    executed: list[str] = []
+    gate = threading.Event()
+
+    def handler(args: dict) -> ToolResult:
+        executed.append(args["name"])
+        gate.wait(timeout=5)
+        return ToolResult(ok=True, content=f"完成 {args['name']}")
+
+    app, runtime = make_app(_ScriptedProvider([_two_tool_reply()]))
+    runtime.tools["probe"] = ToolSpec(
+        name="probe",
+        description="测试用：可阻塞的工具",
+        parameters={"type": "object", "properties": {"name": {"type": "string"}}},
+        handler=handler,
+    )
+    provider = runtime.provider
+    async with app.run_test() as pilot:
+        _type(app, "两个工具")
+        await pilot.press("ctrl+enter")
+        await _wait_until(pilot, lambda: executed == ["first"])
+        await pilot.press("ctrl+q")
+        await pilot.pause()
+        gate.set()
+        await _wait_until(pilot, lambda: provider.close_count == 1)
+
+        assert executed == ["first"]
+        assert len(provider.requests) == 1
+        assert not any(entry.startswith("[错误]") for entry in _entries(app))

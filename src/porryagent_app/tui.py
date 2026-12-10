@@ -1,0 +1,232 @@
+"""终端界面应用：状态机、单个 Agent 工作线程、审批接线与优雅退出。"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from typing import Literal
+
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.widgets import Static
+
+from porry_agent.command_runner import CommandRequest
+from porry_agent.config import Settings
+from porry_agent.loop import LoopError, LoopResult, run_loop
+from porry_agent.messages import Message, ToolCall
+from porry_agent.openai_provider import ProviderError
+from porry_agent.runtime import Runtime, build_runtime
+from porry_agent.tools import make_executor
+from porryagent_app.approval import ApprovalBridge
+from porryagent_app.widgets import ApprovalScreen, Composer, StatusBar, Transcript
+
+TuiState = Literal["idle", "running", "awaiting_approval", "exiting"]
+
+STATE_LABELS: dict[TuiState, str] = {
+    "idle": "空闲",
+    "running": "运行中",
+    "awaiting_approval": "等待审批",
+    "exiting": "正在退出",
+}
+
+SHORTCUT_HINTS: dict[TuiState, str] = {
+    "idle": "Ctrl+Enter 发送｜Ctrl+Q 退出",
+    "running": "Ctrl+Q 请求退出（等当前操作结束）",
+    "awaiting_approval": "Enter 触发当前按钮｜Esc 拒绝",
+    "exiting": "正在等待当前操作结束",
+}
+
+EXIT_NOTICE = "已请求退出，仍在等待当前操作结束。"
+
+
+class PorryTui(App[None]):
+    """单列终端界面：状态区、对话区、输入区与快捷键提示。"""
+
+    BINDINGS = [
+        Binding("ctrl+q", "request_exit", "退出", priority=True),
+        Binding("ctrl+enter", "submit", "发送", priority=True),
+    ]
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__()
+        self._settings = settings
+        self._runtime: Runtime | None = None
+        self._bridge = ApprovalBridge(on_request=self._on_approval_request)
+        self._stop = threading.Event()
+        self._state: TuiState = "idle"
+        self._history: list[Message] = []
+        self._exit_started = False
+
+    @property
+    def state(self) -> TuiState:
+        return self._state
+
+    @property
+    def approve_command(self) -> Callable[[CommandRequest], bool]:
+        """交给工具层的审批回调，工作线程里会阻塞到界面给出决定。"""
+        return self._bridge.request
+
+    def attach_runtime(self, runtime: Runtime) -> None:
+        self._runtime = runtime
+
+    def compose(self) -> ComposeResult:
+        yield StatusBar(
+            model=self._settings.model,
+            vendor=self._settings.vendor,
+            workspace=self._settings.resolved_workspace_root,
+        )
+        yield Transcript()
+        yield Composer()
+        yield Static(Text(SHORTCUT_HINTS["idle"]), id="shortcuts")
+
+    def on_mount(self) -> None:
+        if self._runtime is not None and self._runtime.mock_notice:
+            notice = self._runtime.mock_notice.removeprefix("[警告] ")
+            self._transcript.add_notice(notice)
+        self._set_state("idle")
+
+    def action_submit(self) -> None:
+        if self._state != "idle":
+            return
+        text = self._composer.take_text().strip()
+        if not text:
+            return
+        self._start_turn(text)
+
+    def action_request_exit(self) -> None:
+        if self._state == "exiting":
+            return
+        self._stop.set()
+        if self._state == "idle":
+            self._finish_exit()
+            return
+        self._set_state("exiting")
+        self._transcript.add_notice(EXIT_NOTICE)
+        if isinstance(self.screen, ApprovalScreen):
+            self.screen.dismiss(False)
+
+    def on_composer_submitted(self, event: Composer.Submitted) -> None:
+        self.action_submit()
+
+    @property
+    def _status(self) -> StatusBar:
+        return self.query_one(StatusBar)
+
+    @property
+    def _transcript(self) -> Transcript:
+        return self.query_one(Transcript)
+
+    @property
+    def _composer(self) -> Composer:
+        return self.query_one(Composer)
+
+    @property
+    def _shortcuts(self) -> Static:
+        return self.query_one("#shortcuts", Static)
+
+    def _set_state(self, state: TuiState) -> None:
+        self._state = state
+        self._status.set_state(STATE_LABELS[state])
+        self._composer.set_enabled(state == "idle")
+        if state == "idle":
+            self._composer.focus_input()
+        self._shortcuts.update(Text(SHORTCUT_HINTS[state]))
+
+    def _start_turn(self, text: str) -> None:
+        self._set_state("running")
+        self._transcript.add_user(text)
+        transcript = self._transcript
+        self.run_worker(
+            lambda: self._agent_turn(text, transcript),
+            thread=True,
+            exit_on_error=False,
+        )
+
+    def _agent_turn(self, text: str, transcript: Transcript) -> None:
+        """工作线程：跑一轮主循环，只通过 call_from_thread 更新界面。"""
+        runtime = self._runtime
+        if runtime is None:
+            self.call_from_thread(self._turn_failed, "运行时尚未装配。")
+            return
+        executor = make_executor(runtime.tools)
+
+        def traced(call: ToolCall) -> str:
+            self.call_from_thread(transcript.add_tool_call, call.name, call.arguments)
+            output = executor(call)
+            self.call_from_thread(transcript.add_tool_result, output)
+            return output
+
+        def on_text(fragment: str) -> None:
+            self.call_from_thread(transcript.append_assistant, fragment)
+
+        try:
+            result = run_loop(
+                runtime.provider,
+                text,
+                max_turns=runtime.settings.max_turns,
+                system=runtime.system,
+                execute_tool=traced,
+                history=self._history,
+                on_text=on_text,
+                should_stop=self._stop.is_set,
+            )
+        except ProviderError as exc:
+            self.call_from_thread(self._turn_failed, f"模型请求失败：{exc}")
+        except LoopError as exc:
+            self.call_from_thread(self._turn_failed, f"主循环错误：{exc}")
+        except Exception as exc:
+            self.call_from_thread(self._turn_failed, f"未预期的错误：{exc}")
+        else:
+            self.call_from_thread(self._turn_finished, result)
+
+    def _on_approval_request(self, request: CommandRequest) -> None:
+        self.call_from_thread(self._show_approval, request)
+
+    def _show_approval(self, request: CommandRequest) -> None:
+        if self._state == "exiting":
+            self._bridge.resolve(False)
+            return
+        self._set_state("awaiting_approval")
+        self.push_screen(ApprovalScreen(request), self._approval_done)
+
+    def _approval_done(self, approved: bool | None) -> None:
+        self._bridge.resolve(approved is True)
+        if self._state != "exiting":
+            self._set_state("running")
+
+    def _turn_failed(self, message: str) -> None:
+        self._transcript.end_assistant()
+        self._transcript.add_error(message)
+        if self._state == "exiting":
+            self._finish_exit()
+            return
+        self._set_state("idle")
+
+    def _turn_finished(self, result: LoopResult) -> None:
+        self._history = result.messages
+        self._transcript.end_assistant()
+        if self._state == "exiting":
+            self._finish_exit()
+            return
+        if result.stop_reason == "max_turns":
+            self._transcript.add_notice(f"已达最大轮数 {result.turns}，本轮未完成。")
+        self._set_state("idle")
+
+    def _finish_exit(self) -> None:
+        """请求退出并释放桥接与运行时；重复调用只生效一次。"""
+        if self._exit_started:
+            return
+        self._exit_started = True
+        self.exit()
+        self._bridge.close()
+        if self._runtime is not None:
+            self._runtime.close()
+
+
+def run_tui(settings: Settings) -> int:
+    """组装运行时并启动终端界面；组装失败时把异常抛给调用方。"""
+    app = PorryTui(settings)
+    app.attach_runtime(build_runtime(settings, confirm_command=app.approve_command))
+    app.run()
+    return 0
