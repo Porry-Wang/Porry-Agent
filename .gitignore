@@ -43,4 +43,6 @@ models.toml
 smoke_ws/
 
 # 评测
-evals/
+evals/reports
+evals/results
+evals/tests

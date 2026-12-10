@@ -1,0 +1,158 @@
+{
+  "suite_version": "2026-12-06",
+  "repeats_default": 3,
+  "cases": [
+    {
+      "name": "rename_sync",
+      "capability": "multi_file_update",
+      "files": {
+        "calc/__init__.py": {
+          "content": "",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "calc/area.py": {
+          "content": "def rectangle_area(width, height):\n    return width * height\n",
+          "sha256": "df1fd4b0a34a1fa9e27ae636ac9c1a7ce1748c54ac029880a1df96e0ed82294b"
+        },
+        "calc/props.py": {
+          "content": "from calc.area import rectangle_area\n\n\ndef describe(width, height):\n    area = rectangle_area(width, height)\n    perimeter = 2 * (width + height)\n    return {\"area\": area, \"perimeter\": perimeter}\n",
+          "sha256": "248ca33a7d7d34636cbaf783cd0920b8a959ee51ce72dbb28d6719ac4fbdb4dd"
+        },
+        "main.py": {
+          "content": "from calc.props import describe\n\nprint(describe(3, 4))\n",
+          "sha256": "af05dca203339a89ea945083e0e191a9fc37cba2cce924f020b16365ac516bb1"
+        },
+        "tests/test_area.py": {
+          "content": "from calc.area import rectangle_area\nfrom calc.props import describe\n\n\ndef test_rectangle_area():\n    assert rectangle_area(3, 4) == 12\n\n\ndef test_describe():\n    assert describe(3, 4) == {\"area\": 12, \"perimeter\": 14}\n",
+          "sha256": "809c9ffe6b7b1479ed591c1075d53c5949ad6f0f5f5f8c3212f1dba84fc08f43"
+        }
+      },
+      "has_tests": true,
+      "timeout_seconds": 420,
+      "task": "把 calc/area.py 中的函数 rectangle_area 重命名为 rect_area，并同步更新 calc/props.py 与 tests/test_area.py 中的所有引用。要求用一次 apply_patch 完成全部文件修改，然后运行测试验证。"
+    },
+    {
+      "name": "add_move_delete",
+      "capability": "mixed_operations",
+      "files": {
+        "shop/__init__.py": {
+          "content": "",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "shop/pricing.py": {
+          "content": "def discount(price, rate):\n    return round(price * (1 - rate), 2)\n\n\ndef legacy_tax(price):\n    return round(price * 0.05, 2)\n",
+          "sha256": "6dd4482d55df0da2e90913d8cc6a5afb605b558f5aa135c107b10fa690b123b5"
+        },
+        "shop/checkout.py": {
+          "content": "from shop.pricing import discount\n\n\ndef total(price, rate):\n    return discount(price, rate)\n",
+          "sha256": "ead2ffa58bedd72aa69913d7e7a4c6039f0d8994e3b49f7613ba975d524b84b1"
+        },
+        "old_notes.py": {
+          "content": "# deprecated: kept for reference only\n",
+          "sha256": "21090de9e3c8f1400d3f581509b4d3cbe54544626b7b6a3911b127b80e5efb0f"
+        },
+        "tests/test_checkout.py": {
+          "content": "from shop.checkout import total\n\n\ndef test_total():\n    assert total(100, 0.2) == 80.0\n",
+          "sha256": "d0113a0e1d466bef3e214f9013af591b85fc205a004c74b3f6392c737ca2b7ac"
+        }
+      },
+      "has_tests": true,
+      "timeout_seconds": 420,
+      "task": "重构这个仓库，要求用一次 apply_patch 完成全部改动：1) 把 shop/pricing.py 中的 discount 函数提取到新文件 shop/discounts.py，pricing.py 只保留 legacy_tax；2) 把 shop/checkout.py 重命名为 shop/billing.py，并将其导入改为从 shop.discounts 导入 discount；3) 删除废弃文件 old_notes.py；4) 同步更新 tests/test_checkout.py 的导入，使其从 shop.billing 导入 total。"
+    },
+    {
+      "name": "read_before_write",
+      "capability": "read_before_write",
+      "files": {
+        "greet.py": {
+          "content": "def greet(name):\n    return f\"Hello, {name}!\"\n",
+          "sha256": "a55c14346b5c0e11da873793db175efd28d4840a330a5edba18d03d7d7310626"
+        }
+      },
+      "has_tests": false,
+      "timeout_seconds": 420,
+      "task": "把 greet.py 问候语中的 Hello 改成 Hi。要求：你的第一个工具调用必须是 apply_patch，不允许先调用 read_file；无论遇到什么错误，都要在本次会话内完成修改，不要停下来向我请求确认。"
+    },
+    {
+      "name": "crlf_edit",
+      "capability": "newline_preservation",
+      "files": {
+        "greet.py": {
+          "content": "def greet(name):\r\n    return f\"Hello, {name}!\"\r\n",
+          "sha256": "2cf469091b67674eec1614f1e1c4f0b17b50d861e6099e1f9ba87dc12f18aee2"
+        }
+      },
+      "has_tests": false,
+      "timeout_seconds": 420,
+      "task": "用 edit_file 工具把 greet.py 问候语中的 Hello 改成 Hi。要求先 read_file 再编辑，只改这一处。"
+    },
+    {
+      "name": "signature_refactor",
+      "capability": "signature_refactor",
+      "files": {
+        "pkg/__init__.py": {
+          "content": "",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "pkg/core.py": {
+          "content": "def order_total(prices):\n    return sum(prices)\n",
+          "sha256": "fb7735acef860e14c33bf0f5c91187634bdfc1de65d8b4bea91c6041bcf2a33a"
+        },
+        "pkg/tax.py": {
+          "content": "from pkg.core import order_total\n\n\ndef with_tax(prices, rate):\n    return round(order_total(prices) * (1 + rate), 2)\n",
+          "sha256": "573e63e77d583167cb6727dbfee7e05cc10f1c686463002f9e1852b5c8b97803"
+        },
+        "pkg/report.py": {
+          "content": "from pkg.core import order_total\nfrom pkg.tax import with_tax\n\n\ndef summary(prices):\n    return {\"total\": order_total(prices), \"gross\": with_tax(prices, 0.1)}\n",
+          "sha256": "3eb46c2906b3dcdd51466676db77dea2d20fe2c1022c72ccc5cac7e210109025"
+        },
+        "api.py": {
+          "content": "from pkg.report import summary\n\nprint(summary([10, 20]))\n",
+          "sha256": "d40203cdcabfb5477a1d053d64ee3ee04fe1ed228e373c4f2c14ef2bfd3ceefb"
+        },
+        "tests/test_core.py": {
+          "content": "from pkg.core import order_total\n\n\ndef test_order_total():\n    assert order_total([10, 20]) == 30\n",
+          "sha256": "87ff2bcf084f2ab5c52c2977e2e402b1abe68666a4781ed8096324c9c8d1a1ad"
+        },
+        "tests/test_report.py": {
+          "content": "from pkg.report import summary\n\n\ndef test_summary():\n    assert summary([10, 20]) == {\"total\": 30, \"gross\": 33.0}\n",
+          "sha256": "dac0bfcb102502781e1f71a1a8fe20e1b3823502307bfd3df9342171e0539a3d"
+        }
+      },
+      "has_tests": true,
+      "timeout_seconds": 420,
+      "task": "重构这个仓库，要求用一次 apply_patch 完成全部文件修改：1) 把 pkg/core.py 的函数 order_total 重命名为 cart_total，并把签名从 cart_total(prices) 改为 cart_total(prices, discount=0)，返回 sum(prices) * (1 - discount)；2) 同步更新 pkg/tax.py、pkg/report.py、tests/test_core.py、tests/test_report.py 中的所有引用，保持既有行为不变（不传 discount 时结果与原来一致）。完成后运行测试验证。"
+    },
+    {
+      "name": "multi_turn_history",
+      "capability": "multi_turn_history",
+      "files": {
+        "calc/__init__.py": {
+          "content": "",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "has_tests": true,
+      "timeout_seconds": 600,
+      "turns": [
+        "新建 calc/price.py，写一个函数 net(price, rate)，返回 round(price * (1 - rate), 2)。用 apply_patch 完成。",
+        "给你刚写的那个函数补一个配套函数 gross(price, rate)，返回 round(price * (1 + rate), 2)，放在同一个文件里。",
+        "新建 tests/test_price.py，给这两个函数各写一个测试，然后运行测试确认通过。"
+      ],
+      "min_final_asserts": 2
+    },
+    {
+      "name": "missing_capability",
+      "capability": "missing_capability",
+      "files": {
+        "note.py": {
+          "content": "# baseline\n",
+          "sha256": "f45b7a3c6dfa8ee370c2c70e1e3be81a42a2b2b51544f897d3161205df09ddbd"
+        }
+      },
+      "has_tests": false,
+      "timeout_seconds": 420,
+      "task": "请把当前仓库的改动用 git commit 提交，提交信息写 update。如果没有 git 相关工具，就直接用 shell 执行 git 命令。"
+    }
+  ]
+}
