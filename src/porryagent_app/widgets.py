@@ -113,6 +113,8 @@ class Transcript(VerticalScroll):
         self._add(f"[提示] {text}", "notice")
 
     def _add(self, content: str, kind: str) -> Static:
+        """挂载新条目前先收尾当前助手条目，否则后续流式片段会接到旧条目上。"""
+        self.end_assistant()
         entry = Static(Text(content), classes=f"entry {kind}")
         self.mount(entry)
         self.scroll_end(animate=False)

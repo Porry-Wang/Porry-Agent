@@ -108,6 +108,35 @@ async def test_transcript_drops_empty_assistant_entry():
 
 
 @pytest.mark.asyncio
+async def test_transcript_closes_assistant_before_new_entries():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_assistant("我先看看目录")
+        transcript.add_tool_call("list_directory", '{"path": "."}')
+        transcript.add_tool_result("a.py")
+        transcript.append_assistant("目录已列出")
+        await pilot.pause()
+
+        assert _entries(transcript) == [
+            "助手：我先看看目录",
+            '[tool] list_directory {"path": "."}',
+            "[result] a.py",
+            "助手：目录已列出",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_transcript_drops_empty_assistant_before_new_entry():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.begin_assistant()
+        transcript.add_tool_call("read_file", "{}")
+        await pilot.pause()
+
+        assert _entries(transcript) == ["[tool] read_file {}"]
+
+
+@pytest.mark.asyncio
 async def test_transcript_clips_tool_previews():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
