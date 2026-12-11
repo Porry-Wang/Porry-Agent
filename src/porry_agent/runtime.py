@@ -10,7 +10,6 @@ from porry_agent.command_runner import (
     CommandSessions,
 )
 from porry_agent.config import Settings
-from porry_agent.logging_setup import setup_logging
 from porry_agent.provider import MockProvider, Provider, build_provider
 from porry_agent.tools import ToolSpec, build_default_tools, render_system_prompt
 
@@ -71,8 +70,10 @@ class Runtime:
 def build_runtime(
     settings: Settings, *, confirm_command: CommandApproval | None = None
 ) -> Runtime:
-    """按配置组装运行时；Provider 组装失败时先关闭命令会话再抛错。"""
-    setup_logging(settings.log_level)
+    """按配置组装运行时；Provider 组装失败时先关闭命令会话再抛错。
+
+    不配置日志：日志归入口层负责，库不改动调用方的日志器。
+    """
     sessions = CommandSessions(settings.resolved_workspace_root)
     tools = build_default_tools(
         settings.resolved_workspace_root,

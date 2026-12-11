@@ -7,6 +7,7 @@ import sys
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.config import ConfigError, Settings, load_settings
+from porry_agent.logging_setup import setup_logging
 from porry_agent.loop import LoopError, run_loop
 from porry_agent.messages import ToolCall
 from porry_agent.openai_provider import ProviderError
@@ -51,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         overrides = {"model": args.model} if args.model is not None else {}
         settings = load_settings(**overrides)
+        setup_logging(settings.log_level)
         runtime = build_runtime(settings, confirm_command=confirm_command)
     except (ConfigError, ProviderError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)

@@ -210,9 +210,7 @@ async def test_tool_call_and_result_shown_without_empty_assistant_entry(make_app
                 role="assistant",
                 content="",
                 tool_calls=[
-                    ToolCall(
-                        id="c1", name="list_directory", arguments='{"path": "."}'
-                    )
+                    ToolCall(id="c1", name="list_directory", arguments='{"path": "."}')
                 ],
             ),
             Message(role="assistant", content="目录已列出"),
@@ -266,9 +264,7 @@ async def test_history_accumulates_across_turns(make_app):
 @pytest.mark.asyncio
 async def test_busy_state_ignores_second_submit(make_app):
     gate = threading.Event()
-    provider = _ScriptedProvider(
-        [Message(role="assistant", content="好的")], gate=gate
-    )
+    provider = _ScriptedProvider([Message(role="assistant", content="好的")], gate=gate)
     app, _ = make_app(provider)
     async with app.run_test() as pilot:
         _type(app, "第一条")
@@ -299,7 +295,10 @@ async def test_turn_failure_shows_error_and_keeps_history_clean(make_app):
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
         assert _entries(app) == ["你：会失败", "[错误] 模型请求失败：连接失败"]
-        assert app.query_one(Composer).query_one("#composer-input", TextArea).disabled is False
+        assert (
+            app.query_one(Composer).query_one("#composer-input", TextArea).disabled
+            is False
+        )
 
         _type(app, "再来")
         await pilot.press("enter")
@@ -318,9 +317,7 @@ async def test_max_turns_shows_notice(make_app):
                 role="assistant",
                 content="",
                 tool_calls=[
-                    ToolCall(
-                        id="c1", name="list_directory", arguments='{"path": "."}'
-                    )
+                    ToolCall(id="c1", name="list_directory", arguments='{"path": "."}')
                 ],
             )
         ]
@@ -343,9 +340,7 @@ async def test_approval_allow_runs_tool(make_app):
             Message(
                 role="assistant",
                 content="",
-                tool_calls=[
-                    ToolCall(id="c1", name="needs_approval", arguments="{}")
-                ],
+                tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
             ),
             Message(role="assistant", content="完成"),
         ]
@@ -375,9 +370,7 @@ async def test_approval_escape_denies(make_app):
             Message(
                 role="assistant",
                 content="",
-                tool_calls=[
-                    ToolCall(id="c1", name="needs_approval", arguments="{}")
-                ],
+                tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
             ),
             Message(role="assistant", content="完成"),
         ]
@@ -402,9 +395,7 @@ async def test_exit_during_approval_denies_and_closes(make_app):
             Message(
                 role="assistant",
                 content="",
-                tool_calls=[
-                    ToolCall(id="c1", name="needs_approval", arguments="{}")
-                ],
+                tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
             )
         ]
     )
@@ -490,6 +481,7 @@ async def test_exit_at_tool_boundary_skips_remaining_tools(make_app):
         assert len(provider.requests) == 1
         assert not any(entry.startswith("[错误]") for entry in _entries(app))
 
+
 @pytest.mark.asyncio
 async def test_unmount_releases_runtime_without_exit_request(make_app):
     provider = _ScriptedProvider([])
@@ -508,9 +500,7 @@ async def test_crash_during_approval_releases_resources(make_app):
             Message(
                 role="assistant",
                 content="",
-                tool_calls=[
-                    ToolCall(id="c1", name="needs_approval", arguments="{}")
-                ],
+                tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
             )
         ]
     )
@@ -543,14 +533,13 @@ def test_run_tui_releases_runtime_when_run_raises(monkeypatch, tmp_path):
         raise RuntimeError("模拟 app.run() 崩溃")
 
     monkeypatch.setattr(PorryTui, "run", boom_run)
-    settings = Settings(
-        _env_file=None, model="mock", workspace_root=tmp_path
-    )
+    settings = Settings(_env_file=None, model="mock", workspace_root=tmp_path)
 
     with pytest.raises(RuntimeError):
         run_tui(settings)
 
     assert provider.close_count == 1
+
 
 @pytest.mark.asyncio
 async def test_worker_finishes_without_raising_when_app_not_running(make_app):

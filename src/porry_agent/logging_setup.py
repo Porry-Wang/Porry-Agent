@@ -6,6 +6,7 @@ import json
 import logging
 import sys
 from datetime import UTC, datetime
+from typing import TextIO
 
 
 class JsonFormatter(logging.Formatter):
@@ -21,9 +22,14 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False)
 
 
-def setup_logging(level: str = "INFO") -> None:
-    """配置根日志器：JSON 行输出到 stderr；httpx2 请求日志压到 WARNING，DEBUG 时跟随。"""
-    handler = logging.StreamHandler(sys.stderr)
+def setup_logging(level: str = "INFO", *, stream: TextIO | None = sys.stderr) -> None:
+    """配置根日志器：JSON 行输出到 stream；stream 为 None 时装 NullHandler 丢弃全部日志。
+
+    httpx2 请求日志压到 WARNING，DEBUG 时跟随。
+    """
+    handler: logging.Handler = (
+        logging.NullHandler() if stream is None else logging.StreamHandler(stream)
+    )
     handler.setFormatter(JsonFormatter())
     root = logging.getLogger()
     for old in root.handlers[:]:

@@ -7,6 +7,7 @@ import sys
 
 from porry_agent.config import ConfigError, Settings, load_settings
 from porry_agent.openai_provider import ProviderError
+from porry_agent.logging_setup import setup_logging
 
 UI_DEPENDENCY_HINT = "终端界面依赖缺失（textual），请先执行 uv sync 或重新安装本项目。"
 
@@ -32,6 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         overrides = {"model": args.model} if args.model is not None else {}
         settings = load_settings(**overrides)
+        setup_logging(settings.log_level, stream=None)
         return run_tui(settings)
     except (ConfigError, ProviderError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
