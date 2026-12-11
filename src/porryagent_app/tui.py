@@ -10,6 +10,7 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widgets import Static
+from textual.message import Message as TextualMessage
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.config import Settings
@@ -38,6 +39,58 @@ SHORTCUT_HINTS: dict[TuiState, str] = {
 }
 
 EXIT_NOTICE = "已请求退出，仍在等待当前操作结束。"
+
+
+class UiAssistantText(TextualMessage):
+    """工作线程投递的流式文本片段。"""
+
+    def __init__(self, fragment: str, transcript: Transcript) -> None:
+        super().__init__()
+        self.fragment = fragment
+        self.transcript = transcript
+
+
+class UiToolCall(TextualMessage):
+    """工作线程投递的工具调用。"""
+
+    def __init__(self, name: str, arguments: str, transcript: Transcript) -> None:
+        super().__init__()
+        self.name = name
+        self.arguments = arguments
+        self.transcript = transcript
+
+
+class UiToolResult(TextualMessage):
+    """工作线程投递的工具结果。"""
+
+    def __init__(self, content: str, transcript: Transcript) -> None:
+        super().__init__()
+        self.content = content
+        self.transcript = transcript
+
+
+class UiTurnFinished(TextualMessage):
+    """工作线程投递的本轮正常结束。"""
+
+    def __init__(self, result: LoopResult) -> None:
+        super().__init__()
+        self.result = result
+
+
+class UiTurnFailed(TextualMessage):
+    """工作线程投递的本轮失败。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__()
+        self.message = message
+
+
+class UiApprovalRequested(TextualMessage):
+    """工作线程投递的命令审批请求。"""
+
+    def __init__(self, request: CommandRequest) -> None:
+        super().__init__()
+        self.request = request
 
 
 class PorryTui(App[None]):
@@ -172,7 +225,7 @@ class PorryTui(App[None]):
         """
         runtime = self._runtime
         if runtime is None:
-            self.call_from_thread(self._turn_failed, "运行时尚未装配。")
+            self.post_message(UiTurnFailed("运行时尚未装配。"))
             return
         executor = make_executor(runtime.tools)
 
@@ -194,13 +247,13 @@ class PorryTui(App[None]):
                 should_stop=self._stop.is_set,
             )
         except ProviderError as exc:
-            self.call_from_thread(self._turn_failed, f"模型请求失败：{exc}")
+            self.post_message(UiTurnFailed(f"模型请求失败：{exc}"))
         except LoopError as exc:
-            self.call_from_thread(self._turn_failed, f"主循环错误：{exc}")
+            self.post_message(UiTurnFailed(f"主循环错误：{exc}"))
         except Exception as exc:
-            self.call_from_thread(self._turn_failed, f"未预期的错误：{exc}")
+            self.post_message(UiTurnFailed(f"未预期的错误：{exc}"))
         else:
-            self.call_from_thread(self._turn_finished, result)
+            self.post_message(UiTurnFinished(result))
 
     def _execute_tool_with_trace(
         self,
@@ -213,9 +266,9 @@ class PorryTui(App[None]):
         这是 run_loop 的 execute_tool 回调：run_loop 决定「何时调」，
         本方法负责「调的时候怎么展示」。
         """
-        self.call_from_thread(transcript.add_tool_call, call.name, call.arguments)
+        self.post_message(UiToolCall(call.name, call.arguments, transcript))
         output = executor(call)
-        self.call_from_thread(transcript.add_tool_result, output)
+        self.post_message(UiToolResult(output, transcript))
         return output
 
     def _on_assistant_text(self, fragment: str, transcript: Transcript) -> None:
@@ -224,10 +277,43 @@ class PorryTui(App[None]):
         这是 run_loop 的 on_text 回调：run_loop 决定「何时吐片段」，
         本方法负责「吐出来之后怎么展示」。
         """
-        self.call_from_thread(transcript.append_assistant, fragment)
+        self.post_message(UiAssistantText(fragment, transcript))
 
     def _on_approval_request(self, request: CommandRequest) -> None:
-        self.call_from_thread(self._show_approval, request)
+        if not self.post_message(UiApprovalRequested(request)):
+            # 界面已收尾，请求无处可去；立刻拒绝，避免工作线程永久等待。
+            self._bridge.resolve(False)
+
+    def on_ui_assistant_text(self, message: UiAssistantText) -> None:
+        if self._resources_closed:
+            return
+        message.transcript.append_assistant(message.fragment)
+
+    def on_ui_tool_call(self, message: UiToolCall) -> None:
+        if self._resources_closed:
+            return
+        message.transcript.add_tool_call(message.name, message.arguments)
+
+    def on_ui_tool_result(self, message: UiToolResult) -> None:
+        if self._resources_closed:
+            return
+        message.transcript.add_tool_result(message.content)
+
+    def on_ui_turn_finished(self, message: UiTurnFinished) -> None:
+        if self._resources_closed:
+            return
+        self._turn_finished(message.result)
+
+    def on_ui_turn_failed(self, message: UiTurnFailed) -> None:
+        if self._resources_closed:
+            return
+        self._turn_failed(message.message)
+
+    def on_ui_approval_requested(self, message: UiApprovalRequested) -> None:
+        if self._resources_closed:
+            self._bridge.resolve(False)
+            return
+        self._show_approval(message.request)
 
     def _show_approval(self, request: CommandRequest) -> None:
         if self._state == "exiting":

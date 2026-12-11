@@ -551,3 +551,65 @@ def test_run_tui_releases_runtime_when_run_raises(monkeypatch, tmp_path):
         run_tui(settings)
 
     assert provider.close_count == 1
+
+@pytest.mark.asyncio
+async def test_worker_finishes_without_raising_when_app_not_running(make_app):
+    """应用未运行时工作线程直接跑完，不再抛 RuntimeError。"""
+    provider = _ScriptedProvider([Message(role="assistant", content="你好")])
+    app, _ = make_app(provider)
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            app._run_turn_in_worker("在吗", Transcript())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_finishes_after_resources_closed(make_app):
+    """资源已释放后工作线程正常收尾：不再发模型请求，也不抛异常。"""
+    provider = _ScriptedProvider([Message(role="assistant", content="你好")])
+    app, _ = make_app(provider)
+    app.close_resources()
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            app._run_turn_in_worker("在吗", Transcript())
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert provider.requests == []
+
+
+@pytest.mark.asyncio
+async def test_approval_request_denied_immediately_when_ui_closed(make_app):
+    """界面已收尾时审批请求立刻被拒绝，工作线程不阻塞。"""
+    provider = _ScriptedProvider([])
+    app, _ = make_app(provider)
+    app.close_resources()
+    decisions: list[bool] = []
+
+    thread = threading.Thread(
+        target=lambda: decisions.append(app.approve_command(REQUEST))
+    )
+    thread.start()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert decisions == [False]
