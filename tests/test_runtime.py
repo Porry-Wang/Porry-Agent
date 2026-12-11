@@ -110,3 +110,21 @@ def test_provider_failure_closes_sessions(monkeypatch):
         build_runtime(load_settings(model="nope:m"))
 
     assert [session.closed for session in sessions] == [1]
+
+
+def test_close_closes_provider_even_when_sessions_close_fails(monkeypatch):
+    """命令会话关闭失败时，Provider 仍要被关闭，异常照常抛出。"""
+    runtime = build_runtime(load_settings(model="mock"))
+    closed: list[str] = []
+
+    def boom() -> None:
+        closed.append("sessions")
+        raise RuntimeError("模拟命令会话关闭失败")
+
+    monkeypatch.setattr(runtime.sessions, "close", boom)
+    monkeypatch.setattr(runtime.provider, "close", lambda: closed.append("provider"))
+
+    with pytest.raises(RuntimeError, match="模拟命令会话关闭失败"):
+        runtime.close()
+
+    assert closed == ["sessions", "provider"]

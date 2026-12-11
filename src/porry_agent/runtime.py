@@ -59,12 +59,18 @@ class Runtime:
         return MOCK_NOTICE
 
     def close(self) -> None:
-        """关闭命令会话与 Provider；重复调用只生效一次。"""
+        """关闭命令会话与 Provider；重复调用只生效一次。
+
+        任一资源关闭失败不影响另一方；首个异常照常抛出。
+        """
         if self._closed:
             return
         self._closed = True
-        self.sessions.close()
-        self.provider.close()
+
+        try:
+            self.sessions.close()
+        finally:
+            self.provider.close()
 
 
 def build_runtime(
