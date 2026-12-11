@@ -1,8 +1,6 @@
-import sys
-
 import pytest
 
-from porryagent_app.__main__ import UI_DEPENDENCY_HINT, main
+from porryagent_app.__main__ import main
 
 
 @pytest.fixture(autouse=True)
@@ -61,12 +59,3 @@ def test_unknown_vendor_fails_with_context(capsys):
 def test_empty_model_fails(capsys):
     assert main(["--model", ""]) == 1
     assert "启动失败" in capsys.readouterr().err
-
-
-def test_missing_ui_dependency_fails(monkeypatch, capsys):
-    monkeypatch.setitem(sys.modules, "porryagent_app.tui", None)
-
-    assert main([]) == 1
-    err = capsys.readouterr().err
-    assert "启动失败" in err
-    assert UI_DEPENDENCY_HINT in err

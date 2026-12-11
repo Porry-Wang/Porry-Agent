@@ -6,13 +6,14 @@ import argparse
 import sys
 
 from porry_agent.config import ConfigError, Settings, load_settings
-from porry_agent.openai_provider import ProviderError
 from porry_agent.logging_setup import setup_logging
-
-UI_DEPENDENCY_HINT = "终端界面依赖缺失（textual），请先执行 uv sync 或重新安装本项目。"
+from porry_agent.openai_provider import ProviderError
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 延迟导入：让测试能在 main 调用前替换 porryagent_app.tui.run_tui。
+    from porryagent_app.tui import run_tui
+
     parser = argparse.ArgumentParser(
         prog="porryagent", description="PorryAgent 终端界面"
     )
@@ -22,12 +23,6 @@ def main(argv: list[str] | None = None) -> int:
         help="模型选择：「厂商:模型名」或裸模型名（用默认厂商）",
     )
     args = parser.parse_args(argv)
-
-    try:
-        from porryagent_app.tui import run_tui
-    except ImportError as exc:
-        print(f"启动失败：{UI_DEPENDENCY_HINT}（{exc}）", file=sys.stderr)
-        return 1
 
     settings: Settings | None = None
     try:
