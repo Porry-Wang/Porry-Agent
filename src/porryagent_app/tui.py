@@ -137,27 +137,31 @@ class PorryTui(App[None]):
         self._transcript.add_user(text)
         transcript = self._transcript
         self.run_worker(
-            lambda: self._agent_turn(text, transcript),
+            lambda: self._run_turn_in_worker(text, transcript),
             thread=True,
             exit_on_error=False,
         )
 
-    def _agent_turn(self, text: str, transcript: Transcript) -> None:
-        """工作线程：跑一轮主循环，只通过 call_from_thread 更新界面。"""
+    def _run_turn_in_worker(self, text: str, transcript: Transcript) -> None:
+        """工作线程：跑一轮主循环，只通过 call_from_thread 更新界面。
+
+        职责边界：
+        - 本方法只负责「在 worker 里调 run_loop + 异常分派」；
+        - 工具执行与流式文本的界面桥接，分别由
+          _execute_tool_with_trace / _on_assistant_text 承担；
+        - 不在这里做状态迁移，状态迁移由 _turn_finished / _turn_failed 负责。
+        """
         runtime = self._runtime
         if runtime is None:
             self.call_from_thread(self._turn_failed, "运行时尚未装配。")
             return
         executor = make_executor(runtime.tools)
 
-        def traced(call: ToolCall) -> str:
-            self.call_from_thread(transcript.add_tool_call, call.name, call.arguments)
-            output = executor(call)
-            self.call_from_thread(transcript.add_tool_result, output)
-            return output
+        def execute_tool_with_trace(call: ToolCall) -> str:
+            return self._execute_tool_with_trace(call, executor, transcript)
 
-        def on_text(fragment: str) -> None:
-            self.call_from_thread(transcript.append_assistant, fragment)
+        def on_assistant_text(fragment: str) -> None:
+            self._on_assistant_text(fragment, transcript)
 
         try:
             result = run_loop(
@@ -165,9 +169,9 @@ class PorryTui(App[None]):
                 text,
                 max_turns=runtime.settings.max_turns,
                 system=runtime.system,
-                execute_tool=traced,
+                execute_tool=execute_tool_with_trace,
                 history=self._history,
-                on_text=on_text,
+                on_text=on_assistant_text,
                 should_stop=self._stop.is_set,
             )
         except ProviderError as exc:
@@ -178,6 +182,30 @@ class PorryTui(App[None]):
             self.call_from_thread(self._turn_failed, f"未预期的错误：{exc}")
         else:
             self.call_from_thread(self._turn_finished, result)
+
+    def _execute_tool_with_trace(
+        self,
+        call: ToolCall,
+        executor: Callable[[ToolCall], str],
+        transcript: Transcript,
+    ) -> str:
+        """执行一个工具调用，并在执行前后把调用与结果写入对话区。
+
+        这是 run_loop 的 execute_tool 回调：run_loop 决定「何时调」，
+        本方法负责「调的时候怎么展示」。
+        """
+        self.call_from_thread(transcript.add_tool_call, call.name, call.arguments)
+        output = executor(call)
+        self.call_from_thread(transcript.add_tool_result, output)
+        return output
+
+    def _on_assistant_text(self, fragment: str, transcript: Transcript) -> None:
+        """把模型流式片段追加到对话区的助手条目。
+
+        这是 run_loop 的 on_text 回调：run_loop 决定「何时吐片段」，
+        本方法负责「吐出来之后怎么展示」。
+        """
+        self.call_from_thread(transcript.append_assistant, fragment)
 
     def _on_approval_request(self, request: CommandRequest) -> None:
         self.call_from_thread(self._show_approval, request)
