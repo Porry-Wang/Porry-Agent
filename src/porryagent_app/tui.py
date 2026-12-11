@@ -56,6 +56,7 @@ class PorryTui(App[None]):
         self._state: TuiState = "idle"
         self._history: list[Message] = []
         self._exit_started = False
+        self._resources_closed = False
 
     @property
     def state(self) -> TuiState:
@@ -68,6 +69,20 @@ class PorryTui(App[None]):
 
     def attach_runtime(self, runtime: Runtime) -> None:
         self._runtime = runtime
+
+    def close_resources(self) -> None:
+        """释放桥接与运行时；重复调用只生效一次。
+
+        先置位停止标志，让被唤醒的工作线程在下一个边界停下，不再发起新的模型请求。
+        """
+        if self._resources_closed:
+            return
+        self._resources_closed = True
+
+        self._stop.set()
+        self._bridge.close()
+        if self._runtime is not None:
+            self._runtime.close()
 
     def compose(self) -> ComposeResult:
         yield StatusBar(
@@ -84,6 +99,10 @@ class PorryTui(App[None]):
             notice = self._runtime.mock_notice.removeprefix("[警告] ")
             self._transcript.add_notice(notice)
         self._set_state("idle")
+
+    def on_unmount(self) -> None:
+        """界面卸载时兜底释放资源，覆盖异常退出与未走退出动作的收尾。"""
+        self.close_resources()
 
     def action_submit(self) -> None:
         if self._state != "idle":
@@ -246,14 +265,15 @@ class PorryTui(App[None]):
             return
         self._exit_started = True
         self.exit()
-        self._bridge.close()
-        if self._runtime is not None:
-            self._runtime.close()
+        self.close_resources()
 
 
 def run_tui(settings: Settings) -> int:
     """组装运行时并启动终端界面；组装失败时把异常抛给调用方。"""
     app = PorryTui(settings)
     app.attach_runtime(build_runtime(settings, confirm_command=app.approve_command))
-    app.run()
+    try:
+        app.run()
+    finally:
+        app.close_resources()
     return 0

@@ -11,7 +11,7 @@ from porry_agent.messages import Message, ToolCall
 from porry_agent.openai_provider import ProviderError
 from porry_agent.runtime import build_runtime
 from porry_agent.tools import ToolResult, ToolSpec
-from porryagent_app.tui import EXIT_NOTICE, PorryTui
+from porryagent_app.tui import EXIT_NOTICE, PorryTui, run_tui
 from porryagent_app.widgets import (
     ApprovalScreen,
     Composer,
@@ -489,3 +489,65 @@ async def test_exit_at_tool_boundary_skips_remaining_tools(make_app):
         assert executed == ["first"]
         assert len(provider.requests) == 1
         assert not any(entry.startswith("[错误]") for entry in _entries(app))
+
+@pytest.mark.asyncio
+async def test_unmount_releases_runtime_without_exit_request(make_app):
+    provider = _ScriptedProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test():
+        pass
+
+    assert provider.close_count == 1
+
+
+@pytest.mark.asyncio
+async def test_crash_during_approval_releases_resources(make_app):
+    decisions: list[bool] = []
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(id="c1", name="needs_approval", arguments="{}")
+                ],
+            )
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.tools["needs_approval"] = _approval_tool(app, decisions)
+
+    def boom() -> None:
+        raise RuntimeError("模拟 UI 线程未捕获异常")
+
+    with pytest.raises(RuntimeError):
+        async with app.run_test() as pilot:
+            _type(app, "执行命令")
+            await pilot.press("enter")
+            await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+            app.call_later(boom)
+            await pilot.pause()
+            await asyncio.sleep(0.2)
+
+    assert decisions == [False]
+    assert provider.close_count == 1
+
+
+def test_run_tui_releases_runtime_when_run_raises(monkeypatch, tmp_path):
+    provider = _ScriptedProvider([])
+    monkeypatch.setattr(
+        "porry_agent.runtime.build_provider", lambda settings, specs: provider
+    )
+
+    def boom_run(self):
+        raise RuntimeError("模拟 app.run() 崩溃")
+
+    monkeypatch.setattr(PorryTui, "run", boom_run)
+    settings = Settings(
+        _env_file=None, model="mock", workspace_root=tmp_path
+    )
+
+    with pytest.raises(RuntimeError):
+        run_tui(settings)
+
+    assert provider.close_count == 1
