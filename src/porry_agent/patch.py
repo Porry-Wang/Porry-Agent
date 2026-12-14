@@ -231,15 +231,11 @@ def parse_patch(patch_text: str) -> tuple[FilePatch, ...]:
 
         if line.startswith("*** Move to: "):
             if current_path is None or current_operation != "update":
-                raise PatchError(
-                    "invalid_patch", "Move to 只能用于 Update File 区段。"
-                )
+                raise PatchError("invalid_patch", "Move to 只能用于 Update File 区段。")
             if current_move is not None:
                 raise PatchError("invalid_patch", "一个区段只能有一个 Move to。")
             if current_hunks or in_hunk:
-                raise PatchError(
-                    "invalid_patch", "Move to 必须位于所有 hunk 之前。"
-                )
+                raise PatchError("invalid_patch", "Move to 必须位于所有 hunk 之前。")
             move_to = line.removeprefix("*** Move to: ")
             _validate_patch_path(move_to, "Move to")
             current_move = move_to
@@ -258,9 +254,7 @@ def parse_patch(patch_text: str) -> tuple[FilePatch, ...]:
                     "invalid_patch", "只有 Update File 区段可以包含 @@ hunk。"
                 )
             if current_path is None:
-                raise PatchError(
-                    "invalid_patch", "hunk 前必须先声明 Update File。"
-                )
+                raise PatchError("invalid_patch", "hunk 前必须先声明 Update File。")
             if in_hunk:
                 finish_hunk()
             in_hunk = True
@@ -268,24 +262,18 @@ def parse_patch(patch_text: str) -> tuple[FilePatch, ...]:
 
         if current_operation == "add":
             if not line.startswith("+"):
-                raise PatchError(
-                    "invalid_patch", "Add File 内容行必须以 + 开头。"
-                )
+                raise PatchError("invalid_patch", "Add File 内容行必须以 + 开头。")
             current_added.append(line[1:])
             continue
 
         if current_operation == "delete":
-            raise PatchError(
-                "invalid_patch", "Delete File 区段不能包含内容行或 hunk。"
-            )
+            raise PatchError("invalid_patch", "Delete File 区段不能包含内容行或 hunk。")
 
         if current_path is None or not in_hunk:
             raise PatchError("invalid_patch", "修改行必须位于 @@ hunk 内。")
         prefix = line[:1]
         if prefix not in {" ", "+", "-"}:
-            raise PatchError(
-                "invalid_patch", "hunk 行必须以空格、+ 或 - 开头。"
-            )
+            raise PatchError("invalid_patch", "hunk 行必须以空格、+ 或 - 开头。")
         content = line[1:]
         if prefix in {" ", "-"}:
             current_old.append(content)
@@ -402,8 +390,7 @@ def _reject_symlink_source(root: Path, raw_path: str) -> None:
         if current.is_symlink():
             raise PatchError(
                 "invalid_patch",
-                f"删除或移动源文件不能经过符号链接：{raw_path}；"
-                "整批补丁未写入。",
+                f"删除或移动源文件不能经过符号链接：{raw_path}；整批补丁未写入。",
             )
 
 
@@ -419,9 +406,7 @@ def _read_source(
         _reject_symlink_source(root, raw_path)
     display_path = path.relative_to(root).as_posix()
     if not path.is_file():
-        raise PatchError(
-            "not_found", f"文件不存在：{display_path}；整批补丁未写入。"
-        )
+        raise PatchError("not_found", f"文件不存在：{display_path}；整批补丁未写入。")
     try:
         status = path.stat()
         if status.st_size > MAX_FILE_BYTES:
@@ -446,7 +431,8 @@ def _read_source(
         raise PatchError("io_error", f"无法读取文件 {display_path}：{exc}") from exc
     if "\x00" in text:
         raise PatchError(
-            "unsupported_format", f"文件 {display_path} 包含 NUL，暂不支持 apply_patch。"
+            "unsupported_format",
+            f"文件 {display_path} 包含 NUL，暂不支持 apply_patch。",
         )
     return path, display_path, text, stat.S_IMODE(status.st_mode)
 
@@ -715,9 +701,7 @@ def _is_ancestor(parent: tuple[str, ...], child: tuple[str, ...]) -> bool:
     return len(parent) < len(child) and child[: len(parent)] == parent
 
 
-def _validate_batch_path_conflicts(
-    root: Path, prepared: list[_PreparedChange]
-) -> None:
+def _validate_batch_path_conflicts(root: Path, prepared: list[_PreparedChange]) -> None:
     """拒绝批次内目标别名与文件/父目录冲突，避免写入阶段才失败。"""
     entries: list[tuple[Path, str, tuple[str, ...]]] = []
     # 收集所有“可能被碰到的路径”
@@ -825,9 +809,7 @@ def apply_patch(
             change.display_path,
             change.hunk_count,
             operation=change.operation,
-            target_path=(
-                change.target_display if change.operation == "move" else None
-            ),
+            target_path=(change.target_display if change.operation == "move" else None),
         )
         for change in prepared
     )

@@ -16,9 +16,7 @@ from porry_agent.atomic_write import (
 
 def leftover_temporaries(directory: Path) -> list[Path]:
     return sorted(
-        item
-        for item in directory.iterdir()
-        if item.name.startswith(TEMP_FILE_PREFIX)
+        item for item in directory.iterdir() if item.name.startswith(TEMP_FILE_PREFIX)
     )
 
 

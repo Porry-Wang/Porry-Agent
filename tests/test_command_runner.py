@@ -64,9 +64,7 @@ def test_command_rejects_symlinked_output_directory(
         state_directory.symlink_to(outside, target_is_directory=True)
     else:
         state_directory.mkdir()
-        (state_directory / "commands").symlink_to(
-            outside, target_is_directory=True
-        )
+        (state_directory / "commands").symlink_to(outside, target_is_directory=True)
     marker = tmp_path / "executed"
     command = [
         sys.executable,
@@ -99,9 +97,7 @@ def test_command_rejects_dangling_output_directory_symlink(
         state_directory.symlink_to(missing, target_is_directory=True)
     else:
         state_directory.mkdir()
-        (state_directory / "commands").symlink_to(
-            missing, target_is_directory=True
-        )
+        (state_directory / "commands").symlink_to(missing, target_is_directory=True)
 
     with pytest.raises(CommandError, match="符号链接") as raised:
         if background:
