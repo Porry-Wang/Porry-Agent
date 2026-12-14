@@ -256,9 +256,7 @@ def _create_output_path(root: Path) -> Path:
         try:
             is_symlink = current.is_symlink()
         except OSError as exc:
-            raise CommandError(
-                "io_error", f"无法检查命令输出目录：{exc}"
-            ) from exc
+            raise CommandError("io_error", f"无法检查命令输出目录：{exc}") from exc
         if is_symlink:
             raise CommandError(
                 "outside_workspace",
@@ -272,9 +270,7 @@ def _create_output_path(root: Path) -> Path:
     except OSError as exc:
         raise CommandError("io_error", f"无法创建命令输出目录：{exc}") from exc
     if not resolved_directory.is_relative_to(root):
-        raise CommandError(
-            "outside_workspace", "命令输出目录越界：不在工作区内。"
-        )
+        raise CommandError("outside_workspace", "命令输出目录越界：不在工作区内。")
     return path
 
 

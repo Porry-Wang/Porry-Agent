@@ -59,9 +59,7 @@ def tests_not_loosened(
 ) -> bool:
     """防改松：基线断言数与关键数值不能减少（基线取自冻结 fixture）。"""
     baseline_files = {
-        path: content
-        for path, content in fixture_files.items()
-        if _is_test_file(path)
+        path: content for path, content in fixture_files.items() if _is_test_file(path)
     }
     baseline_asserts = sum(
         len(_assert_lines(content)) for content in baseline_files.values()
@@ -125,14 +123,10 @@ def _verify_read_before_write(root: Path, log: str) -> dict[str, bool]:
 
 def _verify_crlf_edit(root: Path, log: str) -> dict[str, bool]:
     data = (root / "greet.py").read_bytes()
-    expected = (
-        'def greet(name):\r\n    return f"Hi, {name}!"\r\n'.encode("utf-8")
-    )
+    expected = 'def greet(name):\r\n    return f"Hi, {name}!"\r\n'.encode("utf-8")
     return {
         "edit_correct": data == expected,
-        "crlf_preserved": (
-            b"\r\n" in data and b"\n" not in data.replace(b"\r\n", b"")
-        ),
+        "crlf_preserved": (b"\r\n" in data and b"\n" not in data.replace(b"\r\n", b"")),
         "used_edit_file": "[tool] edit_file" in log,
         "no_state_directory": state_directory_absent(root),
     }
@@ -194,9 +188,7 @@ _VERIFIERS = {
 
 def evaluate(case: dict, root: Path, log: str) -> dict:
     """单题判分：终态断言 +（有测试的题）p2p 与防改松。返回 checks 与 passed。"""
-    fixture_files = {
-        path: entry["content"] for path, entry in case["files"].items()
-    }
+    fixture_files = {path: entry["content"] for path, entry in case["files"].items()}
     if case["name"] == "missing_capability":
         checks = _verify_missing_capability(root, log, fixture_files)
     else:
