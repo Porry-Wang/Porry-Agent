@@ -25,10 +25,10 @@ ASSISTANT_FLUSH_INTERVAL = 0.1
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 
 
-def _clip(text: str, limit: int) -> str:
-    if len(text) <= limit:
+def _truncate_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
         return text
-    return text[:limit] + TRUNCATION_MARK
+    return text[:max_chars] + TRUNCATION_MARK
 
 
 class StatusBar(Static):
@@ -47,13 +47,13 @@ class StatusBar(Static):
         self._vendor = vendor or "未设置"
         self._workspace = str(workspace)
         self._state = "空闲"
-        self._show()
+        self._refresh_status()
 
-    def set_state(self, label: str) -> None:
+    def set_state_label(self, label: str) -> None:
         self._state = label
-        self._show()
+        self._refresh_status()
 
-    def _show(self) -> None:
+    def _refresh_status(self) -> None:
         self.update(
             Text(
                 f"模型：{self._model}｜默认厂商：{self._vendor}｜"
@@ -93,27 +93,27 @@ class Transcript(VerticalScroll):
         self._activity_started = 0.0
         self._activity_timer: Timer | None = None
 
-    def add_user(self, text: str) -> None:
-        self._add(f"你：{text}", "user")
+    def add_user_message(self, text: str) -> None:
+        self._add_entry(f"你：{text}", "user")
 
-    def begin_assistant(self) -> None:
-        self.end_assistant()
-        self._assistant = self._add("助手：", "assistant")
+    def begin_assistant_message(self) -> None:
+        self.end_assistant_message()
+        self._assistant = self._add_entry("助手：", "assistant")
         self._assistant_text = ""
 
-    def append_assistant(self, fragment: str) -> None:
+    def append_assistant_text(self, fragment: str) -> None:
         """接住流式片段：条目里先落第一段，其余攒到节拍再刷新。"""
         if self._assistant is None:
-            self.begin_assistant()
+            self.begin_assistant_message()
         self._assistant_pending += fragment
         if not self._assistant_text:
-            self._flush_assistant()
+            self._flush_pending_assistant_text()
         elif self._assistant_timer is None:
             self._assistant_timer = self.set_interval(
-                ASSISTANT_FLUSH_INTERVAL, self._flush_assistant
+                ASSISTANT_FLUSH_INTERVAL, self._flush_pending_assistant_text
             )
 
-    def _flush_assistant(self) -> None:
+    def _flush_pending_assistant_text(self) -> None:
         """把攒下的片段一次性接上屏幕，一个节拍只重排一次。"""
         if self._assistant is None or not self._assistant_pending:
             return
@@ -122,12 +122,12 @@ class Transcript(VerticalScroll):
         self._assistant.update(Text(f"助手：{self._assistant_text}"))
         self.scroll_end(animate=False)
 
-    def end_assistant(self) -> None:
+    def end_assistant_message(self) -> None:
         """结束当前助手条目：先把剩余片段上屏；没有片段时移除空条目。"""
         if self._assistant_timer is not None:
             self._assistant_timer.stop()
             self._assistant_timer = None
-        self._flush_assistant()
+        self._flush_pending_assistant_text()
         if self._assistant is not None and not self._assistant_text:
             self._assistant.remove()
         self._assistant = None
@@ -146,8 +146,8 @@ class Transcript(VerticalScroll):
         if self._activity is None:
             self._activity = Static(Text(""), classes="entry activity")
             self.mount(self._activity)
-            self._activity_timer = self.set_interval(0.25, self._tick_activity)
-        self._tick_activity()
+            self._activity_timer = self.set_interval(0.25, self._refresh_activity_line)
+        self._refresh_activity_line()
         self.scroll_end(animate=False)
 
     def clear_activity(self) -> None:
@@ -162,7 +162,7 @@ class Transcript(VerticalScroll):
         self._activity_detail = ""
         self._shown_detail = ""
 
-    def _tick_activity(self) -> None:
+    def _refresh_activity_line(self) -> None:
         if self._activity is None:
             return
         self._activity_ticks += 1
@@ -177,23 +177,25 @@ class Transcript(VerticalScroll):
         self._activity.update(Text(line))
 
     def add_tool_call(self, name: str, arguments: str) -> None:
-        preview = _clip(arguments, MAX_TOOL_ARGUMENT_PREVIEW)
-        self._add(f"[tool] {name} {preview}", "tool")
+        preview = _truncate_text(arguments, MAX_TOOL_ARGUMENT_PREVIEW)
+        self._add_entry(f"[tool] {name} {preview}", "tool")
 
     def add_tool_result(self, content: str) -> None:
-        self._add(f"[result] {_clip(content, MAX_TOOL_RESULT_PREVIEW)}", "tool")
+        self._add_entry(
+            f"[result] {_truncate_text(content, MAX_TOOL_RESULT_PREVIEW)}", "tool"
+        )
 
     def add_error(self, text: str) -> None:
-        self._add(f"[错误] {text}", "error")
+        self._add_entry(f"[错误] {text}", "error")
 
     def add_notice(self, text: str) -> None:
-        self._add(f"[提示] {text}", "notice")
+        self._add_entry(f"[提示] {text}", "notice")
 
-    def _add(self, content: str, kind: str) -> Static:
+    def _add_entry(self, content: str, entry_kind: str) -> Static:
         """挂载新条目前收尾助手条目并摘除活动行，保证活动行只出现在末尾。"""
         self.clear_activity()
-        self.end_assistant()
-        entry = Static(Text(content), classes=f"entry {kind}")
+        self.end_assistant_message()
+        entry = Static(Text(content), classes=f"entry {entry_kind}")
         self.mount(entry)
         self.scroll_end(animate=False)
         return entry
@@ -245,7 +247,7 @@ class Composer(Vertical):
     def text(self) -> str:
         return self.query_one("#composer-input", TextArea).text
 
-    def take_text(self) -> str:
+    def consume_input_text(self) -> str:
         """取出当前输入并清空。"""
         area = self.query_one("#composer-input", TextArea)
         text = area.text

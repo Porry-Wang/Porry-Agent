@@ -58,7 +58,7 @@ async def test_status_bar_shows_model_vendor_workspace_and_state():
         assert "工作目录：/tmp/ws" in text
         assert "状态：空闲" in text
 
-        bar.set_state("运行中")
+        bar.set_state_label("运行中")
         assert "状态：运行中" in bar.content.plain
 
 
@@ -66,9 +66,9 @@ async def test_status_bar_shows_model_vendor_workspace_and_state():
 async def test_transcript_keeps_markup_like_text_literal():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
-        transcript.begin_assistant()
-        transcript.append_assistant("[bold]你好[/bold]")
-        transcript.end_assistant()
+        transcript.begin_assistant_message()
+        transcript.append_assistant_text("[bold]你好[/bold]")
+        transcript.end_assistant_message()
 
         assert _entries(transcript) == ["助手：[bold]你好[/bold]"]
 
@@ -77,11 +77,11 @@ async def test_transcript_keeps_markup_like_text_literal():
 async def test_transcript_streams_fragments_into_one_entry():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
-        transcript.add_user("在吗")
-        transcript.begin_assistant()
-        transcript.append_assistant("你")
-        transcript.append_assistant("好")
-        transcript.end_assistant()
+        transcript.add_user_message("在吗")
+        transcript.begin_assistant_message()
+        transcript.append_assistant_text("你")
+        transcript.append_assistant_text("好")
+        transcript.end_assistant_message()
         transcript.add_error("出错了")
 
         assert _entries(transcript) == ["你：在吗", "助手：你好", "[错误] 出错了"]
@@ -91,7 +91,7 @@ async def test_transcript_streams_fragments_into_one_entry():
 async def test_transcript_append_without_begin_starts_entry():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
-        transcript.append_assistant("直接来")
+        transcript.append_assistant_text("直接来")
 
         assert _entries(transcript) == ["助手：直接来"]
 
@@ -101,10 +101,10 @@ async def test_assistant_first_fragment_paints_at_once_then_batches():
     """第一段立刻上屏，后续片段攒到节拍再画，不是一片一帧。"""
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
-        transcript.append_assistant("开头")
+        transcript.append_assistant_text("开头")
         assert _entries(transcript) == ["助手：开头"]
 
-        transcript.append_assistant("第二段")
+        transcript.append_assistant_text("第二段")
         assert transcript._assistant_pending == "第二段"
         assert transcript._assistant_timer is not None
         assert _entries(transcript) == ["助手：开头"]
@@ -115,13 +115,13 @@ async def test_assistant_first_fragment_paints_at_once_then_batches():
 
 
 @pytest.mark.asyncio
-async def test_end_assistant_flushes_pending_and_stops_timer():
+async def test_end_assistant_message_flushes_pending_and_stops_timer():
     """收尾必须把剩余片段冲上屏幕并停表，新条目不会截断正文。"""
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
-        transcript.append_assistant("开头")
-        transcript.append_assistant("中间")
-        transcript.end_assistant()
+        transcript.append_assistant_text("开头")
+        transcript.append_assistant_text("中间")
+        transcript.end_assistant_message()
 
         assert transcript._assistant_timer is None
         assert transcript._assistant_pending == ""
@@ -139,8 +139,8 @@ async def test_end_assistant_flushes_pending_and_stops_timer():
 async def test_transcript_drops_empty_assistant_entry():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
-        transcript.begin_assistant()
-        transcript.end_assistant()
+        transcript.begin_assistant_message()
+        transcript.end_assistant_message()
         await pilot.pause()
 
         assert _entries(transcript) == []
@@ -150,10 +150,10 @@ async def test_transcript_drops_empty_assistant_entry():
 async def test_transcript_closes_assistant_before_new_entries():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
-        transcript.append_assistant("我先看看目录")
+        transcript.append_assistant_text("我先看看目录")
         transcript.add_tool_call("list_directory", '{"path": "."}')
         transcript.add_tool_result("a.py")
-        transcript.append_assistant("目录已列出")
+        transcript.append_assistant_text("目录已列出")
         await pilot.pause()
 
         assert _entries(transcript) == [
@@ -168,7 +168,7 @@ async def test_transcript_closes_assistant_before_new_entries():
 async def test_transcript_drops_empty_assistant_before_new_entry():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
-        transcript.begin_assistant()
+        transcript.begin_assistant_message()
         transcript.add_tool_call("read_file", "{}")
         await pilot.pause()
 
@@ -205,13 +205,13 @@ async def test_transcript_keeps_short_tool_output_intact():
 
 
 @pytest.mark.asyncio
-async def test_composer_take_text_returns_and_clears():
+async def test_composer_consume_input_text_returns_and_clears():
     async with _WidgetsHost().run_test() as pilot:
         composer = pilot.app.query_one(Composer)
         composer.query_one("#composer-input", TextArea).load_text("第一行\n第二行")
 
         assert composer.text == "第一行\n第二行"
-        assert composer.take_text() == "第一行\n第二行"
+        assert composer.consume_input_text() == "第一行\n第二行"
         assert composer.text == ""
 
 
@@ -324,7 +324,7 @@ async def test_new_entry_drops_activity_line_and_keeps_it_last():
         await pilot.pause()
         assert _entries(transcript)[-1].startswith("执行 read_file · ")
 
-        transcript.append_assistant("你好")
+        transcript.append_assistant_text("你好")
         await pilot.pause()
         assert _entries(transcript) == [
             '[tool] read_file {"path": "a.py"}',

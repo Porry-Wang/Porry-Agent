@@ -81,7 +81,7 @@ def make_app(monkeypatch, tmp_path):
             workspace_root=tmp_path,
         )
         app = PorryTui(settings)
-        runtime = build_runtime(settings, confirm_command=app.approve_command)
+        runtime = build_runtime(settings, confirm_command=app.command_approval_callback)
         app.attach_runtime(runtime)
         return app, runtime
 
@@ -111,7 +111,7 @@ def _approval_tool(app: PorryTui, decisions: list[bool]) -> ToolSpec:
     """走一次界面审批的测试工具，把决定记进 decisions。"""
 
     def handler(args: dict) -> ToolResult:
-        decisions.append(app.approve_command(REQUEST))
+        decisions.append(app.command_approval_callback(REQUEST))
         return ToolResult(ok=True, content="已处理")
 
     return ToolSpec(
@@ -554,7 +554,7 @@ async def test_worker_finishes_without_raising_when_app_not_running(make_app):
 
     def run() -> None:
         try:
-            app._run_turn_in_worker("在吗", Transcript())
+            app._run_agent_turn_in_worker("在吗", Transcript())
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
@@ -577,7 +577,7 @@ async def test_worker_finishes_after_resources_closed(make_app):
 
     def run() -> None:
         try:
-            app._run_turn_in_worker("在吗", Transcript())
+            app._run_agent_turn_in_worker("在吗", Transcript())
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
@@ -599,7 +599,7 @@ async def test_approval_request_denied_immediately_when_ui_closed(make_app):
     decisions: list[bool] = []
 
     thread = threading.Thread(
-        target=lambda: decisions.append(app.approve_command(REQUEST))
+        target=lambda: decisions.append(app.command_approval_callback(REQUEST))
     )
     thread.start()
     thread.join(timeout=5)

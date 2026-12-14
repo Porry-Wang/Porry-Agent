@@ -120,7 +120,7 @@ class PorryTui(App[None]):
         super().__init__()
         self._settings = settings
         self._runtime: Runtime | None = None
-        self._bridge = ApprovalBridge(on_request=self._on_approval_request)
+        self._bridge = ApprovalBridge(on_request=self._handle_approval_request)
         self._stop = threading.Event()
         self._state: TuiState = "idle"
         self._history: list[Message] = []
@@ -132,7 +132,7 @@ class PorryTui(App[None]):
         return self._state
 
     @property
-    def approve_command(self) -> Callable[[CommandRequest], bool]:
+    def command_approval_callback(self) -> Callable[[CommandRequest], bool]:
         """交给工具层的审批回调，工作线程里会阻塞到界面给出决定。"""
         return self._bridge.request
 
@@ -167,7 +167,7 @@ class PorryTui(App[None]):
         if self._runtime is not None and self._runtime.mock_notice:
             notice = self._runtime.mock_notice.removeprefix("[警告] ")
             self._transcript.add_notice(notice)
-        self._set_state("idle")
+        self._apply_state("idle")
 
     def on_unmount(self) -> None:
         """界面卸载时兜底释放资源，覆盖异常退出与未走退出动作的收尾。"""
@@ -176,10 +176,10 @@ class PorryTui(App[None]):
     def action_submit(self) -> None:
         if self._state != "idle":
             return
-        text = self._composer.take_text().strip()
+        text = self._composer.consume_input_text().strip()
         if not text:
             return
-        self._start_turn(text)
+        self._start_agent_turn(text)
 
     def action_request_exit(self) -> None:
         if self._state == "exiting":
@@ -188,7 +188,7 @@ class PorryTui(App[None]):
         if self._state == "idle":
             self._finish_exit()
             return
-        self._set_state("exiting")
+        self._apply_state("exiting")
         self._transcript.add_notice(EXIT_NOTICE)
         if isinstance(self.screen, ApprovalScreen):
             self.screen.dismiss(False)
@@ -197,7 +197,7 @@ class PorryTui(App[None]):
         self.action_submit()
 
     @property
-    def _status(self) -> StatusBar:
+    def _status_bar(self) -> StatusBar:
         return self.query_one(StatusBar)
 
     @property
@@ -209,35 +209,35 @@ class PorryTui(App[None]):
         return self.query_one(Composer)
 
     @property
-    def _shortcuts(self) -> Static:
+    def _shortcut_hint(self) -> Static:
         return self.query_one("#shortcuts", Static)
 
-    def _set_state(self, state: TuiState) -> None:
+    def _apply_state(self, state: TuiState) -> None:
         self._state = state
-        self._status.set_state(STATE_LABELS[state])
+        self._status_bar.set_state_label(STATE_LABELS[state])
         self._composer.set_enabled(state == "idle")
         if state == "idle":
             self._composer.focus_input()
-        self._shortcuts.update(Text(SHORTCUT_HINTS[state]))
+        self._shortcut_hint.update(Text(SHORTCUT_HINTS[state]))
 
-    def _start_turn(self, text: str) -> None:
-        self._set_state("running")
-        self._transcript.add_user(text)
+    def _start_agent_turn(self, text: str) -> None:
+        self._apply_state("running")
+        self._transcript.add_user_message(text)
         transcript = self._transcript
         self.run_worker(
-            lambda: self._run_turn_in_worker(text, transcript),
+            lambda: self._run_agent_turn_in_worker(text, transcript),
             thread=True,
             exit_on_error=False,
         )
 
-    def _run_turn_in_worker(self, text: str, transcript: Transcript) -> None:
+    def _run_agent_turn_in_worker(self, text: str, transcript: Transcript) -> None:
         """工作线程：跑一轮主循环，只通过 call_from_thread 更新界面。
 
         职责边界：
         - 本方法只负责「在 worker 里调 run_loop + 异常分派」；
         - 工具执行与流式文本的界面桥接，分别由
-          _execute_tool_with_trace / _on_assistant_text 承担；
-        - 不在这里做状态迁移，状态迁移由 _turn_finished / _turn_failed 负责。
+          _execute_tool_with_transcript_updates / _post_assistant_text 承担；
+        - 不在这里做状态迁移，状态迁移由 _handle_turn_completion / _handle_turn_failure 负责。
         """
         runtime = self._runtime
         if runtime is None:
@@ -245,11 +245,13 @@ class PorryTui(App[None]):
             return
         executor = make_executor(runtime.tools)
 
-        def execute_tool_with_trace(call: ToolCall) -> str:
-            return self._execute_tool_with_trace(call, executor, transcript)
+        def execute_tool_with_transcript_updates(call: ToolCall) -> str:
+            return self._execute_tool_with_transcript_updates(
+                call, executor, transcript
+            )
 
         def on_assistant_text(fragment: str) -> None:
-            self._on_assistant_text(fragment, transcript)
+            self._post_assistant_text(fragment, transcript)
 
         reasoning_tail = ""
 
@@ -270,7 +272,7 @@ class PorryTui(App[None]):
                 text,
                 max_turns=runtime.settings.max_turns,
                 system=runtime.system,
-                execute_tool=execute_tool_with_trace,
+                execute_tool=execute_tool_with_transcript_updates,
                 history=self._history,
                 on_text=on_assistant_text,
                 on_progress=on_progress,
@@ -285,7 +287,7 @@ class PorryTui(App[None]):
         else:
             self.post_message(UiTurnFinished(result))
 
-    def _execute_tool_with_trace(
+    def _execute_tool_with_transcript_updates(
         self,
         call: ToolCall,
         executor: Callable[[ToolCall], str],
@@ -303,7 +305,7 @@ class PorryTui(App[None]):
         self.post_message(UiActivity("请求中", transcript))
         return output
 
-    def _on_assistant_text(self, fragment: str, transcript: Transcript) -> None:
+    def _post_assistant_text(self, fragment: str, transcript: Transcript) -> None:
         """把模型流式片段追加到对话区的助手条目。
 
         这是 run_loop 的 on_text 回调：run_loop 决定「何时吐片段」，
@@ -311,7 +313,7 @@ class PorryTui(App[None]):
         """
         self.post_message(UiAssistantText(fragment, transcript))
 
-    def _on_approval_request(self, request: CommandRequest) -> None:
+    def _handle_approval_request(self, request: CommandRequest) -> None:
         if not self.post_message(UiApprovalRequested(request)):
             # 界面已收尾，请求无处可去；立刻拒绝，避免工作线程永久等待。
             self._bridge.resolve(False)
@@ -319,7 +321,7 @@ class PorryTui(App[None]):
     def on_ui_assistant_text(self, message: UiAssistantText) -> None:
         if self._resources_closed:
             return
-        message.transcript.append_assistant(message.fragment)
+        message.transcript.append_assistant_text(message.fragment)
 
     def on_ui_tool_call(self, message: UiToolCall) -> None:
         if self._resources_closed:
@@ -339,50 +341,50 @@ class PorryTui(App[None]):
     def on_ui_turn_finished(self, message: UiTurnFinished) -> None:
         if self._resources_closed:
             return
-        self._turn_finished(message.result)
+        self._handle_turn_completion(message.result)
 
     def on_ui_turn_failed(self, message: UiTurnFailed) -> None:
         if self._resources_closed:
             return
-        self._turn_failed(message.message)
+        self._handle_turn_failure(message.message)
 
     def on_ui_approval_requested(self, message: UiApprovalRequested) -> None:
         if self._resources_closed:
             self._bridge.resolve(False)
             return
-        self._show_approval(message.request)
+        self._open_approval_screen(message.request)
 
-    def _show_approval(self, request: CommandRequest) -> None:
+    def _open_approval_screen(self, request: CommandRequest) -> None:
         if self._state == "exiting":
             self._bridge.resolve(False)
             return
-        self._set_state("awaiting_approval")
-        self.push_screen(ApprovalScreen(request), self._approval_done)
+        self._apply_state("awaiting_approval")
+        self.push_screen(ApprovalScreen(request), self._handle_approval_result)
 
-    def _approval_done(self, approved: bool | None) -> None:
+    def _handle_approval_result(self, approved: bool | None) -> None:
         self._bridge.resolve(approved is True)
         if self._state != "exiting":
-            self._set_state("running")
+            self._apply_state("running")
 
-    def _turn_failed(self, message: str) -> None:
-        self._transcript.end_assistant()
+    def _handle_turn_failure(self, message: str) -> None:
+        self._transcript.end_assistant_message()
         self._transcript.clear_activity()
         self._transcript.add_error(message)
         if self._state == "exiting":
             self._finish_exit()
             return
-        self._set_state("idle")
+        self._apply_state("idle")
 
-    def _turn_finished(self, result: LoopResult) -> None:
+    def _handle_turn_completion(self, result: LoopResult) -> None:
         self._history = result.messages
-        self._transcript.end_assistant()
+        self._transcript.end_assistant_message()
         self._transcript.clear_activity()
         if self._state == "exiting":
             self._finish_exit()
             return
         if result.stop_reason == "max_turns":
             self._transcript.add_notice(f"已达最大轮数 {result.turns}，本轮未完成。")
-        self._set_state("idle")
+        self._apply_state("idle")
 
     def _finish_exit(self) -> None:
         """请求退出并释放桥接与运行时；重复调用只生效一次。"""
@@ -396,7 +398,9 @@ class PorryTui(App[None]):
 def run_tui(settings: Settings) -> int:
     """组装运行时并启动终端界面；组装失败时把异常抛给调用方。"""
     app = PorryTui(settings)
-    app.attach_runtime(build_runtime(settings, confirm_command=app.approve_command))
+    app.attach_runtime(
+        build_runtime(settings, confirm_command=app.command_approval_callback)
+    )
     try:
         app.run()
     finally:
