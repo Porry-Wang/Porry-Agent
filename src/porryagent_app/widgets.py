@@ -3,6 +3,7 @@
 from __future__ import annotations
 import time
 from pathlib import Path
+from string import ascii_letters, digits
 from typing import TypeVar
 
 from rich.text import Text
@@ -32,11 +33,36 @@ ASSISTANT_CATCHUP_DIVISOR = 8
 
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 
+ASCII_WORD_CHARS = frozenset(ascii_letters + digits + "_-")
+LINE_BREAK_TABLE = str.maketrans("\n\r\t\v\f", "     ")
+
 
 def _truncate_text(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
     return text[:max_chars] + TRUNCATION_MARK
+
+
+def _tail_window(text: str, max_chars: int) -> str:
+    """尾部窗口：保留末尾若干字符，起点优先落在词边界，避免出现半截单词。
+
+    多带一个字符用于判断截断点是否落在 ASCII 词内部——是就退到下一个空格；
+    单词本身长过窗口时退无可退，只能硬截。中日韩不按空格分词，硬截即最少损失。
+    """
+    buffered = max_chars + 1
+    window = text[-buffered:]
+    if len(window) <= max_chars:
+        return window
+    tail = window[1:]
+    if window[0] not in ASCII_WORD_CHARS or tail[0] not in ASCII_WORD_CHARS:
+        return tail
+    _, separator, rest = tail.partition(" ")
+    return rest if separator and rest else tail
+
+
+def _single_line(text: str) -> str:
+    """换行与制表符换成空格，其余原样：活动行是单行，但不能吞掉分词的空白。"""
+    return text.translate(LINE_BREAK_TABLE)
 
 
 def _collapsed_title(tag: str, content: str) -> str:
@@ -56,6 +82,8 @@ class StatusBar(Static):
     StatusBar {
         height: auto;
         padding: 0 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
     """
 
@@ -72,10 +100,11 @@ class StatusBar(Static):
         self._refresh_status()
 
     def _refresh_status(self) -> None:
+        """状态与模型放最前：窄终端裁掉的是尾部的工作目录，不是当前状态。"""
         self.update(
             Text(
-                f"模型：{self._model}｜默认厂商：{self._vendor}｜"
-                f"工作目录：{self._workspace}｜状态：{self._state}"
+                f"状态：{self._state}｜模型：{self._model}｜"
+                f"默认厂商：{self._vendor}｜工作目录：{self._workspace}"
             )
         )
 
@@ -102,6 +131,8 @@ class Transcript(VerticalScroll):
     }
     Transcript .activity {
         color: $text-muted;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
     """
 
@@ -190,11 +221,11 @@ class Transcript(VerticalScroll):
         self._assistant_closed = False
 
     def append_reasoning(self, fragment: str) -> None:
-        """累积思考全文；活动行只显示尾窗，全文要等阶段结束才折叠上屏。"""
+        """累积思考全文；活动行只显示词边界上的尾窗，全文要等阶段结束才折叠上屏。"""
         self._reasoning_text += fragment
-        self._reasoning_tail = (self._reasoning_tail + " ".join(fragment.split()))[
-            -MAX_ACTIVITY_DETAIL:
-        ]
+        self._reasoning_tail = _tail_window(
+            self._reasoning_tail + _single_line(fragment), MAX_ACTIVITY_DETAIL
+        )
         self.set_activity("思考中", self._reasoning_tail)
 
     def set_activity(self, phase: str, detail: str = "") -> None:

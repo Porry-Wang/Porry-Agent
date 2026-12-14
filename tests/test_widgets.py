@@ -5,6 +5,7 @@ from textual.widgets import Button, Collapsible, Static, TextArea
 from porry_agent.command_runner import CommandRequest
 from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
+    MAX_ACTIVITY_DETAIL,
     MAX_ENTRY_BODY,
     MAX_ENTRY_TITLE,
     MAX_TOOL_ARGUMENT_PREVIEW,
@@ -14,14 +15,19 @@ from porryagent_app.widgets import (
     Composer,
     StatusBar,
     Transcript,
+    _tail_window,
 )
 
 REQUEST = CommandRequest(argv=("git", "status"), cwd=".")
 
 
 class _WidgetsHost(App):
+    def __init__(self, *, workspace: str = "/tmp/ws") -> None:
+        super().__init__()
+        self._workspace = workspace
+
     def compose(self) -> ComposeResult:
-        yield StatusBar(model="mock", vendor=None, workspace="/tmp/ws")
+        yield StatusBar(model="mock", vendor=None, workspace=self._workspace)
         yield Transcript()
         yield Composer()
 
@@ -74,9 +80,41 @@ async def test_status_bar_shows_model_vendor_workspace_and_state():
         assert "默认厂商：未设置" in text
         assert "工作目录：/tmp/ws" in text
         assert "状态：空闲" in text
+        assert text.index("状态：") < text.index("模型：") < text.index("工作目录：")
 
         bar.set_state_label("运行中")
         assert "状态：运行中" in bar.content.plain
+
+
+@pytest.mark.asyncio
+async def test_status_bar_single_line_when_narrow():
+    """窄终端不折行：单行省略，被裁掉的是末尾工作目录而不是状态与模型。"""
+    workspace = "/Users/porry/VibeCoding/AgentDevelop/PorryAgent"
+    async with _WidgetsHost(workspace=workspace).run_test(size=(40, 24)) as pilot:
+        bar = pilot.app.query_one(StatusBar)
+        bar.set_state_label("运行中")
+        await pilot.pause()
+
+        rendered = bar.render_line(0).text
+        assert bar.region.height == 1
+        assert rendered.startswith("状态：运行中｜模型：mock｜")
+        assert rendered.endswith("…")
+        assert "工作目录" not in rendered
+        assert f"工作目录：{workspace}" in bar.content.plain
+
+
+@pytest.mark.asyncio
+async def test_activity_line_single_line_when_narrow():
+    """活动行是瞬时信息：窄终端单行省略，不再挤掉对话区一行可视高度。"""
+    async with _WidgetsHost().run_test(size=(40, 24)) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.set_activity("思考中", "considering a fairly long reasoning tail")
+        await pilot.pause()
+
+        activity = transcript.query_one(".activity", Static)
+        assert activity.region.height == 1
+        assert activity.render_line(0).text.startswith("思考中 · ")
+        assert activity.render_line(0).text.endswith("…")
 
 
 @pytest.mark.asyncio
@@ -300,6 +338,41 @@ async def test_tool_result_empty_output_title_and_expandable():
         result.collapsed = False
         await pilot.pause()
         assert _entries(transcript) == ["[result] （空）\n   \n  "]
+
+
+def test_tail_window_prefers_word_boundary():
+    assert _tail_window("alpha beta gamma delta", 10) == "delta"
+    assert (
+        _tail_window("I need to check the repository structure first", 30)
+        == "the repository structure first"
+    )
+
+
+def test_tail_window_hard_cuts_without_word_boundary():
+    """中日韩不按空格分词、超长单词退无可退：这两种情况保留末尾硬截。"""
+    chinese = "先看目录结构再决定改哪个文件最后确认一遍"
+    assert _tail_window(chinese, 10) == chinese[-10:]
+    token = "prefix supercalifragilisticexpialidocious"
+    assert _tail_window(token, 10) == token[-10:]
+    assert _tail_window("short", 10) == "short"
+
+
+@pytest.mark.asyncio
+async def test_reasoning_tail_keeps_words_intact():
+    """流式片段可以在词中间断开：拼接与尾窗都不能粘连单词或留下半截词。"""
+    fragments = ["I need to check the repos", "itory structure before ", "editing"]
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        for fragment in fragments:
+            transcript.append_reasoning(fragment)
+        await pilot.pause(0.8)
+
+        full = "".join(fragments)
+        tail = transcript._reasoning_tail
+        assert transcript._reasoning_text == full
+        assert tail == "structure before editing"
+        assert len(tail) <= MAX_ACTIVITY_DETAIL
+        assert _entries(transcript)[-1].endswith(f"｜{tail}")
 
 
 @pytest.mark.asyncio
