@@ -45,8 +45,8 @@ STATE_LABELS: dict[TuiState, str] = {
 }
 
 SHORTCUT_HINTS: dict[TuiState, str] = {
-    "idle": "Enter 发送｜Ctrl+J 换行｜Ctrl+C 取消｜Ctrl+Q 退出",
-    "running": "Ctrl+C 取消本轮｜Ctrl+Q 请求退出",
+    "idle": "Enter 发送｜Ctrl+J 换行｜/clear 清空｜/retry 重试｜Ctrl+Q 退出",
+    "running": "可继续输入草稿｜Ctrl+C 取消本轮｜Ctrl+Q 请求退出",
     "awaiting_approval": "Enter 触发当前按钮｜Esc 拒绝｜Ctrl+C 取消本轮｜Ctrl+Q 请求退出",
     "cancelling": "正在取消当前轮次，等待工作线程收尾",
     "exiting": "Ctrl+Q 再次按下将强制退出",
@@ -57,6 +57,11 @@ CANCEL_NOTICE = "已取消当前轮次。"
 FAILED_TURN_NOTICE = "本轮未完成，以上输出不会作为上下文发送给模型。"
 APPROVAL_TIMEOUT_NOTICE = "审批超时，操作已自动拒绝。"
 APPROVAL_OPEN_FAILED_NOTICE = "审批窗口打开失败，操作已拒绝。"
+CLEAR_NOTICE = "会话已清空。"
+CLEAR_BUSY_NOTICE = "当前轮次结束后再清空会话。"
+RETRY_BUSY_NOTICE = "当前轮次结束后再重试。"
+RETRY_NONE_NOTICE = "当前没有可重试的失败轮次。"
+UNKNOWN_COMMAND_NOTICE = "未知命令，可用：/clear、/retry。"
 STREAM_BUFFER_INTERVAL = 0.05
 
 logger = logging.getLogger(__name__)
@@ -245,6 +250,8 @@ class PorryTui(App[None]):
         self._history: list[Message] = []
         self._agent_thread: threading.Thread | None = None
         self._stream_buffer: _StreamEventBuffer | None = None
+        self._last_user_input: str | None = None
+        self._last_turn_failed = False
         self._turn_active = False
         self._exit_started = False
         self._resources_closed = False
@@ -301,9 +308,43 @@ class PorryTui(App[None]):
         self.close_resources()
 
     def action_submit(self) -> None:
+        original_text = self._composer.text
+        command = original_text.strip()
+        if command == "/clear":
+            self._clear_session()
+            return
+        if command == "/retry":
+            self._retry_turn()
+            return
+        if command.startswith("/"):
+            self._transcript.add_notice(UNKNOWN_COMMAND_NOTICE)
+            return
         if self._state != "idle":
             return
-        self._start_agent_turn(self._composer.text)
+        self._start_agent_turn(original_text)
+
+    def _clear_session(self) -> None:
+        if self._state != "idle":
+            self._transcript.add_notice(CLEAR_BUSY_NOTICE)
+            return
+        self._history.clear()
+        self._transcript.clear()
+        self._last_user_input = None
+        self._last_turn_failed = False
+        self._composer.consume_input_text()
+        self._transcript.add_notice(CLEAR_NOTICE)
+        logger.info("session_cleared")
+
+    def _retry_turn(self) -> None:
+        if self._state != "idle":
+            self._transcript.add_notice(RETRY_BUSY_NOTICE)
+            return
+        if not self._last_turn_failed or self._last_user_input is None:
+            self._transcript.add_notice(RETRY_NONE_NOTICE)
+            return
+        original_text = self._last_user_input
+        self._composer.consume_input_text()
+        self._start_agent_turn(original_text, retry=True)
 
     def action_cancel_turn(self) -> None:
         if self._state not in {"running", "awaiting_approval"}:
@@ -351,20 +392,24 @@ class PorryTui(App[None]):
     def _apply_state(self, state: TuiState) -> None:
         self._state = state
         self._status_bar.set_state_label(STATE_LABELS[state])
-        self._composer.set_enabled(state == "idle")
+        self._composer.set_send_enabled(state == "idle")
         if state == "idle":
             self._composer.focus_input()
         self._shortcut_hint.update(Text(SHORTCUT_HINTS[state]))
 
-    def _start_agent_turn(self, original_text: str) -> None:
+    def _start_agent_turn(self, original_text: str, *, retry: bool = False) -> None:
         text = original_text.strip()
         if not text:
             return
-        logger.info("turn_started")
+        logger.info("turn_started", extra={"retry": retry})
         self._stop.clear()
         self._turn_active = True
+        self._last_turn_failed = False
+        if not retry:
+            self._last_user_input = original_text
         self._apply_state("running")
         transcript = self._transcript
+        transcript.begin_turn()
         try:
             self._agent_thread = threading.Thread(
                 target=self._run_agent_turn_in_worker,
@@ -375,14 +420,17 @@ class PorryTui(App[None]):
             self._agent_thread.start()
         except Exception as exc:
             logger.exception("turn_thread_start_failed")
+            transcript.end_turn()
             self._turn_active = False
+            self._last_turn_failed = True
             self._agent_thread = None
             self._composer.set_input_text(original_text)
             self._apply_state("idle")
             self._transcript.add_error(f"工作线程启动失败：{exc}")
             return
         self._composer.clear_input()
-        self._transcript.add_user_message(text)
+        if not retry:
+            self._transcript.add_user_message(text)
 
     def _run_agent_turn_in_worker(self, text: str, transcript: Transcript) -> None:
         """工作线程：跑一轮主循环，只通过 Textual 消息更新界面。
@@ -604,24 +652,35 @@ class PorryTui(App[None]):
 
     def _handle_turn_failure(self, message: str) -> None:
         self._turn_active = False
+        self._last_turn_failed = True
         self._transcript.fail_assistant_message()
         self._transcript.clear_activity()
+        elapsed = self._transcript.end_turn()
+        logger.warning("turn_failed_ui", extra={"turn_elapsed": round(elapsed, 3)})
         self._transcript.add_notice(FAILED_TURN_NOTICE)
         self._transcript.add_error(message)
         if self._state == "exiting":
             self._finish_exit()
             return
+        if not self._composer.text and self._last_user_input is not None:
+            self._composer.set_input_text(self._last_user_input)
         self._apply_state("idle")
 
     def _handle_turn_completion(self, result: LoopResult) -> None:
-        logger.info(
-            "turn_finished",
-            extra={"stop_reason": result.stop_reason, "turns": result.turns},
-        )
         self._turn_active = False
+        self._last_turn_failed = False
         self._history = result.messages
         self._transcript.end_assistant_message()
         self._transcript.clear_activity()
+        elapsed = self._transcript.end_turn()
+        logger.info(
+            "turn_finished",
+            extra={
+                "stop_reason": result.stop_reason,
+                "turns": result.turns,
+                "turn_elapsed": round(elapsed, 3),
+            },
+        )
         if self._state == "exiting":
             self._finish_exit()
             return

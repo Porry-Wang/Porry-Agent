@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from textual.app import App, ComposeResult
@@ -548,6 +549,20 @@ async def test_reasoning_tail_keeps_words_intact():
 
 
 @pytest.mark.asyncio
+async def test_reasoning_tail_does_not_insert_space_inside_split_word():
+    """跨片段单词按原文拼接，展示尾窗不能擅自插入空格。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_reasoning("repo")
+        transcript.append_reasoning("sitory")
+        await pilot.pause(0.8)
+
+        assert transcript._reasoning_text == "repository"
+        assert transcript._reasoning_tail == "repository"
+        assert _entries(transcript)[-1].endswith("｜repository")
+
+
+@pytest.mark.asyncio
 async def test_reasoning_full_text_collapses_when_phase_ends():
     """思考全文不留尾窗：挂进度条目或切阶段时折成一条，展开能读到拼接后的原文。"""
     fragments = ["先看目录结构，", "再决定", "改哪个文件。\n最后一行的结论"]
@@ -790,6 +805,23 @@ async def test_composer_set_enabled_disables_input_and_send():
 
 
 @pytest.mark.asyncio
+async def test_composer_set_send_enabled_keeps_input_editable():
+    async with _WidgetsHost().run_test() as pilot:
+        composer = pilot.app.query_one(Composer)
+        area = composer.query_one("#composer-input", TextArea)
+        area.load_text("草稿")
+        composer.set_send_enabled(False)
+
+        assert composer.query_one("#composer-send", Button).disabled is True
+        assert area.disabled is False
+        assert composer.text == "草稿"
+
+        composer.set_send_enabled(True)
+        assert composer.query_one("#composer-send", Button).disabled is False
+        assert area.disabled is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("width", "expected_height"), [(40, 3), (60, 5), (120, 5)])
 async def test_composer_height_follows_terminal_width(width, expected_height):
     async with _WidgetsHost().run_test(size=(width, 24)) as pilot:
@@ -962,13 +994,72 @@ async def test_set_activity_same_phase_does_not_restart_clock():
 
 
 @pytest.mark.asyncio
+async def test_transcript_clear_removes_entries_and_keeps_archive(tmp_path):
+    """清空只重置当前界面状态，不删除已经落盘的归档记录。"""
+    archive_path = tmp_path / "transcript.jsonl"
+    archive = TranscriptArchive(archive_path)
+    archive.append([{"kind": "notice", "title": "旧记录", "body": "保留"}])
+    original_archive = archive_path.read_text(encoding="utf-8")
+
+    async with _WidgetsHost(archive_path=archive_path).run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_user_message("当前消息")
+        transcript.begin_assistant_message()
+        transcript.append_assistant_text("未完成")
+        transcript.set_activity("请求中")
+        transcript.begin_turn()
+        await pilot.pause()
+
+        transcript.clear()
+        await pilot.pause()
+
+        assert list(transcript.query(".entry")) == []
+        assert transcript._assistant is None
+        assert transcript._assistant_timer is None
+        assert transcript._activity_timer is None
+        assert transcript._turn_started is None
+        assert archive_path.read_text(encoding="utf-8") == original_archive
+
+
+@pytest.mark.asyncio
+async def test_activity_shows_phase_and_turn_elapsed(monkeypatch):
+    """阶段切换只重置本阶段，本轮从开始持续到结束。"""
+    clock = [100.0]
+    monkeypatch.setattr(
+        "porryagent_app.widgets.time",
+        SimpleNamespace(monotonic=lambda: clock[0]),
+    )
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.begin_turn()
+        clock[0] = 102.0
+        transcript.set_activity("请求中", "详情")
+        await pilot.pause()
+
+        assert _entries(transcript)[0] == "请求中 · 本阶段 0.0s｜本轮 2.0s｜详情"
+
+        clock[0] = 104.0
+        transcript.set_activity("执行工具")
+        await pilot.pause()
+        assert _entries(transcript)[0] == "执行工具 · 本阶段 0.0s｜本轮 4.0s"
+
+        clock[0] = 106.0
+        transcript._refresh_activity_line()
+        assert _entries(transcript)[0] == "执行工具 · 本阶段 2.0s｜本轮 6.0s"
+
+        assert transcript.end_turn() == 6.0
+        transcript._refresh_activity_line()
+        assert _entries(transcript)[0] == "执行工具 · 本阶段 2.0s"
+
+
+@pytest.mark.asyncio
 async def test_activity_detail_refreshes_by_timer_without_resetting_clock():
     """尾窗文本变化只存字段，由定时器刷新，不重置计时、不重挂组件。"""
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
         transcript.set_activity("思考中", "第一段")
         await pilot.pause()
-        assert _entries(transcript)[0] == "思考中 · 0.0s｜第一段"
+        assert _entries(transcript)[0] == "思考中 · 本阶段 0.0s｜第一段"
         started = transcript._activity_started
         widget = transcript._activity
 

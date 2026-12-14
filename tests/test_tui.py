@@ -27,8 +27,13 @@ from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS, ApprovalBr
 from porryagent_app.tui import (
     APPROVAL_TIMEOUT_NOTICE,
     CANCEL_NOTICE,
+    CLEAR_BUSY_NOTICE,
+    CLEAR_NOTICE,
     EXIT_NOTICE,
     FAILED_TURN_NOTICE,
+    RETRY_BUSY_NOTICE,
+    RETRY_NONE_NOTICE,
+    UNKNOWN_COMMAND_NOTICE,
     PorryTui,
     _StreamEventBuffer,
     UiAssistantText,
@@ -437,7 +442,8 @@ async def test_startup_shows_model_and_idle_state(make_app):
         assert app.state == "idle"
         assert "Enter 发送" in app.query_one("#shortcuts").content.plain
         assert "Ctrl+J 换行" in app.query_one("#shortcuts").content.plain
-        assert "Ctrl+C 取消" in app.query_one("#shortcuts").content.plain
+        assert "/clear 清空" in app.query_one("#shortcuts").content.plain
+        assert "/retry 重试" in app.query_one("#shortcuts").content.plain
         assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
 
 
@@ -473,6 +479,227 @@ async def test_input_regains_focus_after_turn(make_app):
 
 
 @pytest.mark.asyncio
+async def test_running_turn_keeps_editable_draft_and_ignores_enter(make_app):
+    gate = threading.Event()
+    provider = _ScriptedProvider([Message(role="assistant", content="完成")], gate=gate)
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "当前任务")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "running" and provider.requests)
+
+        composer = app.query_one(Composer)
+        area = composer.query_one("#composer-input", TextArea)
+        assert area.disabled is False
+        assert composer.query_one("#composer-send").disabled is True
+
+        _type(app, "下一条草稿")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert app.state == "running"
+        assert composer.text == "下一条草稿"
+        assert len(provider.requests) == 1
+
+        gate.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+        assert composer.text == "下一条草稿"
+        assert composer.query_one("#composer-send").disabled is False
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_restores_empty_input_for_retry(make_app):
+    provider = _FailingProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "  会失败的任务\n保留原文  ")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+
+        assert app.query_one(Composer).text == "  会失败的任务\n保留原文  "
+        assert app._last_turn_failed is True
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_does_not_overwrite_existing_draft(make_app):
+    gate = threading.Event()
+
+    class GatedFailingProvider(_FailingProvider):
+        def stream_complete(
+            self,
+            messages,
+            *,
+            on_text,
+            on_progress=None,
+            should_stop=None,
+        ) -> Message:
+            self.requests.append(list(messages))
+            gate.wait(timeout=5)
+            raise ProviderError("连接失败")
+
+    provider = GatedFailingProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "失败任务")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: provider.requests)
+
+        _type(app, "用户已经起草的新任务")
+        gate.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+        assert app.query_one(Composer).text == "用户已经起草的新任务"
+        assert app._last_turn_failed is True
+
+
+@pytest.mark.asyncio
+async def test_retry_resubmits_last_input_without_duplicate_user_entry(make_app):
+    class FailThenSucceedProvider(_ScriptedProvider):
+        def stream_complete(
+            self,
+            messages,
+            *,
+            on_text,
+            on_progress=None,
+            should_stop=None,
+        ) -> Message:
+            self.requests.append(list(messages))
+            if len(self.requests) == 1:
+                on_text("未完成的输出")
+                raise ProviderError("首次失败")
+            on_text("重试成功")
+            return Message(role="assistant", content="重试成功")
+
+    provider = FailThenSucceedProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "  会失败的任务  ")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+        await _wait_typing_drained(app, pilot)
+
+        _type(app, "/retry")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+        await _wait_typing_drained(app, pilot)
+
+        assert [message.role for message in provider.requests[1]] == ["system", "user"]
+        assert provider.requests[1][-1].content == "会失败的任务"
+        entries = _entries(app)
+        assert sum(entry.startswith("你：") for entry in entries) == 1
+        assert entries.count("助手（未完成）：未完成的输出") == 1
+        assert entries[-1] == "助手：重试成功"
+        assert app.query_one(Composer).text == ""
+        assert app._last_turn_failed is False
+
+        _type(app, "/retry")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert _entries(app)[-1] == f"[提示] {RETRY_NONE_NOTICE}"
+
+
+@pytest.mark.asyncio
+async def test_clear_resets_transcript_and_model_history(make_app):
+    provider = _ScriptedProvider(
+        [
+            Message(role="assistant", content="第一条回复"),
+            Message(role="assistant", content="第二条回复"),
+        ]
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "第一条")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+        assert len(app._history) == 3
+
+        _type(app, "/clear")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert _entries(app) == [f"[提示] {CLEAR_NOTICE}"]
+        assert app._history == []
+        assert app._last_user_input is None
+        assert app._last_turn_failed is False
+        assert app.query_one(Composer).text == ""
+
+        _type(app, "新任务")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+        assert [message.role for message in provider.requests[1]] == ["system", "user"]
+        assert provider.requests[1][-1].content == "新任务"
+
+
+@pytest.mark.asyncio
+async def test_running_commands_are_rejected_without_changing_state(make_app):
+    gate = threading.Event()
+    provider = _ScriptedProvider([Message(role="assistant", content="完成")], gate=gate)
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "当前任务")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "running" and provider.requests)
+
+        _type(app, "/clear")
+        await pilot.press("enter")
+        _type(app, "/retry")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert app.state == "running"
+        assert app._history == []
+        assert len(provider.requests) == 1
+        assert f"[提示] {CLEAR_BUSY_NOTICE}" in _entries(app)
+        assert f"[提示] {RETRY_BUSY_NOTICE}" in _entries(app)
+        assert app.query_one(Composer).text == "/retry"
+
+        gate.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+        assert app.query_one(Composer).text == "/retry"
+
+
+@pytest.mark.asyncio
+async def test_unknown_command_is_not_sent_to_model(make_app):
+    provider = _ScriptedProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "/unknown")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert provider.requests == []
+        assert app.state == "idle"
+        assert app.query_one(Composer).text == "/unknown"
+        assert _entries(app) == [f"[提示] {UNKNOWN_COMMAND_NOTICE}"]
+
+
+@pytest.mark.asyncio
+async def test_turn_timer_starts_and_ends_with_agent_turn(make_app):
+    gate = threading.Event()
+    provider = _ScriptedProvider([Message(role="assistant", content="完成")], gate=gate)
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "计时")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot,
+            lambda: any("本轮 " in entry for entry in _entries(app)),
+        )
+
+        transcript = app.query_one(Transcript)
+        assert transcript._turn_started is not None
+        assert "本阶段 " in _entries(app)[-1]
+
+        gate.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+        assert transcript._turn_started is None
+
+
+@pytest.mark.asyncio
 async def test_thread_start_failure_restores_idle_and_original_input(
     make_app, monkeypatch
 ):
@@ -496,6 +723,7 @@ async def test_thread_start_failure_restores_idle_and_original_input(
         assert app.state == "idle"
         assert app.query_one(Composer).text == original
         assert app._turn_active is False
+        assert app._last_turn_failed is True
         assert app._agent_thread is None
         assert provider.requests == []
         assert _entries(app) == ["[错误] 工作线程启动失败：模拟线程启动失败"]
@@ -516,7 +744,7 @@ async def test_executor_assembly_failure_returns_to_idle(make_app, monkeypatch):
         app.action_submit()
         await _wait_until(pilot, lambda: app.state == "idle")
 
-        assert app.query_one(Composer).text == ""
+        assert app.query_one(Composer).text == "测试任务"
         assert provider.requests == []
         assert _entries(app)[-1] == "[错误] 未预期的错误：执行器组装失败"
 
@@ -909,6 +1137,9 @@ async def test_approval_allow_runs_tool(make_app):
         await pilot.pause()
 
         assert isinstance(app.screen, ApprovalScreen)
+        composer = app.query_one(Composer)
+        assert composer.query_one("#composer-input", TextArea).disabled is False
+        assert composer.query_one("#composer-send").disabled is True
 
         await pilot.click("#approval-allow")
         await _wait_until(pilot, lambda: app.state == "idle")

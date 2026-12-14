@@ -313,6 +313,7 @@ class Transcript(VerticalScroll):
         self._activity_ticks = 0
         self._activity_started = 0.0
         self._activity_timer: Timer | None = None
+        self._turn_started: float | None = None
         self._pending_tool: Collapsible | None = None
         self._pending_tool_body: Static | None = None
         self._pending_tool_open_button: ToolOutputButton | None = None
@@ -332,6 +333,57 @@ class Transcript(VerticalScroll):
         self._archive_notice.display = False
         self._follow_button = self.query_one("#transcript-follow", Button)
         self._follow_button.display = False
+
+    def begin_turn(self) -> None:
+        """记录本轮开始时间；阶段切换只重置阶段计时。"""
+        self._turn_started = time.monotonic()
+
+    def end_turn(self) -> float:
+        """结束本轮计时并返回累计秒数；未开始时返回零。"""
+        if self._turn_started is None:
+            return 0.0
+        elapsed = time.monotonic() - self._turn_started
+        self._turn_started = None
+        return elapsed
+
+    def clear(self) -> None:
+        """清空当前会话的可见条目与计时，不删除已归档文件。"""
+        self._stop_assistant_timer()
+        if self._activity_timer is not None:
+            self._activity_timer.stop()
+            self._activity_timer = None
+        for entry in list(self._entries):
+            entry.remove()
+        if self._activity is not None:
+            self._activity.remove()
+        self._entries = []
+        self._archived_count = 0
+        self._archive_failed = False
+        self._trim_scheduled = False
+        self._assistant = None
+        self._assistant_fragments = []
+        self._assistant_length = 0
+        self._assistant_rendered = Text("助手：")
+        self._assistant_pending = ""
+        self._assistant_closed = False
+        self._reasoning_text = ""
+        self._reasoning_tail = ""
+        self._activity = None
+        self._activity_phase = ""
+        self._activity_detail = ""
+        self._shown_detail = ""
+        self._activity_started = 0.0
+        self._turn_started = None
+        self._pending_tool = None
+        self._pending_tool_body = None
+        self._pending_tool_open_button = None
+        self._pending_tool_tag = ""
+        self._pending_tool_arguments = ""
+        self._set_follow_output(True)
+        if self._archive_notice is not None:
+            self._archive_notice.update(Text(""))
+            self._archive_notice.display = False
+        self._scroll_to_end_if_following()
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         """用户主动上滚时暂停跟随，滚回底部后恢复跟随。"""
@@ -523,7 +575,9 @@ class Transcript(VerticalScroll):
             return
         self._activity_ticks += 1
         elapsed = time.monotonic() - self._activity_started
-        line = f"{self._activity_phase} · {elapsed:.1f}s"
+        line = f"{self._activity_phase} · 本阶段 {elapsed:.1f}s"
+        if self._turn_started is not None:
+            line = f"{line}｜本轮 {time.monotonic() - self._turn_started:.1f}s"
         if self._activity_detail and (
             self._activity_ticks % ACTIVITY_DETAIL_TICKS == 0 or not self._shown_detail
         ):
@@ -807,6 +861,10 @@ class Composer(Vertical):
     def set_enabled(self, enabled: bool) -> None:
         """启用或禁用输入与发送。"""
         self.query_one("#composer-input", TextArea).disabled = not enabled
+        self.query_one("#composer-send", Button).disabled = not enabled
+
+    def set_send_enabled(self, enabled: bool) -> None:
+        """只控制发送按钮，运行期间仍可编辑草稿。"""
         self.query_one("#composer-send", Button).disabled = not enabled
 
     def focus_input(self) -> None:
