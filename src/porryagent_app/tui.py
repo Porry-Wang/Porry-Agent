@@ -27,23 +27,26 @@ from porryagent_app.widgets import (
     Transcript,
 )
 
-TuiState = Literal["idle", "running", "awaiting_approval", "exiting"]
+TuiState = Literal["idle", "running", "awaiting_approval", "cancelling", "exiting"]
 
 STATE_LABELS: dict[TuiState, str] = {
     "idle": "空闲",
     "running": "运行中",
     "awaiting_approval": "等待审批",
+    "cancelling": "正在取消",
     "exiting": "正在退出",
 }
 
 SHORTCUT_HINTS: dict[TuiState, str] = {
-    "idle": "Enter 发送｜Ctrl+J 换行｜Ctrl+Q 退出",
-    "running": "Ctrl+Q 请求退出（等当前操作结束）",
-    "awaiting_approval": "Enter 触发当前按钮｜Esc 拒绝",
-    "exiting": "正在等待当前操作结束",
+    "idle": "Enter 发送｜Ctrl+J 换行｜Ctrl+C 取消｜Ctrl+Q 退出",
+    "running": "Ctrl+C 取消本轮｜Ctrl+Q 请求退出",
+    "awaiting_approval": "Enter 触发当前按钮｜Esc 拒绝｜Ctrl+C 取消本轮｜Ctrl+Q 请求退出",
+    "cancelling": "正在取消当前轮次，等待工作线程收尾",
+    "exiting": "Ctrl+Q 再次按下将强制退出",
 }
 
-EXIT_NOTICE = "已请求退出，仍在等待当前操作结束。"
+EXIT_NOTICE = "已请求退出，正在取消当前操作。"
+CANCEL_NOTICE = "已取消当前轮次。"
 
 
 class UiAssistantText(TextualMessage):
@@ -121,6 +124,7 @@ class PorryTui(App[None]):
     """单列终端界面：状态区、对话区、输入区与快捷键提示。"""
 
     BINDINGS = [
+        Binding("ctrl+c", "cancel_turn", "取消本轮", priority=True),
         Binding("ctrl+q", "request_exit", "退出", priority=True),
     ]
 
@@ -132,12 +136,18 @@ class PorryTui(App[None]):
         self._stop = threading.Event()
         self._state: TuiState = "idle"
         self._history: list[Message] = []
+        self._agent_thread: threading.Thread | None = None
         self._exit_started = False
         self._resources_closed = False
 
     @property
     def state(self) -> TuiState:
         return self._state
+
+    @property
+    def stop_signal(self) -> Callable[[], bool]:
+        """交给主循环、工具层与运行时装配的停止信号。"""
+        return self._stop.is_set
 
     @property
     def command_approval_callback(self) -> Callable[[CommandRequest], bool]:
@@ -189,13 +199,22 @@ class PorryTui(App[None]):
             return
         self._start_agent_turn(text)
 
-    def action_request_exit(self) -> None:
-        if self._state == "exiting":
+    def action_cancel_turn(self) -> None:
+        if self._state not in {"running", "awaiting_approval"}:
             return
         self._stop.set()
+        self._apply_state("cancelling")
+        if isinstance(self.screen, ApprovalScreen):
+            self.screen.dismiss(False)
+
+    def action_request_exit(self) -> None:
+        if self._state == "exiting":
+            self._finish_exit()
+            return
         if self._state == "idle":
             self._finish_exit()
             return
+        self._stop.set()
         self._apply_state("exiting")
         self._transcript.add_notice(EXIT_NOTICE)
         if isinstance(self.screen, ApprovalScreen):
@@ -229,17 +248,20 @@ class PorryTui(App[None]):
         self._shortcut_hint.update(Text(SHORTCUT_HINTS[state]))
 
     def _start_agent_turn(self, text: str) -> None:
+        self._stop.clear()
         self._apply_state("running")
         self._transcript.add_user_message(text)
         transcript = self._transcript
-        self.run_worker(
-            lambda: self._run_agent_turn_in_worker(text, transcript),
-            thread=True,
-            exit_on_error=False,
+        self._agent_thread = threading.Thread(
+            target=self._run_agent_turn_in_worker,
+            args=(text, transcript),
+            name="porry-agent-turn",
+            daemon=True,
         )
+        self._agent_thread.start()
 
     def _run_agent_turn_in_worker(self, text: str, transcript: Transcript) -> None:
-        """工作线程：跑一轮主循环，只通过 call_from_thread 更新界面。
+        """工作线程：跑一轮主循环，只通过 Textual 消息更新界面。
 
         职责边界：
         - 本方法只负责「在 worker 里调 run_loop + 异常分派」；
@@ -251,7 +273,7 @@ class PorryTui(App[None]):
         if runtime is None:
             self.post_message(UiTurnFailed("运行时尚未装配。"))
             return
-        executor = make_executor(runtime.tools)
+        executor = make_executor(runtime.tools, should_stop=self._stop.is_set)
 
         def execute_tool_with_transcript_updates(call: ToolCall) -> str:
             return self._execute_tool_with_transcript_updates(
@@ -389,7 +411,9 @@ class PorryTui(App[None]):
         if self._state == "exiting":
             self._finish_exit()
             return
-        if result.stop_reason == "max_turns":
+        if self._state == "cancelling" or result.stop_reason == "cancelled":
+            self._transcript.add_notice(CANCEL_NOTICE)
+        elif result.stop_reason == "max_turns":
             self._transcript.add_notice(f"已达最大轮数 {result.turns}，本轮未完成。")
         self._apply_state("idle")
 
@@ -406,7 +430,11 @@ def run_tui(settings: Settings) -> int:
     """组装运行时并启动终端界面；组装失败时把异常抛给调用方。"""
     app = PorryTui(settings)
     app.attach_runtime(
-        build_runtime(settings, confirm_command=app.command_approval_callback)
+        build_runtime(
+            settings,
+            confirm_command=app.command_approval_callback,
+            should_stop=app.stop_signal,
+        )
     )
     try:
         app.run()

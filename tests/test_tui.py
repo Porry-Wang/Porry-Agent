@@ -1,4 +1,6 @@
 import asyncio
+import json
+import sys
 import threading
 import time
 
@@ -11,7 +13,7 @@ from porry_agent.messages import Message, ReasoningDelta, ToolCall, ToolCallName
 from porry_agent.openai_provider import ProviderError
 from porry_agent.runtime import build_runtime
 from porry_agent.tools import ToolResult, ToolSpec
-from porryagent_app.tui import EXIT_NOTICE, PorryTui, run_tui
+from porryagent_app.tui import CANCEL_NOTICE, EXIT_NOTICE, PorryTui, run_tui
 from porryagent_app.widgets import (
     ApprovalScreen,
     Composer,
@@ -91,7 +93,11 @@ def make_app(monkeypatch, tmp_path):
             workspace_root=tmp_path,
         )
         app = PorryTui(settings)
-        runtime = build_runtime(settings, confirm_command=app.command_approval_callback)
+        runtime = build_runtime(
+            settings,
+            confirm_command=app.command_approval_callback,
+            should_stop=app.stop_signal,
+        )
         app.attach_runtime(runtime)
         return app, runtime
 
@@ -167,6 +173,7 @@ async def test_startup_shows_model_and_idle_state(make_app):
         assert app.state == "idle"
         assert "Enter 发送" in app.query_one("#shortcuts").content.plain
         assert "Ctrl+J 换行" in app.query_one("#shortcuts").content.plain
+        assert "Ctrl+C 取消" in app.query_one("#shortcuts").content.plain
         assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
 
 
@@ -499,6 +506,142 @@ async def test_exit_while_idle_closes_runtime_once(make_app):
         app.action_request_exit()
 
         assert provider.close_count == 1
+
+
+@pytest.mark.asyncio
+async def test_ctrl_c_cancels_turn_and_allows_next_turn(make_app):
+    gate = threading.Event()
+    provider = _ScriptedProvider(
+        [
+            Message(role="assistant", content="第一条"),
+            Message(role="assistant", content="第二条"),
+        ],
+        gate=gate,
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "第一问")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: provider.requests)
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+
+        assert app.state == "cancelling"
+        assert provider.close_count == 0
+
+        gate.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+        assert f"[提示] {CANCEL_NOTICE}" in _entries(app)
+
+        _type(app, "第二问")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+
+        assert any(message.content == "第一条" for message in provider.requests[1])
+        assert any(message.content == "第二条" for message in app._history)
+
+
+@pytest.mark.asyncio
+async def test_ctrl_c_during_approval_denies_and_returns_idle(make_app):
+    decisions: list[bool] = []
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
+            )
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.tools["needs_approval"] = _approval_tool(app, decisions)
+    async with app.run_test() as pilot:
+        _type(app, "执行命令")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+        await pilot.press("ctrl+c")
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+        assert decisions == [False]
+        assert provider.close_count == 0
+        assert f"[提示] {CANCEL_NOTICE}" in _entries(app)
+        assert not any(entry.startswith("[错误]") for entry in _entries(app))
+
+
+@pytest.mark.asyncio
+async def test_ctrl_c_cancels_running_command(make_app, tmp_path):
+    marker = tmp_path / "started"
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="run_command",
+                        arguments=json.dumps(
+                            {
+                                "command": [
+                                    sys.executable,
+                                    "-u",
+                                    "-c",
+                                    "import time; from pathlib import Path; "
+                                    f"print('started', flush=True); "
+                                    f"Path({str(marker)!r}).write_text('x'); "
+                                    "time.sleep(30)",
+                                ]
+                            }
+                        ),
+                    )
+                ],
+            )
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.settings.command_approval = "allow"
+    async with app.run_test() as pilot:
+        _type(app, "执行长命令")
+        await pilot.press("enter")
+        await _wait_until(pilot, marker.exists)
+        started_at = time.monotonic()
+
+        await pilot.press("ctrl+c")
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+        assert time.monotonic() - started_at < 3
+        assert any("status=stopped" in entry for entry in _entries(app))
+        assert f"[提示] {CANCEL_NOTICE}" in _entries(app)
+        assert not any(entry.startswith("[错误]") for entry in _entries(app))
+
+
+@pytest.mark.asyncio
+async def test_second_ctrl_q_forces_exit_without_waiting_for_worker(make_app):
+    gate = threading.Event()
+    provider = _ScriptedProvider(
+        [Message(role="assistant", content="完成后才能返回")], gate=gate
+    )
+    app, _ = make_app(provider)
+    try:
+        async with app.run_test() as pilot:
+            _type(app, "慢慢来")
+            await pilot.press("enter")
+            await _wait_until(pilot, lambda: provider.requests)
+            await pilot.press("ctrl+q")
+            await pilot.pause()
+            assert app.state == "exiting"
+
+            await pilot.press("ctrl+q")
+            await _wait_until(pilot, lambda: provider.close_count == 1)
+    finally:
+        gate.set()
+        thread = app._agent_thread
+        assert thread is not None
+        thread.join(timeout=5)
+
+    assert not thread.is_alive()
 
 
 @pytest.mark.asyncio
