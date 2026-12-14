@@ -52,8 +52,8 @@ SHORTCUT_HINTS: dict[TuiState, str] = {
 
 EXIT_NOTICE = "已请求退出，正在取消当前操作。"
 CANCEL_NOTICE = "已取消当前轮次。"
-APPROVAL_TIMEOUT_NOTICE = "审批超时，命令已自动拒绝。"
-APPROVAL_OPEN_FAILED_NOTICE = "审批窗口打开失败，命令已拒绝。"
+APPROVAL_TIMEOUT_NOTICE = "审批超时，操作已自动拒绝。"
+APPROVAL_OPEN_FAILED_NOTICE = "审批窗口打开失败，操作已拒绝。"
 
 
 class UiAssistantText(TextualMessage):
@@ -120,7 +120,7 @@ class UiTurnFailed(TextualMessage):
 
 
 class UiApprovalRequested(TextualMessage):
-    """工作线程投递的命令审批请求。"""
+    """工作线程投递的审批请求。"""
 
     def __init__(self, ticket: ApprovalTicket) -> None:
         super().__init__()
