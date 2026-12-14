@@ -8,8 +8,13 @@ from collections.abc import Callable
 import httpx2
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 from openai.types.chat import ChatCompletion
-
-from porry_agent.messages import Message, ToolCall
+from porry_agent.messages import (
+    Message,
+    ReasoningDelta,
+    StreamProgress,
+    ToolCall,
+    ToolCallNamed,
+)
 from porry_agent.tools import ToolSpec
 
 REQUEST_TIMEOUT_SECONDS = 60.0
@@ -171,10 +176,15 @@ class OpenAIProvider:
         return _parse_reply(completion)
 
     def stream_complete(
-        self, messages: list[Message], *, on_text: Callable[[str], None]
+        self,
+        messages: list[Message],
+        *,
+        on_text: Callable[[str], None],
+        on_progress: Callable[[StreamProgress], None] | None = None,
     ) -> Message:
         """流式拿一条回复：content 碎片实时交给 on_text，拼完返回完整 Message。
 
+        on_progress 只承载显示信号（思考增量、工具名首现），不参与拼装与历史。
         建立期错误由 SDK 重试；迭代期错误一律抛 ProviderError，不重试；迭代正常结束即完成。
         """
         kwargs = self._request_kwargs(messages)
@@ -203,6 +213,9 @@ class OpenAIProvider:
                 delta = choice.delta
                 if delta is None:
                     continue
+                reasoning = getattr(delta, "reasoning_content", None)
+                if reasoning and on_progress is not None:
+                    on_progress(ReasoningDelta(text=reasoning))
                 if delta.content:
                     content_parts.append(delta.content)
                     on_text(delta.content)
@@ -215,7 +228,12 @@ class OpenAIProvider:
                     if tc.function is None:
                         continue
                     if tc.function.name:
+                        first_name = not slot["name"]
                         slot["name"] = tc.function.name
+                        if first_name and on_progress is not None:
+                            on_progress(
+                                ToolCallNamed(index=tc.index, name=tc.function.name)
+                            )
                     slot["arguments"] += _normalized_arguments(tc.function.arguments)
         except APIConnectionError as exc:
             raise ProviderError(

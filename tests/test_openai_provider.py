@@ -7,21 +7,45 @@ from openai import APIError
 from openai.types.chat import ChatCompletionChunk
 
 from porry_agent import openai_provider
-from porry_agent.messages import Message, ToolCall
+from porry_agent.messages import (
+    Message,
+    ReasoningDelta,
+    ToolCall,
+    ToolCallNamed,
+)
 from porry_agent.openai_provider import OpenAIProvider, ProviderError
 from porry_agent.tools import ToolResult, ToolSpec
 
 TEXT_REPLY = {"choices": [{"message": {"role": "assistant", "content": "你好"}}]}
-TOOL_REPLY = {"choices": [{"message": {
-    "role": "assistant", "content": None,
-    "tool_calls": [{"id": "call_1", "type": "function",
-                    "function": {"name": "read_file",
-                                 "arguments": '{"path": "a.txt"}'}}]}}]}
+TOOL_REPLY = {
+    "choices": [
+        {
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"path": "a.txt"}',
+                        },
+                    }
+                ],
+            }
+        }
+    ]
+}
 
 
 def make_provider(handler, **overrides) -> OpenAIProvider:
-    kwargs = dict(model="deepseek-flash", base_url="https://api.deepseek.com/v1",
-                  api_key="sk-test", max_output_tokens=1024)
+    kwargs = dict(
+        model="deepseek-flash",
+        base_url="https://api.deepseek.com/v1",
+        api_key="sk-test",
+        max_output_tokens=1024,
+    )
     kwargs.update(overrides)
     return OpenAIProvider(transport=httpx2.MockTransport(handler), **kwargs)
 
@@ -46,7 +70,10 @@ def test_tool_calls_parsed():
     assert len(reply.tool_calls) == 1
     call = reply.tool_calls[0]
     assert (call.id, call.name, call.arguments) == (
-        "call_1", "read_file", '{"path": "a.txt"}')
+        "call_1",
+        "read_file",
+        '{"path": "a.txt"}',
+    )
 
 
 def test_request_shape():
@@ -58,14 +85,22 @@ def test_request_shape():
         seen["payload"] = json.loads(request.content)
         return httpx2.Response(200, json=TEXT_REPLY)
 
-    spec = ToolSpec(name="read_file", description="读", parameters={},
-                    handler=lambda args: ToolResult(ok=True, content=""))
+    spec = ToolSpec(
+        name="read_file",
+        description="读",
+        parameters={},
+        handler=lambda args: ToolResult(ok=True, content=""),
+    )
     provider = make_provider(handler, tool_specs=[spec])
     messages = [
         Message(role="system", content="规则"),
         Message(role="user", content="改文件"),
-        Message(role="assistant", tool_calls=[
-            ToolCall(id="c1", name="read_file", arguments='{"path": "a.txt"}')]),
+        Message(
+            role="assistant",
+            tool_calls=[
+                ToolCall(id="c1", name="read_file", arguments='{"path": "a.txt"}')
+            ],
+        ),
         Message(role="tool", content="hello", tool_call_id="c1"),
     ]
     provider.complete(messages)
@@ -75,9 +110,12 @@ def test_request_shape():
     payload = seen["payload"]
     assert payload["model"] == "deepseek-flash"
     assert payload["max_tokens"] == 1024
-    assert payload["tools"] == [{"type": "function",
-                                 "function": {"name": "read_file", "description": "读",
-                                              "parameters": {}}}]
+    assert payload["tools"] == [
+        {
+            "type": "function",
+            "function": {"name": "read_file", "description": "读", "parameters": {}},
+        }
+    ]
     wire = payload["messages"]
     assert wire[2]["tool_calls"][0]["function"]["name"] == "read_file"
     assert wire[3] == {"role": "tool", "content": "hello", "tool_call_id": "c1"}
@@ -161,7 +199,8 @@ def test_retry_exhausted(no_sleep):
 
 def test_malformed_response():
     provider = make_provider(
-        lambda request: httpx2.Response(200, json={"unexpected": True}))
+        lambda request: httpx2.Response(200, json={"unexpected": True})
+    )
     with pytest.raises(ProviderError, match="格式"):
         provider.complete([Message(role="user", content="hi")])
 
@@ -203,19 +242,40 @@ def test_error_message_extracted_from_json():
 
 
 def test_dict_arguments_normalized():
-    body = {"choices": [{"message": {
-        "role": "assistant", "content": None,
-        "tool_calls": [{"id": "call_1", "type": "function",
-                        "function": {"name": "read_file",
-                                     "arguments": {"path": "a.txt"}}}]}}]}
+    body = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": {"path": "a.txt"},
+                            },
+                        }
+                    ],
+                }
+            }
+        ]
+    }
     provider = make_provider(lambda request: httpx2.Response(200, json=body))
     reply = provider.complete([Message(role="user", content="读文件")])
     assert reply.tool_calls[0].arguments == '{"path": "a.txt"}'
 
 
 def test_length_finish_reason_raises():
-    body = {"choices": [{"finish_reason": "length",
-                         "message": {"role": "assistant", "content": "半句话"}}]}
+    body = {
+        "choices": [
+            {
+                "finish_reason": "length",
+                "message": {"role": "assistant", "content": "半句话"},
+            }
+        ]
+    }
     calls = {"n": 0}
 
     def handler(request: httpx2.Request) -> httpx2.Response:
@@ -228,8 +288,14 @@ def test_length_finish_reason_raises():
 
 
 def test_content_filter_finish_reason_raises_without_retry():
-    body = {"choices": [{"finish_reason": "content_filter",
-                         "message": {"role": "assistant", "content": ""}}]}
+    body = {
+        "choices": [
+            {
+                "finish_reason": "content_filter",
+                "message": {"role": "assistant", "content": ""},
+            }
+        ]
+    }
     calls = {"n": 0}
 
     def handler(request: httpx2.Request) -> httpx2.Response:
@@ -253,8 +319,10 @@ def test_no_max_tokens_when_unset():
     assert "max_tokens" not in seen["payload"]
 
 
-def _sse_chunk(content=None, tool_calls=None, finish=None):
+def _sse_chunk(content=None, tool_calls=None, finish=None, reasoning=None):
     delta = {}
+    if reasoning is not None:
+        delta["reasoning_content"] = reasoning
     if content is not None:
         delta["content"] = content
     if tool_calls is not None:
@@ -274,14 +342,17 @@ def test_stream_content_and_callback():
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         seen["payload"] = json.loads(request.content)
-        return _sse_response([
-            _sse_chunk(content="你"),
-            _sse_chunk(content="好", finish="stop"),
-        ])
+        return _sse_response(
+            [
+                _sse_chunk(content="你"),
+                _sse_chunk(content="好", finish="stop"),
+            ]
+        )
 
     fragments = []
     reply = make_provider(handler).stream_complete(
-        [Message(role="user", content="hi")], on_text=fragments.append)
+        [Message(role="user", content="hi")], on_text=fragments.append
+    )
     assert seen["payload"]["stream"] is True
     assert fragments == ["你", "好"]
     assert reply.content == "你好"
@@ -290,26 +361,36 @@ def test_stream_content_and_callback():
 
 def test_stream_tool_calls_silent():
     chunks = [
-        _sse_chunk(tool_calls=[{"index": 0, "id": "c1",
-                                "function": {"name": "read_file",
-                                             "arguments": '{"pa'}}]),
-        _sse_chunk(tool_calls=[{"index": 0,
-                                "function": {"arguments": 'th": "a.txt"}'}}]),
+        _sse_chunk(
+            tool_calls=[
+                {
+                    "index": 0,
+                    "id": "c1",
+                    "function": {"name": "read_file", "arguments": '{"pa'},
+                }
+            ]
+        ),
+        _sse_chunk(
+            tool_calls=[{"index": 0, "function": {"arguments": 'th": "a.txt"}'}}]
+        ),
         _sse_chunk(finish="tool_calls"),
     ]
     fragments = []
     reply = make_provider(lambda request: _sse_response(chunks)).stream_complete(
-        [Message(role="user", content="读")], on_text=fragments.append)
+        [Message(role="user", content="读")], on_text=fragments.append
+    )
     assert fragments == []
     assert reply.tool_calls[0].arguments == '{"path": "a.txt"}'
 
 
 def test_stream_truncation_raises():
-    provider = make_provider(lambda request: _sse_response([
-        _sse_chunk(content="半句话", finish="length")]))
+    provider = make_provider(
+        lambda request: _sse_response([_sse_chunk(content="半句话", finish="length")])
+    )
     with pytest.raises(ProviderError, match="截断"):
         provider.stream_complete(
-            [Message(role="user", content="hi")], on_text=lambda t: None)
+            [Message(role="user", content="hi")], on_text=lambda t: None
+        )
 
 
 def test_stream_content_filter_raises_without_retry():
@@ -317,12 +398,12 @@ def test_stream_content_filter_raises_without_retry():
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         calls["n"] += 1
-        return _sse_response([
-            _sse_chunk(content="半句话", finish="content_filter")])
+        return _sse_response([_sse_chunk(content="半句话", finish="content_filter")])
 
     with pytest.raises(ProviderError, match="内容过滤"):
         make_provider(handler).stream_complete(
-            [Message(role="user", content="hi")], on_text=lambda t: None)
+            [Message(role="user", content="hi")], on_text=lambda t: None
+        )
     assert calls["n"] == 1
 
 
@@ -340,7 +421,8 @@ def test_stream_break_after_text_no_retry():
     fragments = []
     with pytest.raises(ProviderError, match="中断"):
         make_provider(handler).stream_complete(
-            [Message(role="user", content="hi")], on_text=fragments.append)
+            [Message(role="user", content="hi")], on_text=fragments.append
+        )
     assert fragments == ["你"]
     assert calls["n"] == 1
 
@@ -355,7 +437,8 @@ def test_stream_create_api_error_translated(monkeypatch):
     monkeypatch.setattr(provider._client.chat.completions, "create", fail)
     with pytest.raises(ProviderError, match="模型服务错误"):
         provider.stream_complete(
-            [Message(role="user", content="hi")], on_text=lambda text: None)
+            [Message(role="user", content="hi")], on_text=lambda text: None
+        )
 
 
 def test_stream_iteration_api_error_translated(monkeypatch):
@@ -366,11 +449,13 @@ def test_stream_iteration_api_error_translated(monkeypatch):
     def broken_stream():
         yield ChatCompletionChunk(
             id="chunk-1",
-            choices=[{
-                "index": 0,
-                "delta": {"content": "你"},
-                "finish_reason": None,
-            }],
+            choices=[
+                {
+                    "index": 0,
+                    "delta": {"content": "你"},
+                    "finish_reason": None,
+                }
+            ],
             created=0,
             model="test-model",
             object="chat.completion.chunk",
@@ -385,7 +470,8 @@ def test_stream_iteration_api_error_translated(monkeypatch):
     fragments = []
     with pytest.raises(ProviderError, match="流式回复中断"):
         provider.stream_complete(
-            [Message(role="user", content="hi")], on_text=fragments.append)
+            [Message(role="user", content="hi")], on_text=fragments.append
+        )
     assert fragments == ["你"]
     assert calls["n"] == 1
 
@@ -400,36 +486,46 @@ def test_stream_connect_error_retries(no_sleep):
         return _sse_response([_sse_chunk(content="你好", finish="stop")])
 
     reply = make_provider(handler).stream_complete(
-        [Message(role="user", content="hi")], on_text=lambda t: None)
+        [Message(role="user", content="hi")], on_text=lambda t: None
+    )
     assert reply.content == "你好"
     assert calls["n"] == 2
 
 
 def test_stream_invalid_json_raises():
     provider = make_provider(
-        lambda request: httpx2.Response(200, content=iter([b"data: {broken\n\n"])))
+        lambda request: httpx2.Response(200, content=iter([b"data: {broken\n\n"]))
+    )
     with pytest.raises(ProviderError, match="JSON"):
         provider.stream_complete(
-            [Message(role="user", content="hi")], on_text=lambda t: None)
+            [Message(role="user", content="hi")], on_text=lambda t: None
+        )
 
 
 def test_stream_without_finish_marker_completes():
     """真实中转形状：finish_reason 全程 null、[DONE] 收尾，应正常完成。"""
-    provider = make_provider(lambda request: _sse_response([
-        _sse_chunk(content="你好")]))
+    provider = make_provider(
+        lambda request: _sse_response([_sse_chunk(content="你好")])
+    )
     reply = provider.stream_complete(
-        [Message(role="user", content="hi")], on_text=lambda t: None)
+        [Message(role="user", content="hi")], on_text=lambda t: None
+    )
     assert reply.content == "你好"
 
 
 def test_stream_empty_choices_skipped():
-    usage_chunk = {"choices": [],
-                   "usage": {"prompt_tokens": 1, "completion_tokens": 1,
-                             "total_tokens": 2}}
-    provider = make_provider(lambda request: _sse_response([
-        _sse_chunk(content="你好", finish="stop"), usage_chunk]))
+    usage_chunk = {
+        "choices": [],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    provider = make_provider(
+        lambda request: _sse_response(
+            [_sse_chunk(content="你好", finish="stop"), usage_chunk]
+        )
+    )
     reply = provider.stream_complete(
-        [Message(role="user", content="hi")], on_text=lambda t: None)
+        [Message(role="user", content="hi")], on_text=lambda t: None
+    )
     assert reply.content == "你好"
 
 
@@ -442,5 +538,91 @@ def test_stream_permanent_error_no_retry():
 
     with pytest.raises(ProviderError, match="401"):
         make_provider(handler).stream_complete(
-            [Message(role="user", content="hi")], on_text=lambda t: None)
+            [Message(role="user", content="hi")], on_text=lambda t: None
+        )
     assert calls["n"] == 1
+
+
+def test_stream_reasoning_forwarded_not_stored():
+    """思考增量按序交给 on_progress，但不进正文、不进 on_text。"""
+    chunks = [
+        _sse_chunk(reasoning="先想"),
+        _sse_chunk(reasoning="清楚"),
+        _sse_chunk(reasoning=""),
+        _sse_chunk(content="结论"),
+        _sse_chunk(finish="stop"),
+    ]
+    fragments, progress = [], []
+    reply = make_provider(lambda request: _sse_response(chunks)).stream_complete(
+        [Message(role="user", content="想")],
+        on_text=fragments.append,
+        on_progress=progress.append,
+    )
+    assert progress == [ReasoningDelta(text="先想"), ReasoningDelta(text="清楚")]
+    assert fragments == ["结论"]
+    assert reply.content == "结论"
+
+
+def test_stream_tool_name_emitted_once_before_args_complete():
+    """名字首现即发事件；后续纯参数片不再发，参数仍静默拼完整。"""
+    chunks = [
+        _sse_chunk(
+            tool_calls=[
+                {
+                    "index": 0,
+                    "id": "c1",
+                    "function": {"name": "write_file", "arguments": '{"pa'},
+                }
+            ]
+        ),
+        _sse_chunk(
+            tool_calls=[{"index": 0, "function": {"arguments": 'th": "a.txt"}'}}]
+        ),
+        _sse_chunk(
+            tool_calls=[
+                {
+                    "index": 1,
+                    "id": "c2",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ]
+        ),
+        _sse_chunk(finish="tool_calls"),
+    ]
+    fragments, progress = [], []
+    reply = make_provider(lambda request: _sse_response(chunks)).stream_complete(
+        [Message(role="user", content="写")],
+        on_text=fragments.append,
+        on_progress=progress.append,
+    )
+    assert progress == [
+        ToolCallNamed(index=0, name="write_file"),
+        ToolCallNamed(index=1, name="read_file"),
+    ]
+    assert fragments == []
+    assert reply.tool_calls[0].arguments == '{"path": "a.txt"}'
+
+
+def test_stream_progress_optional_keeps_old_behavior():
+    """不传 on_progress 时，思考被忽略、工具照旧拼装，回复与回调不变。"""
+    chunks = [
+        _sse_chunk(reasoning="想"),
+        _sse_chunk(
+            tool_calls=[
+                {
+                    "index": 0,
+                    "id": "c1",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ]
+        ),
+        _sse_chunk(content="好"),
+        _sse_chunk(finish="tool_calls"),
+    ]
+    fragments = []
+    reply = make_provider(lambda request: _sse_response(chunks)).stream_complete(
+        [Message(role="user", content="读")], on_text=fragments.append
+    )
+    assert fragments == ["好"]
+    assert reply.content == "好"
+    assert reply.tool_calls == [ToolCall(id="c1", name="read_file", arguments="{}")]

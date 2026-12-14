@@ -9,7 +9,7 @@ from typing import Protocol
 from pydantic import BaseModel, ConfigDict
 
 from porry_agent.config import Settings
-from porry_agent.messages import Message
+from porry_agent.messages import Message, StreamProgress
 from porry_agent.openai_provider import OpenAIProvider, ProviderError
 from porry_agent.tools import ToolSpec
 
@@ -18,7 +18,11 @@ class Provider(Protocol):
     def complete(self, messages: list[Message]) -> Message: ...
 
     def stream_complete(
-        self, messages: list[Message], *, on_text: Callable[[str], None]
+        self,
+        messages: list[Message],
+        *,
+        on_text: Callable[[str], None],
+        on_progress: Callable[[StreamProgress], None] | None = None,
     ) -> Message: ...
 
     def close(self) -> None: ...
@@ -34,9 +38,13 @@ class MockProvider:
         return Message(role="assistant", content=f"mock: {last_user}")
 
     def stream_complete(
-        self, messages: list[Message], *, on_text: Callable[[str], None]
+        self,
+        messages: list[Message],
+        *,
+        on_text: Callable[[str], None],
+        on_progress: Callable[[StreamProgress], None] | None = None,
     ) -> Message:
-        """退化流式：整段一次当一个碎片吐出。"""
+        """退化流式：整段一次当一个碎片吐出；没有思考与工具信号可发。"""
         reply = self.complete(messages)
         on_text(reply.content)
         return reply
