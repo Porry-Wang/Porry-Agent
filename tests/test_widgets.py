@@ -4,6 +4,7 @@ from textual.widgets import Button, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
 from porryagent_app.widgets import (
+    ASSISTANT_MAX_CHARS_PER_TICK,
     MAX_TOOL_ARGUMENT_PREVIEW,
     MAX_TOOL_RESULT_PREVIEW,
     SANDBOX_WARNING,
@@ -69,6 +70,7 @@ async def test_transcript_keeps_markup_like_text_literal():
         transcript.begin_assistant_message()
         transcript.append_assistant_text("[bold]你好[/bold]")
         transcript.end_assistant_message()
+        await pilot.pause(0.5)
 
         assert _entries(transcript) == ["助手：[bold]你好[/bold]"]
 
@@ -115,24 +117,67 @@ async def test_assistant_first_fragment_paints_at_once_then_batches():
 
 
 @pytest.mark.asyncio
-async def test_end_assistant_message_flushes_pending_and_stops_timer():
-    """收尾必须把剩余片段冲上屏幕并停表，新条目不会截断正文。"""
+async def test_assistant_types_a_few_chars_per_beat():
+    """每拍只出几个字，积压留给后续节拍，不是一次全上屏。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_assistant_text("一二三四五六七八九十")
+        assert _entries(transcript) == ["助手：一二三"]
+        assert transcript._assistant_pending == "四五六七八九十"
+
+        await pilot.pause(0.3)
+        assert _entries(transcript) == ["助手：一二三四五六七八九十"]
+        assert transcript._assistant_timer is None
+
+
+@pytest.mark.asyncio
+async def test_backlog_types_at_fast_forward_cap():
+    """积压够大时每拍按上限出字，显示速率不再无限跟随到达速率。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_assistant_text("开" * 2)
+        transcript.append_assistant_text("字" * 200)
+        await pilot.pause(0.06)
+        typed = len(transcript._assistant_text) - 2
+        assert typed <= ASSISTANT_MAX_CHARS_PER_TICK * 2
+
+
+@pytest.mark.asyncio
+async def test_end_assistant_keeps_typing_and_new_entry_forces_settle():
+    """本轮结束不掐掉打字，新条目挂载前必须把上一条定稿。"""
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
         transcript.append_assistant_text("开头")
-        transcript.append_assistant_text("中间")
+        transcript.append_assistant_text("后面还有一长串没打完的字")
         transcript.end_assistant_message()
 
-        assert transcript._assistant_timer is None
-        assert transcript._assistant_pending == ""
-        assert _entries(transcript) == ["助手：开头中间"]
+        assert transcript._assistant_closed is True
+        assert transcript._assistant_pending
+        assert transcript._assistant_timer is not None
 
         transcript.add_tool_call("read_file", "{}")
         await pilot.pause(0.3)
+        assert transcript._assistant_timer is None
+        assert transcript._assistant_pending == ""
         assert _entries(transcript) == [
-            "助手：开头中间",
+            "助手：开头后面还有一长串没打完的字",
             "[tool] read_file {}",
         ]
+
+
+@pytest.mark.asyncio
+async def test_append_after_end_starts_new_entry_after_settling_old():
+    """收尾后再来的片段属于新条目，上一条先定稿，顺序不串行污染。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_assistant_text("甲")
+        transcript.append_assistant_text("乙丙丁")
+        transcript.end_assistant_message()
+        await pilot.pause(0.3)
+        transcript.append_assistant_text("新一轮")
+        await pilot.pause(0.3)
+
+        assert _entries(transcript) == ["助手：甲乙丙丁", "助手：新一轮"]
 
 
 @pytest.mark.asyncio
@@ -154,7 +199,7 @@ async def test_transcript_closes_assistant_before_new_entries():
         transcript.add_tool_call("list_directory", '{"path": "."}')
         transcript.add_tool_result("a.py")
         transcript.append_assistant_text("目录已列出")
-        await pilot.pause()
+        await pilot.pause(0.3)
 
         assert _entries(transcript) == [
             "助手：我先看看目录",

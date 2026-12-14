@@ -20,7 +20,10 @@ MAX_TOOL_RESULT_PREVIEW = 2000
 TRUNCATION_MARK = "…（已截断）"
 MAX_ACTIVITY_DETAIL = 30
 ACTIVITY_DETAIL_TICKS = 3
-ASSISTANT_FLUSH_INTERVAL = 0.1
+ASSISTANT_FLUSH_INTERVAL = 0.05
+ASSISTANT_CHARS_PER_TICK = 3
+ASSISTANT_MAX_CHARS_PER_TICK = 12
+ASSISTANT_CATCHUP_DIVISOR = 8
 
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 
@@ -85,6 +88,7 @@ class Transcript(VerticalScroll):
         self._assistant_text = ""
         self._assistant_pending = ""
         self._assistant_timer: Timer | None = None
+        self._assistant_closed = False
         self._activity: Static | None = None
         self._activity_phase = ""
         self._activity_detail = ""
@@ -97,42 +101,68 @@ class Transcript(VerticalScroll):
         self._add_entry(f"你：{text}", "user")
 
     def begin_assistant_message(self) -> None:
-        self.end_assistant_message()
         self._assistant = self._add_entry("助手：", "assistant")
-        self._assistant_text = ""
 
     def append_assistant_text(self, fragment: str) -> None:
-        """接住流式片段：条目里先落第一段，其余攒到节拍再刷新。"""
-        if self._assistant is None:
+        """接住流式片段：上一段已定稿或没有条目时另起一条，其余交给节拍出字。"""
+        if self._assistant is None or self._assistant_closed:
             self.begin_assistant_message()
         self._assistant_pending += fragment
         if not self._assistant_text:
             self._flush_pending_assistant_text()
-        elif self._assistant_timer is None:
+        self._ensure_assistant_timer()
+
+    def _ensure_assistant_timer(self) -> None:
+        if self._assistant_pending and self._assistant_timer is None:
             self._assistant_timer = self.set_interval(
                 ASSISTANT_FLUSH_INTERVAL, self._flush_pending_assistant_text
             )
 
+    def _stop_assistant_timer(self) -> None:
+        if self._assistant_timer is not None:
+            self._assistant_timer.stop()
+            self._assistant_timer = None
+
     def _flush_pending_assistant_text(self) -> None:
-        """把攒下的片段一次性接上屏幕，一个节拍只重排一次。"""
+        """每拍出一段字：积压按基速出，积压多了按快进上限追，打空即停表。"""
         if self._assistant is None or not self._assistant_pending:
+            self._stop_assistant_timer()
             return
-        self._assistant_text += self._assistant_pending
-        self._assistant_pending = ""
+        take = min(
+            ASSISTANT_MAX_CHARS_PER_TICK,
+            max(
+                ASSISTANT_CHARS_PER_TICK,
+                len(self._assistant_pending) // ASSISTANT_CATCHUP_DIVISOR,
+            ),
+        )
+        self._assistant_text += self._assistant_pending[:take]
+        self._assistant_pending = self._assistant_pending[take:]
         self._assistant.update(Text(f"助手：{self._assistant_text}"))
         self.scroll_end(animate=False)
 
     def end_assistant_message(self) -> None:
-        """结束当前助手条目：先把剩余片段上屏；没有片段时移除空条目。"""
-        if self._assistant_timer is not None:
-            self._assistant_timer.stop()
-            self._assistant_timer = None
-        self._flush_pending_assistant_text()
-        if self._assistant is not None and not self._assistant_text:
-            self._assistant.remove()
+        """本轮正文结束：不再接收片段，已积压的内容由节拍继续打完。"""
+        if self._assistant is None:
+            return
+        if not self._assistant_text and not self._assistant_pending:
+            self._finish_assistant_message()
+            return
+        self._assistant_closed = True
+
+    def _finish_assistant_message(self) -> None:
+        """定稿当前条目：剩余片段一次性上屏、停表、空条目移除。"""
+        self._stop_assistant_timer()
+        if self._assistant is not None:
+            if self._assistant_pending:
+                self._assistant_text += self._assistant_pending
+                self._assistant_pending = ""
+                self._assistant.update(Text(f"助手：{self._assistant_text}"))
+            if not self._assistant_text:
+                self._assistant.remove()
         self._assistant = None
         self._assistant_text = ""
         self._assistant_pending = ""
+        self._assistant_closed = False
 
     def set_activity(self, phase: str, detail: str = "") -> None:
         """显示当前阶段与已持续时长；detail 是尾窗文本，由定时器按拍取最新值。"""
@@ -192,9 +222,9 @@ class Transcript(VerticalScroll):
         self._add_entry(f"[提示] {text}", "notice")
 
     def _add_entry(self, content: str, entry_kind: str) -> Static:
-        """挂载新条目前收尾助手条目并摘除活动行，保证活动行只出现在末尾。"""
+        """挂载新条目前定稿助手条目并摘除活动行，保证活动行只出现在末尾。"""
         self.clear_activity()
-        self.end_assistant_message()
+        self._finish_assistant_message()
         entry = Static(Text(content), classes=f"entry {entry_kind}")
         self.mount(entry)
         self.scroll_end(animate=False)

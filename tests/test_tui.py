@@ -107,6 +107,12 @@ async def _wait_until(pilot, predicate, *, timeout: float = 5.0) -> None:
         await asyncio.sleep(0.01)
 
 
+async def _wait_typing_drained(app, pilot) -> None:
+    """逐字打印下本轮结束不等于正文上屏完毕，断言条目前先等节拍排空。"""
+    transcript = app.query_one(Transcript)
+    await _wait_until(pilot, lambda: not transcript._assistant_pending)
+
+
 def _approval_tool(app: PorryTui, decisions: list[bool]) -> ToolSpec:
     """走一次界面审批的测试工具，把决定记进 decisions。"""
 
@@ -285,6 +291,7 @@ async def test_busy_state_ignores_second_submit(make_app):
 
         gate.set()
         await _wait_until(pilot, lambda: app.state == "idle")
+        await _wait_typing_drained(app, pilot)
 
         assert _entries(app) == ["你：第一条", "助手：好的"]
 
@@ -622,6 +629,7 @@ async def test_activity_line_covers_request_wait(make_app):
 
         gate.set()
         await _wait_until(pilot, lambda: app.state == "idle")
+        await _wait_typing_drained(app, pilot)
         assert _entries(app) == ["你：在吗", "助手：好的"]
 
 
@@ -660,6 +668,7 @@ async def test_activity_line_shows_tool_phase_while_executing(make_app):
 
         released.set()
         await _wait_until(pilot, lambda: app.state == "idle")
+        await _wait_typing_drained(app, pilot)
         assert _entries(app)[-1] == "助手：完成"
         assert len(app.query_one(Transcript).query(".activity")) == 0
 
