@@ -7,8 +7,7 @@ from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
     MAX_ACTIVITY_DETAIL,
     MAX_ENTRY_BODY,
-    MAX_ENTRY_TITLE,
-    MAX_TOOL_ARGUMENT_PREVIEW,
+    MAX_TOOL_TITLE_ARGUMENT,
     REASONING_PHASE,
     SANDBOX_WARNING,
     TRUNCATION_MARK,
@@ -65,6 +64,19 @@ def _entries(transcript: Transcript) -> list[str]:
 
 def _tool_result(transcript: Transcript) -> Collapsible:
     return transcript.query_one(Collapsible)
+
+
+def _records(transcript: Transcript) -> list[str]:
+    """不含活动行的条目文本：活动行自带秒表，跨快照不可比。"""
+    rendered: list[str] = []
+    for entry in transcript.query(".entry"):
+        if "activity" in entry.classes:
+            continue
+        if isinstance(entry, Collapsible):
+            rendered.append(entry.title)
+        else:
+            rendered.append(entry.content.plain)
+    return rendered
 
 
 def _plain(widget: Static) -> str:
@@ -258,8 +270,7 @@ async def test_transcript_closes_assistant_before_new_entries():
 
         assert _entries(transcript) == [
             "助手：我先看看目录",
-            '[tool] list_directory {"path": "."}',
-            "[result] a.py",
+            '[tool] list_directory {"path": "."} a.py',
             "助手：目录已列出",
         ]
 
@@ -279,18 +290,20 @@ async def test_transcript_drops_empty_assistant_before_new_entry():
 async def test_transcript_clips_tool_previews():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
-        transcript.add_tool_call("apply_patch", "x" * (MAX_TOOL_ARGUMENT_PREVIEW + 100))
+        transcript.add_tool_call("apply_patch", "x" * (MAX_TOOL_TITLE_ARGUMENT + 100))
         transcript.add_tool_result("y" * (MAX_ENTRY_BODY + 100))
 
-        call_text, result_text = _entries(transcript)
-        assert call_text.startswith("[tool] apply_patch ")
-        assert call_text.endswith(TRUNCATION_MARK)
-        assert len(call_text) < MAX_TOOL_ARGUMENT_PREVIEW + 200
-        summary = result_text.removeprefix(
-            f"[result] 共 1 行 {MAX_ENTRY_BODY + 100} 字｜"
-        )
-        assert summary.endswith(TRUNCATION_MARK)
-        assert len(summary) == MAX_ENTRY_TITLE + len(TRUNCATION_MARK)
+        entry = _tool_result(transcript)
+        assert entry.title.startswith("[tool] apply_patch ")
+        assert entry.title.endswith(TRUNCATION_MARK)
+        assert f"共 1 行 {MAX_ENTRY_BODY + 100} 字｜" in entry.title
+
+        entry.collapsed = False
+        await pilot.pause()
+        body = entry.query_one(".entry-body", Static).content.plain
+        assert body.startswith("参数：xxx")
+        assert "\n\n结果：\n" in body
+        assert len(body) == MAX_ENTRY_BODY + len(TRUNCATION_MARK)
 
 
 @pytest.mark.asyncio
@@ -301,10 +314,29 @@ async def test_transcript_keeps_short_tool_output_intact():
         transcript.add_tool_result("hello")
 
         assert _entries(transcript) == [
-            '[tool] read_file {"path": "a.txt"}',
-            "[result] hello",
+            '[tool] read_file {"path": "a.txt"} hello',
         ]
         assert _tool_result(transcript).collapsed is True
+
+
+@pytest.mark.asyncio
+async def test_tool_result_fills_call_entry_in_place():
+    """一次调用一条：回执补进调用条目，不新增条目、不重建实例。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_tool_call("read_file", '{"path": "a.py"}')
+        await pilot.pause()
+        entry = transcript.query_one(Collapsible)
+        assert entry.title == '[tool] read_file {"path": "a.py"}'
+        assert entry.collapsed is True
+
+        transcript.add_tool_result("共 12 行命中")
+        await pilot.pause()
+
+        assert transcript.query_one(Collapsible) is entry
+        assert entry.title == '[tool] read_file {"path": "a.py"} 共 12 行命中'
+        assert entry.collapsed is True
+        assert _records(transcript) == [entry.title]
 
 
 @pytest.mark.asyncio
@@ -409,7 +441,10 @@ async def test_reasoning_full_text_collapses_when_phase_ends():
 
         transcript.set_activity("执行 read_file")
         await pilot.pause()
-        assert list(transcript.query(Collapsible)) == [thinking]
+        assert list(transcript.query(Collapsible)) == [
+            thinking,
+            transcript._pending_tool,
+        ]
         assert transcript.query(".entry")[-1] is transcript._activity
 
         thinking.collapsed = False
@@ -436,6 +471,40 @@ async def test_reasoning_folds_on_phase_change_without_entry():
         assert thinking.title.startswith("[思考] 先想清楚要改哪一处，再动手。")
         assert transcript.query(".entry")[-1] is transcript._activity
         assert _entries(transcript)[-1].startswith("请求中 · ")
+
+
+@pytest.mark.asyncio
+async def test_reasoning_phase_enter_and_exit_add_no_extra_entries():
+    """进出思考阶段各只按阶段折一条：进入不产生条目，退出不重复、不留空条目。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_tool_call("read_file", "{}")
+        await pilot.pause()
+        baseline = _records(transcript)
+
+        transcript.append_reasoning("先看结构。")
+        await pilot.pause()
+        assert _records(transcript) == baseline
+
+        transcript.set_activity(REASONING_PHASE, "先看结构。")
+        await pilot.pause()
+        assert _records(transcript) == baseline
+
+        transcript.set_activity("请求中")
+        await pilot.pause()
+        assert len(_records(transcript)) == len(baseline) + 1
+        assert _records(transcript)[-1].startswith("[思考] 先看结构。")
+
+        transcript.set_activity("请求中")
+        await pilot.pause()
+        assert len(_records(transcript)) == len(baseline) + 1
+
+        transcript.append_reasoning("再想一下。")
+        transcript.set_activity("执行 read_file")
+        await pilot.pause()
+        titles = [t for t in _records(transcript) if t.startswith("[思考]")]
+        assert len(titles) == 2
+        assert not any("（空）" in title for title in titles)
 
 
 @pytest.mark.asyncio
@@ -573,11 +642,10 @@ async def test_progress_entry_keeps_activity_line_and_clock():
         assert transcript._activity_timer is timer
         assert transcript._activity_started == started
         assert transcript.query(".entry")[-1] is widget
-        assert _entries(transcript)[:2] == [
-            '[tool] read_file {"path": "a.py"}',
-            "[result] 共 12 行命中",
-        ]
-        assert _entries(transcript)[2].startswith("执行 read_file · ")
+        assert _entries(transcript)[0] == (
+            '[tool] read_file {"path": "a.py"} 共 12 行命中'
+        )
+        assert _entries(transcript)[1].startswith("执行 read_file · ")
 
         transcript.set_activity("请求中")
         await pilot.pause()

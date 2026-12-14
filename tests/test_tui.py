@@ -149,7 +149,7 @@ def _two_tool_reply() -> Message:
 @pytest.mark.asyncio
 async def test_startup_shows_model_and_idle_state(make_app):
     app, _ = make_app(_ScriptedProvider([]))
-    async with app.run_test() as pilot:
+    async with app.run_test():
         bar = app.query_one(StatusBar).content.plain
 
         assert "模型：mock" in bar
@@ -243,10 +243,9 @@ async def test_tool_call_and_result_shown_without_empty_assistant_entry(make_app
 
         entries = _entries(app)
         assert entries[0] == "你：看看目录"
-        assert entries[1] == '[tool] list_directory {"path": "."}'
-        assert entries[2].startswith("[result] ")
-        assert entries[3] == "助手：目录已列出"
-        assert len(entries) == 4
+        assert entries[1].startswith('[tool] list_directory {"path": "."}')
+        assert entries[2] == "助手：目录已列出"
+        assert len(entries) == 3
 
 
 @pytest.mark.asyncio
@@ -278,11 +277,10 @@ async def test_long_tool_result_stays_collapsed_until_expanded(make_app, tmp_pat
 
         result = app.query_one(Transcript).query_one(Collapsible)
         assert result.collapsed is True
-        assert result.title.startswith("[result] 共 ")
+        assert result.title.startswith('[tool] read_file {"path": "notes.txt"} 共 ')
         assert "｜第 0 行内容" in result.title
         assert _entries(app) == [
             "你：读文件",
-            '[tool] read_file {"path": "notes.txt"}',
             result.title,
             "助手：读完了",
         ]
@@ -290,9 +288,12 @@ async def test_long_tool_result_stays_collapsed_until_expanded(make_app, tmp_pat
         result.collapsed = False
         await pilot.pause()
 
-        body = result.query_one(".tool-result-body", Static).content.plain
-        assert body.splitlines()[0] == "第 0 行内容"
-        assert len(body.splitlines()) >= 100
+        body = result.query_one(".entry-body", Static).content.plain
+        lines = body.splitlines()
+        assert lines[0] == '参数：{"path": "notes.txt"}'
+        assert lines[2] == "结果："
+        assert lines[3] == "第 0 行内容"
+        assert len(lines) >= 100
 
 
 @pytest.mark.asyncio
@@ -423,7 +424,7 @@ async def test_approval_allow_runs_tool(make_app):
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert decisions == [True]
-        assert "[result] 已处理" in _entries(app)
+        assert "[tool] needs_approval {} 已处理" in _entries(app)
 
 
 @pytest.mark.asyncio

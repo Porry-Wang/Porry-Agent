@@ -20,7 +20,7 @@ from porry_agent.command_runner import CommandRequest
 
 EntryWidget = TypeVar("EntryWidget", bound=Widget)
 
-MAX_TOOL_ARGUMENT_PREVIEW = 500
+MAX_TOOL_TITLE_ARGUMENT = 60
 MAX_ENTRY_TITLE = 80
 MAX_ENTRY_BODY = 32_000
 TRUNCATION_MARK = "…（已截断）"
@@ -152,6 +152,10 @@ class Transcript(VerticalScroll):
         self._activity_ticks = 0
         self._activity_started = 0.0
         self._activity_timer: Timer | None = None
+        self._pending_tool: Collapsible | None = None
+        self._pending_tool_body: Static | None = None
+        self._pending_tool_tag = ""
+        self._pending_tool_arguments = ""
 
     def add_user_message(self, text: str) -> None:
         self._add_entry(f"你：{text}", "user")
@@ -291,13 +295,45 @@ class Transcript(VerticalScroll):
         self._activity.update(Text(line))
 
     def add_tool_call(self, name: str, arguments: str) -> None:
-        preview = _truncate_text(arguments, MAX_TOOL_ARGUMENT_PREVIEW)
-        self._add_record(f"[tool] {name} {preview}", "tool")
+        """调用先挂一条收起条目，回执到达时补进同一条：一次调用只占一行。"""
+        preview = _truncate_text(arguments, MAX_TOOL_TITLE_ARGUMENT)
+        tag = f"[tool] {name} {preview}".rstrip()
+        body = Static(
+            Text(_truncate_text(f"参数：{arguments}", MAX_ENTRY_BODY)),
+            classes="tool-body entry-body",
+        )
+        entry = Collapsible(body, title=tag, collapsed=True, classes="entry tool")
+        self._pending_tool = entry
+        self._pending_tool_tag = tag
+        self._pending_tool_arguments = arguments
+        self._pending_tool_body = body
+        self._mount_record(entry)
 
     def add_tool_result(self, content: str) -> None:
-        """工具结果折成一行，展开才渲染完整回执。"""
-        title = _collapsed_title("[result]", content)
-        self._mount_record(self._collapsed_entry(title, content, "tool-result"))
+        """回执补进对应的调用条目；没有待补条目时退化为独立的结果条目。"""
+        entry = self._pending_tool
+        body = self._pending_tool_body
+        tag = self._pending_tool_tag
+        arguments = self._pending_tool_arguments
+        self._pending_tool = None
+        self._pending_tool_body = None
+        self._pending_tool_tag = ""
+        self._pending_tool_arguments = ""
+        if entry is None or body is None:
+            self._mount_record(
+                self._collapsed_entry(
+                    _collapsed_title("[result]", content), content, "tool-result"
+                )
+            )
+            return
+        entry.title = _collapsed_title(tag, content)
+        body.update(
+            Text(
+                _truncate_text(
+                    f"参数：{arguments}\n\n结果：\n{content}", MAX_ENTRY_BODY
+                )
+            )
+        )
 
     def _collapsed_entry(self, title: str, body: str, kind: str) -> Collapsible:
         """收起态条目：只占标题一行，正文留到展开才参与布局。"""
@@ -319,9 +355,6 @@ class Transcript(VerticalScroll):
 
     def _add_entry(self, content: str, entry_kind: str) -> Static:
         return self._mount_entry(Static(Text(content), classes=f"entry {entry_kind}"))
-
-    def _add_record(self, content: str, entry_kind: str) -> Static:
-        return self._mount_record(Static(Text(content), classes=f"entry {entry_kind}"))
 
     def _mount_entry(self, entry: EntryWidget) -> EntryWidget:
         """终结当前阶段的条目：定稿助手条目、摘除活动行，再挂载保证活动行只在末尾。"""
