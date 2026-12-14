@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -54,6 +55,8 @@ EXIT_NOTICE = "已请求退出，正在取消当前操作。"
 CANCEL_NOTICE = "已取消当前轮次。"
 APPROVAL_TIMEOUT_NOTICE = "审批超时，操作已自动拒绝。"
 APPROVAL_OPEN_FAILED_NOTICE = "审批窗口打开失败，操作已拒绝。"
+
+logger = logging.getLogger(__name__)
 
 
 class UiAssistantText(TextualMessage):
@@ -215,6 +218,7 @@ class PorryTui(App[None]):
     def action_cancel_turn(self) -> None:
         if self._state not in {"running", "awaiting_approval"}:
             return
+        logger.info("turn_cancel_requested")
         self._stop.set()
         self._apply_state("cancelling")
         if isinstance(self.screen, ApprovalScreen):
@@ -222,11 +226,13 @@ class PorryTui(App[None]):
 
     def action_request_exit(self) -> None:
         if self._state == "exiting":
+            logger.warning("forced_exit_requested")
             self._finish_exit()
             return
         if self._state == "idle":
             self._finish_exit()
             return
+        logger.info("exit_requested")
         self._stop.set()
         self._apply_state("exiting")
         self._transcript.add_notice(EXIT_NOTICE)
@@ -264,6 +270,7 @@ class PorryTui(App[None]):
         text = original_text.strip()
         if not text:
             return
+        logger.info("turn_started")
         self._stop.clear()
         self._turn_active = True
         self._apply_state("running")
@@ -277,6 +284,7 @@ class PorryTui(App[None]):
             )
             self._agent_thread.start()
         except Exception as exc:
+            logger.exception("turn_thread_start_failed")
             self._turn_active = False
             self._agent_thread = None
             self._composer.set_input_text(original_text)
@@ -298,10 +306,21 @@ class PorryTui(App[None]):
         try:
             runtime = self._runtime
             if runtime is None:
+                logger.error("runtime_missing")
                 self.post_message(UiTurnFailed("运行时尚未装配。"))
                 return
 
             def on_tool_result(call: ToolCall, result: ToolResult) -> None:
+                log = logger.warning if not result.ok else logger.info
+                log(
+                    "tool_finished",
+                    extra={
+                        "tool": call.name,
+                        "ok": result.ok,
+                        "error_type": result.error_type,
+                        "truncated": result.truncated,
+                    },
+                )
                 self.post_message(UiToolResult(result, transcript))
 
             executor = make_executor(
@@ -325,6 +344,7 @@ class PorryTui(App[None]):
                     self.post_message(UiActivity(f"准备 {event.name}", transcript))
 
             self.post_message(UiActivity("请求中", transcript))
+            logger.info("provider_request_started")
             result = run_loop(
                 runtime.provider,
                 text,
@@ -337,10 +357,17 @@ class PorryTui(App[None]):
                 should_stop=self._stop.is_set,
             )
         except ProviderError as exc:
+            logger.exception(
+                "provider_request_failed", extra={"error_type": type(exc).__name__}
+            )
             self.post_message(UiTurnFailed(f"模型请求失败：{exc}"))
         except LoopError as exc:
+            logger.exception(
+                "agent_loop_failed", extra={"error_type": type(exc).__name__}
+            )
             self.post_message(UiTurnFailed(f"主循环错误：{exc}"))
         except Exception as exc:
+            logger.exception("turn_failed", extra={"error_type": type(exc).__name__})
             self.post_message(UiTurnFailed(f"未预期的错误：{exc}"))
         else:
             self.post_message(UiTurnFinished(result))
@@ -356,6 +383,7 @@ class PorryTui(App[None]):
         这是 run_loop 的 execute_tool 回调：run_loop 决定「何时调」，
         本方法负责「调的时候怎么展示」。
         """
+        logger.info("tool_started", extra={"tool": call.name})
         self.post_message(UiToolCall(call.name, call.arguments, transcript))
         self.post_message(UiActivity(f"执行 {call.name}", transcript))
         output = executor(call)
@@ -440,16 +468,24 @@ class PorryTui(App[None]):
                 self._transcript.add_notice(APPROVAL_TIMEOUT_NOTICE)
             self._handle_approval_result(ticket.request_id, approved)
 
+        logger.info("approval_requested", extra={"request_id": ticket.request_id})
         self._apply_state("awaiting_approval")
         try:
             self.push_screen(screen, handle_result)
         except Exception:
+            logger.exception(
+                "approval_open_failed", extra={"request_id": ticket.request_id}
+            )
             self._bridge.resolve(False, request_id=ticket.request_id)
             self._transcript.add_notice(APPROVAL_OPEN_FAILED_NOTICE)
             if self._state != "exiting":
                 self._apply_state("running")
 
     def _handle_approval_result(self, request_id: str, approved: bool | None) -> None:
+        logger.info(
+            "approval_resolved",
+            extra={"request_id": request_id, "approved": approved is True},
+        )
         self._bridge.resolve(approved is True, request_id=request_id)
         if self._state != "exiting":
             self._apply_state("running" if self._turn_active else "idle")
@@ -465,6 +501,10 @@ class PorryTui(App[None]):
         self._apply_state("idle")
 
     def _handle_turn_completion(self, result: LoopResult) -> None:
+        logger.info(
+            "turn_finished",
+            extra={"stop_reason": result.stop_reason, "turns": result.turns},
+        )
         self._turn_active = False
         self._history = result.messages
         self._transcript.end_assistant_message()
@@ -483,6 +523,7 @@ class PorryTui(App[None]):
         if self._exit_started:
             return
         self._exit_started = True
+        logger.info("exit_finished")
         self.exit()
         self.close_resources()
 

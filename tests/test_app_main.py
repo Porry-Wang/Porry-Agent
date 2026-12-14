@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from porryagent_app.__main__ import main
@@ -36,9 +38,35 @@ def test_model_option_reaches_tui(monkeypatch):
     assert calls[0].model == "openlux:qwen3.8-flash"
 
 
+def test_tui_enables_default_file_logging(monkeypatch):
+    calls = _stub_run_tui(monkeypatch)
+    logging_calls: list[tuple[str, dict[str, object]]] = []
+
+    def fake_setup_logging(level: str, **kwargs: object) -> None:
+        logging_calls.append((level, kwargs))
+
+    monkeypatch.setattr("porryagent_app.__main__.setup_logging", fake_setup_logging)
+
+    assert main([]) == 0
+    assert len(calls) == 1
+    assert logging_calls == [
+        (
+            "INFO",
+            {
+                "stream": None,
+                "log_path": Path.home() / ".porryagent" / "logs" / "tui.jsonl",
+            },
+        )
+    ]
+
+
 def test_invalid_env_value_reports_config_error(monkeypatch, capsys):
     calls = _stub_run_tui(monkeypatch)
     monkeypatch.setenv("PORRY_AGENT_MAX_TURNS", "0")
+    monkeypatch.setattr(
+        "porryagent_app.__main__.setup_logging",
+        lambda *args, **kwargs: pytest.fail("无效配置不应初始化日志"),
+    )
 
     assert main([]) == 1
     err = capsys.readouterr().err
