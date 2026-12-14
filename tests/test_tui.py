@@ -602,3 +602,71 @@ async def test_approval_request_denied_immediately_when_ui_closed(make_app):
 
     assert not thread.is_alive()
     assert decisions == [False]
+
+
+@pytest.mark.asyncio
+async def test_activity_line_covers_request_wait(make_app):
+    gate = threading.Event()
+    provider = _ScriptedProvider([Message(role="assistant", content="好的")], gate=gate)
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "在吗")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: any(e.startswith("请求中 · ") for e in _entries(app))
+        )
+
+        gate.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+        assert _entries(app) == ["你：在吗", "助手：好的"]
+
+
+@pytest.mark.asyncio
+async def test_activity_line_shows_tool_phase_while_executing(make_app):
+    released = threading.Event()
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="slow_probe", arguments="{}")],
+            ),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, runtime = make_app(provider)
+
+    def handler(args: dict) -> ToolResult:
+        released.wait(timeout=5)
+        return ToolResult(ok=True, content="已处理")
+
+    runtime.tools["slow_probe"] = ToolSpec(
+        name="slow_probe",
+        description="测试用：阻塞到放行",
+        parameters={"type": "object", "properties": {}},
+        handler=handler,
+    )
+    async with app.run_test() as pilot:
+        _type(app, "跑一下")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot,
+            lambda: any(e.startswith("执行 slow_probe · ") for e in _entries(app)),
+        )
+
+        released.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+        assert _entries(app)[-1] == "助手：完成"
+        assert len(app.query_one(Transcript).query(".activity")) == 0
+
+
+@pytest.mark.asyncio
+async def test_activity_line_cleared_on_turn_failure(make_app):
+    app, _ = make_app(_FailingProvider([]))
+    async with app.run_test() as pilot:
+        _type(app, "在吗")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+        assert any(e.startswith("[错误]") for e in _entries(app))
+        assert len(app.query_one(Transcript).query(".activity")) == 0

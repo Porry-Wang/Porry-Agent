@@ -250,3 +250,57 @@ async def test_approval_screen_allow_button_approves():
         await pilot.pause()
 
     assert app.result is True
+
+@pytest.mark.asyncio
+async def test_activity_line_overwrites_in_place_and_ticks():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.set_activity("请求中")
+        await pilot.pause()
+        assert _entries(transcript)[0].startswith("请求中 · ")
+
+        transcript.set_activity("请求中")
+        await pilot.pause()
+        assert len(transcript.query(".activity")) == 1
+
+        before = _entries(transcript)[0]
+        await pilot.pause(0.3)
+        assert _entries(transcript)[0] != before
+
+
+@pytest.mark.asyncio
+async def test_new_entry_drops_activity_line_and_keeps_it_last():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.set_activity("请求中")
+        await pilot.pause()
+
+        transcript.add_tool_call("read_file", '{"path": "a.py"}')
+        await pilot.pause()
+        assert len(transcript.query(".activity")) == 0
+        assert _entries(transcript) == ['[tool] read_file {"path": "a.py"}']
+
+        transcript.set_activity("执行 read_file")
+        await pilot.pause()
+        assert _entries(transcript)[-1].startswith("执行 read_file · ")
+
+        transcript.append_assistant("你好")
+        await pilot.pause()
+        assert _entries(transcript) == [
+            '[tool] read_file {"path": "a.py"}',
+            "助手：你好",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_clear_activity_releases_widget_and_timer():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.set_activity("请求中")
+        await pilot.pause()
+        assert transcript._activity_timer is not None
+
+        transcript.clear_activity()
+        await pilot.pause()
+        assert len(transcript.query(".activity")) == 0
+        assert transcript._activity_timer is None

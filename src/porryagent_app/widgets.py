@@ -1,7 +1,7 @@
 """终端界面组件：状态区、对话区、输入区与命令审批窗口。"""
 
 from __future__ import annotations
-
+import time
 from pathlib import Path
 
 from rich.text import Text
@@ -10,6 +10,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
+from textual.timer import Timer
 from textual.widgets import Button, Label, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
@@ -61,6 +62,7 @@ class StatusBar(Static):
 class Transcript(VerticalScroll):
     """对话区：按条目追加，内容按纯文本渲染，不解析 Markup。"""
 
+
     DEFAULT_CSS = """
     Transcript {
         height: 1fr;
@@ -69,12 +71,19 @@ class Transcript(VerticalScroll):
     Transcript .entry {
         height: auto;
     }
+    Transcript .activity {
+        color: $text-muted;
+    }
     """
 
     def __init__(self) -> None:
         super().__init__()
         self._assistant: Static | None = None
         self._assistant_text = ""
+        self._activity: Static | None = None
+        self._activity_phase = ""
+        self._activity_started = 0.0
+        self._activity_timer: Timer | None = None
 
     def add_user(self, text: str) -> None:
         self._add(f"你：{text}", "user")
@@ -99,6 +108,34 @@ class Transcript(VerticalScroll):
         self._assistant = None
         self._assistant_text = ""
 
+    def set_activity(self, phase: str) -> None:
+        """显示当前阶段与已持续时长；同阶段重复调用只刷新，不重置计时。"""
+        if phase != self._activity_phase:
+            self._activity_phase = phase
+            self._activity_started = time.monotonic()
+        if self._activity is None:
+            self._activity = Static(Text(""), classes="entry activity")
+            self.mount(self._activity)
+            self._activity_timer = self.set_interval(0.25, self._tick_activity)
+        self._tick_activity()
+        self.scroll_end(animate=False)
+
+    def clear_activity(self) -> None:
+        """摘除活动行并停表；定时器挂在 Transcript 上，移除子组件不会停它。"""
+        if self._activity_timer is not None:
+            self._activity_timer.stop()
+            self._activity_timer = None
+        if self._activity is not None:
+            self._activity.remove()
+            self._activity = None
+        self._activity_phase = ""
+
+    def _tick_activity(self) -> None:
+        if self._activity is None:
+            return
+        elapsed = time.monotonic() - self._activity_started
+        self._activity.update(Text(f"{self._activity_phase} · {elapsed:.1f}s"))
+
     def add_tool_call(self, name: str, arguments: str) -> None:
         preview = _clip(arguments, MAX_TOOL_ARGUMENT_PREVIEW)
         self._add(f"[tool] {name} {preview}", "tool")
@@ -113,7 +150,8 @@ class Transcript(VerticalScroll):
         self._add(f"[提示] {text}", "notice")
 
     def _add(self, content: str, kind: str) -> Static:
-        """挂载新条目前先收尾当前助手条目，否则后续流式片段会接到旧条目上。"""
+        """挂载新条目前收尾助手条目并摘除活动行，保证活动行只出现在末尾。"""
+        self.clear_activity()
         self.end_assistant()
         entry = Static(Text(content), classes=f"entry {kind}")
         self.mount(entry)

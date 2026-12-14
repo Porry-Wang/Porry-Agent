@@ -68,6 +68,13 @@ class UiToolResult(TextualMessage):
         self.content = content
         self.transcript = transcript
 
+class UiActivity(TextualMessage):
+    """工作线程投递的当前阶段，用于对话区活动行。"""
+
+    def __init__(self, phase: str, transcript: Transcript) -> None:
+        super().__init__()
+        self.phase = phase
+        self.transcript = transcript
 
 class UiTurnFinished(TextualMessage):
     """工作线程投递的本轮正常结束。"""
@@ -235,6 +242,7 @@ class PorryTui(App[None]):
         def on_assistant_text(fragment: str) -> None:
             self._on_assistant_text(fragment, transcript)
 
+        self.post_message(UiActivity("请求中", transcript))
         try:
             result = run_loop(
                 runtime.provider,
@@ -261,14 +269,16 @@ class PorryTui(App[None]):
         executor: Callable[[ToolCall], str],
         transcript: Transcript,
     ) -> str:
-        """执行一个工具调用，并在执行前后把调用与结果写入对话区。
+        """执行一个工具调用，并在执行前后把调用、阶段与结果写入对话区。
 
         这是 run_loop 的 execute_tool 回调：run_loop 决定「何时调」，
         本方法负责「调的时候怎么展示」。
         """
         self.post_message(UiToolCall(call.name, call.arguments, transcript))
+        self.post_message(UiActivity(f"执行 {call.name}", transcript))
         output = executor(call)
         self.post_message(UiToolResult(output, transcript))
+        self.post_message(UiActivity("请求中", transcript))
         return output
 
     def _on_assistant_text(self, fragment: str, transcript: Transcript) -> None:
@@ -298,6 +308,11 @@ class PorryTui(App[None]):
         if self._resources_closed:
             return
         message.transcript.add_tool_result(message.content)
+
+    def on_ui_activity(self, message: UiActivity) -> None:
+        if self._resources_closed:
+            return
+        message.transcript.set_activity(message.phase)
 
     def on_ui_turn_finished(self, message: UiTurnFinished) -> None:
         if self._resources_closed:
@@ -329,6 +344,7 @@ class PorryTui(App[None]):
 
     def _turn_failed(self, message: str) -> None:
         self._transcript.end_assistant()
+        self._transcript.clear_activity()
         self._transcript.add_error(message)
         if self._state == "exiting":
             self._finish_exit()
@@ -338,6 +354,7 @@ class PorryTui(App[None]):
     def _turn_finished(self, result: LoopResult) -> None:
         self._history = result.messages
         self._transcript.end_assistant()
+        self._transcript.clear_activity()
         if self._state == "exiting":
             self._finish_exit()
             return
