@@ -34,13 +34,18 @@ class _FlakyNotifier:
         self.notified.set()
 
 
-def _start(bridge: ApprovalBridge, request: CommandRequest = REQUEST):
+def _start(
+    bridge: ApprovalBridge,
+    request: CommandRequest = REQUEST,
+    *,
+    timeout_seconds: float | None = None,
+):
     """在后台线程发起一次审批请求，返回线程与结果容器。"""
     outcome: list[object] = []
 
     def run() -> None:
         try:
-            outcome.append(bridge.request(request))
+            outcome.append(bridge.request(request, timeout_seconds=timeout_seconds))
         except BaseException as exc:  # 测试要看到桥接实际抛了什么
             outcome.append(exc)
 
@@ -139,6 +144,40 @@ def test_stale_resolve_does_not_approve_next_request():
     second.join(5)
 
     assert second_outcome == [False]
+
+
+def test_timed_out_ticket_cannot_affect_next_request():
+    recorder = _Recorder()
+    bridge = ApprovalBridge(on_request=recorder, timeout_seconds=1)
+    first, first_outcome = _start(bridge, timeout_seconds=0.05)
+
+    assert recorder.notified.wait(5)
+    first_ticket = bridge.pending_ticket
+    assert first_ticket is not None
+    first.join(5)
+
+    assert not first.is_alive()
+    assert first_outcome == [False]
+    assert bridge.pending_ticket is None
+    assert bridge.confirm(first_ticket.request_id) is False
+    assert bridge.resolve(True, request_id=first_ticket.request_id) is False
+
+    recorder.notified.clear()
+    second, second_outcome = _start(bridge)
+    assert recorder.notified.wait(5)
+    second_ticket = bridge.pending_ticket
+    assert second_ticket is not None
+    assert second_ticket.request_id != first_ticket.request_id
+    assert bridge.confirm(first_ticket.request_id) is False
+    assert bridge.resolve(True, request_id=first_ticket.request_id) is False
+    second.join(0.1)
+    assert second.is_alive()
+    assert bridge.confirm(second_ticket.request_id) is True
+    assert bridge.resolve(True, request_id=second_ticket.request_id) is True
+    second.join(5)
+
+    assert not second.is_alive()
+    assert second_outcome == [True]
 
 
 def test_notify_failure_does_not_block_and_frees_slot():

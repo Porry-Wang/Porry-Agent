@@ -646,7 +646,9 @@ class PorryTui(App[None]):
             "approval_resolved",
             extra={"request_id": request_id, "approved": approved is True},
         )
-        self._bridge.resolve(approved is True, request_id=request_id)
+        accepted = self._bridge.resolve(approved is True, request_id=request_id)
+        if not accepted:
+            return
         if self._state != "exiting":
             self._apply_state("running" if self._turn_active else "idle")
 

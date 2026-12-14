@@ -25,6 +25,7 @@ from porry_agent.tools import (
 )
 from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS, ApprovalBridge
 from porryagent_app.tui import (
+    APPROVAL_OPEN_FAILED_NOTICE,
     APPROVAL_TIMEOUT_NOTICE,
     CANCEL_NOTICE,
     CLEAR_BUSY_NOTICE,
@@ -1524,6 +1525,103 @@ async def test_approval_timeout_denies_and_returns_idle(make_app):
         assert time.monotonic() - started_at < 2
         assert decisions == [False]
         assert provider.close_count == 0
+
+
+@pytest.mark.asyncio
+async def test_approval_open_failure_denies_and_finishes_turn(make_app, monkeypatch):
+    decisions: list[bool] = []
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
+            ),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.tools["needs_approval"] = _approval_tool(app, decisions)
+    async with app.run_test() as pilot:
+        original_push_screen = app.push_screen
+
+        def fail_approval_screen(screen, *args, **kwargs):
+            if isinstance(screen, ApprovalScreen):
+                raise RuntimeError("界面无法挂载")
+            return original_push_screen(screen, *args, **kwargs)
+
+        monkeypatch.setattr(app, "push_screen", fail_approval_screen)
+        _type(app, "执行命令")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot,
+            lambda: app.state == "idle" and len(provider.requests) == 2,
+        )
+
+        assert decisions == [False]
+        assert f"[提示] {APPROVAL_OPEN_FAILED_NOTICE}" in _entries(app)
+        assert not isinstance(app.screen, ApprovalScreen)
+        assert app._history[-1].content == "完成"
+
+
+@pytest.mark.asyncio
+async def test_stale_approval_callback_keeps_next_request_state(make_app, monkeypatch):
+    decisions: list[bool] = []
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
+            ),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c2", name="needs_approval", arguments="{}")],
+            ),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.tools["needs_approval"] = _approval_tool(app, decisions)
+    async with app.run_test() as pilot:
+        original_push_screen = app.push_screen
+        callbacks = []
+
+        def capture_callback(screen, callback=None, *args, **kwargs):
+            if callback is not None:
+                callbacks.append(callback)
+            return original_push_screen(screen, callback, *args, **kwargs)
+
+        monkeypatch.setattr(app, "push_screen", capture_callback)
+        _type(app, "连续审批")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot,
+            lambda: app.state == "awaiting_approval" and len(callbacks) == 1,
+        )
+
+        await pilot.click("#approval-deny")
+        await _wait_until(
+            pilot,
+            lambda: app.state == "awaiting_approval" and len(callbacks) == 2,
+        )
+        second_ticket = app._bridge.pending_ticket
+        second_screen = app.screen
+        assert second_ticket is not None
+
+        callbacks[0](True)
+        await pilot.pause()
+
+        assert app.state == "awaiting_approval"
+        assert app._bridge.pending_ticket == second_ticket
+        assert app.screen is second_screen
+
+        await pilot.click("#approval-deny")
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+        assert decisions == [False, False]
+        assert app._history[-1].content == "完成"
 
 
 @pytest.mark.asyncio

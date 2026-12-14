@@ -563,3 +563,51 @@ def test_stop_during_tool_with_max_turns_one_returns_cancelled():
     assert [message.tool_call_id for message in tool_messages] == ["c1", "c2"]
     assert tool_messages[0].content == "done:c1"
     assert tool_messages[1].content == CANCELLED_TOOL_RESULT
+
+
+def test_stream_invalid_batch_after_partial_text_executes_no_tools():
+    class InvalidStreamingProvider:
+        def complete(self, messages):
+            raise AssertionError("不应走非流式路径")
+
+        def stream_complete(self, messages, *, on_text, on_progress=None):
+            on_text("已经输出部分")
+            return Message(
+                role="assistant",
+                tool_calls=[ToolCall(id="", name="noop")],
+            )
+
+    fragments = []
+    executed: list[ToolCall] = []
+
+    with pytest.raises(LoopError, match="id 不能为空"):
+        run_loop(
+            InvalidStreamingProvider(),
+            "go",
+            max_turns=3,
+            execute_tool=lambda call: executed.append(call) or "done",
+            on_text=fragments.append,
+        )
+
+    assert fragments == ["已经输出部分"]
+    assert executed == []
+
+
+def test_executor_exception_stops_remaining_tools():
+    provider = TwoToolProvider()
+    executed: list[str] = []
+
+    def execute(call: ToolCall) -> str:
+        executed.append(call.id)
+        raise RuntimeError("工具执行失败")
+
+    with pytest.raises(RuntimeError, match="工具执行失败"):
+        run_loop(
+            provider,
+            "go",
+            max_turns=3,
+            execute_tool=execute,
+        )
+
+    assert executed == ["c1"]
+    assert provider.calls == 1

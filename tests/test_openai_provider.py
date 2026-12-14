@@ -14,6 +14,7 @@ from porry_agent.messages import (
     ToolCallNamed,
 )
 from porry_agent.openai_provider import OpenAIProvider, ProviderError
+from porry_agent.provider import ProviderCancelled
 from porry_agent.tools import ToolResult, ToolSpec
 
 TEXT_REPLY = {"choices": [{"message": {"role": "assistant", "content": "你好"}}]}
@@ -626,3 +627,119 @@ def test_stream_progress_optional_keeps_old_behavior():
     assert fragments == ["好"]
     assert reply.content == "好"
     assert reply.tool_calls == [ToolCall(id="c1", name="read_file", arguments="{}")]
+
+
+def _completion_chunk(content: str) -> ChatCompletionChunk:
+    return ChatCompletionChunk(
+        id="chunk-1",
+        choices=[
+            {
+                "index": 0,
+                "delta": {"content": content},
+                "finish_reason": None,
+            }
+        ],
+        created=0,
+        model="test-model",
+        object="chat.completion.chunk",
+    )
+
+
+def test_stream_cancelled_before_request_does_not_create_stream(monkeypatch):
+    provider = make_provider(lambda request: httpx2.Response(200, json=TEXT_REPLY))
+
+    def create(**kwargs):
+        raise AssertionError("取消后不应创建流")
+
+    monkeypatch.setattr(provider._client.chat.completions, "create", create)
+
+    with pytest.raises(ProviderCancelled) as exc_info:
+        provider.stream_complete(
+            [Message(role="user", content="hi")],
+            on_text=lambda text: None,
+            should_stop=lambda: True,
+        )
+
+    assert exc_info.value.partial_content == ""
+
+
+def test_stream_cancellation_closes_once_and_keeps_partial_content(monkeypatch):
+    provider = make_provider(lambda request: httpx2.Response(200, json=TEXT_REPLY))
+    calls = {"create": 0}
+    stopped = {"value": False}
+
+    class CancellableStream:
+        def __init__(self):
+            self.close_count = 0
+
+        def __iter__(self):
+            yield _completion_chunk("你")
+            yield _completion_chunk("好")
+
+        def close(self):
+            self.close_count += 1
+
+    stream = CancellableStream()
+
+    def create(**kwargs):
+        calls["create"] += 1
+        return stream
+
+    def on_text(text):
+        if text == "你":
+            stopped["value"] = True
+
+    def record_text(text):
+        fragments.append(text)
+        on_text(text)
+
+    monkeypatch.setattr(provider._client.chat.completions, "create", create)
+    fragments = []
+
+    with pytest.raises(ProviderCancelled) as exc_info:
+        provider.stream_complete(
+            [Message(role="user", content="hi")],
+            on_text=record_text,
+            should_stop=lambda: stopped["value"],
+        )
+
+    assert fragments == ["你"]
+    assert exc_info.value.partial_content == "你"
+    assert stream.close_count == 1
+    assert calls["create"] == 1
+
+
+def test_stream_terminal_failure_closes_once_without_retry(monkeypatch):
+    provider = make_provider(lambda request: httpx2.Response(200, json=TEXT_REPLY))
+    request = httpx2.Request("POST", "https://api.deepseek.com/v1/chat/completions")
+    calls = {"create": 0}
+
+    class BrokenStream:
+        def __init__(self):
+            self.close_count = 0
+
+        def __iter__(self):
+            yield _completion_chunk("你")
+            raise APIError("service unavailable", request, body=None)
+
+        def close(self):
+            self.close_count += 1
+
+    stream = BrokenStream()
+
+    def create(**kwargs):
+        calls["create"] += 1
+        return stream
+
+    monkeypatch.setattr(provider._client.chat.completions, "create", create)
+    fragments = []
+
+    with pytest.raises(ProviderError, match="流式回复中断"):
+        provider.stream_complete(
+            [Message(role="user", content="hi")],
+            on_text=fragments.append,
+        )
+
+    assert fragments == ["你"]
+    assert stream.close_count == 1
+    assert calls["create"] == 1
