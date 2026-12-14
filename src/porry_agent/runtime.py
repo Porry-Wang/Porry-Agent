@@ -39,6 +39,21 @@ def make_command_approval(
     return approve
 
 
+def make_write_approval(
+    settings: Settings, confirm_write: CommandApproval | None
+) -> CommandApproval:
+    """按配置生成文件写操作审批回调。"""
+
+    def approve(request: CommandRequest) -> bool:
+        if settings.write_approval == "allow":
+            return True
+        if confirm_write is None:
+            return False
+        return confirm_write(request)
+
+    return approve
+
+
 @dataclass
 class Runtime:
     settings: Settings
@@ -78,6 +93,7 @@ def build_runtime(
     settings: Settings,
     *,
     confirm_command: CommandApproval | None = None,
+    confirm_write: CommandApproval | None = None,
     should_stop: CommandStopSignal | None = None,
 ) -> Runtime:
     """按配置组装运行时；Provider 组装失败时先关闭命令会话再抛错。
@@ -88,6 +104,10 @@ def build_runtime(
     tools = build_default_tools(
         settings.resolved_workspace_root,
         approve_command=make_command_approval(settings, confirm_command),
+        approve_write=make_write_approval(
+            settings,
+            confirm_write if confirm_write is not None else confirm_command,
+        ),
         command_sessions=sessions,
         should_stop=should_stop,
     )

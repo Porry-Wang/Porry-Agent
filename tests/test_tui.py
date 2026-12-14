@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Literal
 
 import pytest
 from textual.containers import VerticalScroll
@@ -29,6 +30,7 @@ from porryagent_app.widgets import (
     Composer,
     StatusBar,
     Transcript,
+    redact_text,
 )
 
 REQUEST = CommandRequest(argv=("git", "status"), cwd=".")
@@ -97,6 +99,7 @@ def make_app(monkeypatch, tmp_path):
         *,
         max_turns: int = 5,
         approval_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+        write_approval: Literal["confirm", "allow"] = "confirm",
     ):
         monkeypatch.setattr(
             "porry_agent.runtime.build_provider", lambda settings, specs: provider
@@ -106,6 +109,7 @@ def make_app(monkeypatch, tmp_path):
             model="mock",
             max_turns=max_turns,
             workspace_root=tmp_path,
+            write_approval=write_approval,
         )
         app = PorryTui(settings, approval_timeout_seconds=approval_timeout_seconds)
         runtime = build_runtime(
@@ -168,6 +172,14 @@ def _approval_tool(
     )
 
 
+def _single_tool_reply(name: str, arguments: str) -> Message:
+    return Message(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="c1", name=name, arguments=arguments)],
+    )
+
+
 def _two_tool_reply() -> Message:
     return Message(
         role="assistant",
@@ -188,6 +200,45 @@ def _start_bridge_request(bridge: ApprovalBridge):
     thread = threading.Thread(target=run)
     thread.start()
     return thread, outcome
+
+
+def test_redact_text_covers_common_secret_shapes():
+    secrets = [
+        "sk-test-123456789",
+        "fake-password",
+        "fake-bearer-token",
+        "fake-cli-token",
+        "fake-url-password",
+        "ghp_" + "a" * 30,
+        "sk_live_" + "b" * 24,
+        "AKIA" + "C" * 16,
+    ]
+    private_key = (
+        "-----BEGIN PRIVATE KEY-----\nfake-key-material\n-----END PRIVATE KEY-----"
+    )
+    text = "\n".join(
+        [
+            f"OPENAI_API_KEY={secrets[0]}",
+            f'password: "{secrets[1]}"',
+            f"Authorization: Bearer {secrets[2]}",
+            f"--token {secrets[3]}",
+            f"https://user:{secrets[4]}@example.com",
+            secrets[5],
+            secrets[6],
+            secrets[7],
+            private_key,
+            "MONKEY=banana",
+        ]
+    )
+
+    redacted = redact_text(text)
+
+    for secret in secrets:
+        assert secret not in redacted
+    assert "fake-key-material" not in redacted
+    assert redacted.count("[已脱敏]") >= 8
+    assert "Authorization: [已脱敏]" in redacted
+    assert "MONKEY=banana" in redacted
 
 
 def test_approval_bridge_times_out_without_ui_confirmation():
@@ -413,6 +464,49 @@ async def test_long_tool_result_stays_collapsed_until_expanded(make_app, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_tool_arguments_and_results_are_redacted(make_app):
+    secret = "sk-test-123456789"
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="leak",
+                        arguments=json.dumps({"api_key": secret}),
+                    )
+                ],
+            ),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.tools["leak"] = ToolSpec(
+        name="leak",
+        description="测试用：返回带令牌的文本",
+        parameters={"type": "object", "properties": {}},
+        handler=lambda args: ToolResult(
+            ok=True, content=f"Authorization: Bearer {secret}"
+        ),
+    )
+    async with app.run_test() as pilot:
+        _type(app, "读取结果")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+
+        entry = app.query_one(Transcript).query_one(Collapsible)
+        body = entry.query_one(".entry-body", Static).content.plain
+        assert secret not in entry.title
+        assert secret not in body
+        assert "[已脱敏]" in entry.title
+        assert "Authorization: [已脱敏]" in body
+
+
+@pytest.mark.asyncio
 async def test_history_accumulates_across_turns(make_app):
     provider = _ScriptedProvider(
         [
@@ -569,6 +663,218 @@ async def test_approval_escape_denies(make_app):
 
 
 @pytest.mark.asyncio
+async def test_write_file_requires_approval_and_redacts_diff(make_app, tmp_path):
+    secret = "sk-test-123456789"
+    content = f"API_KEY={secret}\nhello\n"
+    provider = _ScriptedProvider(
+        [
+            _single_tool_reply(
+                "write_file", json.dumps({"path": "notes.txt", "content": content})
+            ),
+            Message(role="assistant", content="已写入"),
+        ]
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "写入文件")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+
+        screen = app.screen
+        assert isinstance(screen, ApprovalScreen)
+        summary = screen.query_one("#approval-summary", Static).content.plain
+        diff = screen.query_one("#approval-diff", Static).content.plain
+        assert "新建 notes.txt" in summary
+        assert "+API_KEY=[已脱敏]" in diff
+        assert secret not in diff
+        assert not (tmp_path / "notes.txt").exists()
+
+        await pilot.click("#approval-allow")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+
+        assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == content
+        entry = app.query_one(Transcript).query_one(Collapsible)
+        body = entry.query_one(".entry-body", Static).content.plain
+        assert secret not in entry.title
+        assert secret not in body
+
+
+@pytest.mark.asyncio
+async def test_edit_file_requires_approval_and_shows_diff(make_app, tmp_path):
+    target = tmp_path / "notes.txt"
+    target.write_text("hello world\n", encoding="utf-8")
+    provider = _ScriptedProvider(
+        [
+            _single_tool_reply(
+                "edit_file",
+                json.dumps(
+                    {
+                        "path": "notes.txt",
+                        "old_string": "world",
+                        "new_string": "agent",
+                    }
+                ),
+            ),
+            Message(role="assistant", content="已编辑"),
+        ]
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "编辑文件")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+
+        screen = app.screen
+        assert isinstance(screen, ApprovalScreen)
+        diff = screen.query_one("#approval-diff", Static).content.plain
+        assert "-hello world" in diff
+        assert "+hello agent" in diff
+        assert target.read_text(encoding="utf-8") == "hello world\n"
+
+        await pilot.click("#approval-allow")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+
+        assert target.read_text(encoding="utf-8") == "hello agent\n"
+
+
+@pytest.mark.asyncio
+async def test_write_file_denial_keeps_existing_content(make_app, tmp_path):
+    target = tmp_path / "notes.txt"
+    target.write_text("before\n", encoding="utf-8")
+    provider = _ScriptedProvider(
+        [
+            _single_tool_reply(
+                "write_file",
+                json.dumps({"path": "notes.txt", "content": "after\n"}),
+            ),
+            Message(role="assistant", content="未写入"),
+        ]
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "覆盖文件")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+
+        screen = app.screen
+        assert isinstance(screen, ApprovalScreen)
+        assert (
+            "覆盖 notes.txt"
+            in screen.query_one("#approval-summary", Static).content.plain
+        )
+        await pilot.click("#approval-deny")
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+        assert target.read_text(encoding="utf-8") == "before\n"
+        assert any("permission_denied" in entry for entry in _entries(app))
+
+
+@pytest.mark.asyncio
+async def test_long_write_diff_stays_scrollable_and_deny_clickable(make_app, tmp_path):
+    content = "\n".join(f"line {index}" for index in range(600)) + "\n"
+    provider = _ScriptedProvider(
+        [
+            _single_tool_reply(
+                "write_file", json.dumps({"path": "large.txt", "content": content})
+            ),
+            Message(role="assistant", content="未写入"),
+        ]
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "写入长文件")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+
+        screen = app.screen
+        assert isinstance(screen, ApprovalScreen)
+        preview = screen.query_one("#approval-preview", VerticalScroll)
+        assert preview.styles.max_height is not None
+        preview.scroll_end(animate=False)
+        await pilot.pause()
+        assert preview.scroll_y > 0
+        assert await pilot.click("#approval-deny")
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+        assert not (tmp_path / "large.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_write_approval_allow_skips_confirmation(make_app, tmp_path):
+    provider = _ScriptedProvider(
+        [
+            _single_tool_reply(
+                "write_file",
+                json.dumps({"path": "notes.txt", "content": "direct\n"}),
+            ),
+            Message(role="assistant", content="已写入"),
+        ]
+    )
+    app, _ = make_app(provider, write_approval="allow")
+    async with app.run_test() as pilot:
+        _type(app, "自动写入")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+
+        assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "direct\n"
+        assert not isinstance(app.screen, ApprovalScreen)
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_delete_and_add_require_batch_preview(make_app, tmp_path):
+    secret = "sk-test-123456789"
+    old_file = tmp_path / "old.txt"
+    old_file.write_text("delete me\n", encoding="utf-8")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Delete File: old.txt\n"
+        "*** Add File: new.txt\n"
+        f"+API_KEY={secret}\n"
+        "*** End Patch"
+    )
+    provider = _ScriptedProvider(
+        [
+            _single_tool_reply("apply_patch", json.dumps({"patch": patch})),
+            Message(role="assistant", content="已应用"),
+        ]
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "批量修改")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+
+        screen = app.screen
+        assert isinstance(screen, ApprovalScreen)
+        summary = screen.query_one("#approval-summary", Static).content.plain
+        diff = screen.query_one("#approval-diff", Static).content.plain
+        assert "新增 1" in summary
+        assert "删除 1" in summary
+        assert "old.txt" in summary and "new.txt" in summary
+        assert "*** Delete File: old.txt" in diff
+        assert "*** Add File: new.txt" in diff
+        assert secret not in diff
+        assert old_file.exists()
+        assert not (tmp_path / "new.txt").exists()
+
+        await pilot.click("#approval-allow")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+
+        assert not old_file.exists()
+        assert (tmp_path / "new.txt").read_text(encoding="utf-8") == (
+            f"API_KEY={secret}\n"
+        )
+
+
+@pytest.mark.asyncio
 async def test_long_command_approval_is_quoted_scrollable_and_counted_down(make_app):
     long_request = CommandRequest(
         argv=(
@@ -616,6 +922,37 @@ async def test_long_command_approval_is_quoted_scrollable_and_counted_down(make_
         await pilot.click("#approval-deny")
         await _wait_until(pilot, lambda: app.state == "idle")
         assert decisions == [False]
+
+
+@pytest.mark.asyncio
+async def test_command_approval_preview_is_redacted(make_app):
+    secret = "sk-test-123456789"
+    request = CommandRequest(argv=("agent", "--token", secret), cwd=".")
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
+            ),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.tools["needs_approval"] = _approval_tool(app, [], request)
+    async with app.run_test() as pilot:
+        _type(app, "执行带令牌命令")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+
+        screen = app.screen
+        assert isinstance(screen, ApprovalScreen)
+        command = screen.query_one("#approval-command", Static).content.plain
+        assert secret not in command
+        assert "[已脱敏]" in command
+
+        await pilot.click("#approval-deny")
+        await _wait_until(pilot, lambda: app.state == "idle")
 
 
 @pytest.mark.asyncio

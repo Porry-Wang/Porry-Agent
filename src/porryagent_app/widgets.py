@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -22,6 +23,7 @@ from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Label, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
+from porry_agent.tools import WriteApprovalRequest
 from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS
 
 EntryWidget = TypeVar("EntryWidget", bound=Widget)
@@ -39,9 +41,63 @@ ASSISTANT_MAX_CHARS_PER_TICK = 12
 ASSISTANT_CATCHUP_DIVISOR = 8
 
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
+WRITE_WARNING = "文件变更会直接修改工作区；请确认路径、摘要与差异。"
+REDACTED = "[已脱敏]"
+
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?"
+    r"(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+    re.DOTALL,
+)
+_AUTHORIZATION_RE = re.compile(
+    r"(?i)(\bauthorization\b[\"']?\s*[:=]\s*)"
+    r"(?:\"(?:bearer|basic)\s+[^\"]+\"|'(?:bearer|basic)\s+[^']+'"
+    r"|(?:bearer|basic)\s+[^\s,;]+|[^\s,;]+)"
+)
+_SENSITIVE_NAME = (
+    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token"
+    r"|token|secret|client[_-]?secret|password|passwd|pwd)"
+)
+_ENV_NAME = (
+    r"(?:[A-Z][A-Z0-9_]*(?:API[_-]?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD)"
+    r"[A-Z0-9_]*)"
+)
+_ASSIGNMENT_RE = re.compile(
+    rf"(?i)(?P<prefix>(?<![A-Za-z0-9_])[\"']?(?:{_SENSITIVE_NAME}|{_ENV_NAME})"
+    r"[\"']?\s*[:=]\s*)(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_CLI_SECRET_RE = re.compile(
+    rf"(?i)(?P<prefix>(?<!\S)--?(?:{_SENSITIVE_NAME})(?:\s+|=))"
+    r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_URL_CREDENTIALS_RE = re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@")
+_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+)
+_TOKEN_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:sk-[A-Za-z0-9_-]{8,}|sk_live_[A-Za-z0-9]{16,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16})"
+    r"(?![A-Za-z0-9])"
+)
 
 ASCII_WORD_CHARS = frozenset(ascii_letters + digits + "_-")
 LINE_BREAK_TABLE = str.maketrans("\n\r\t\v\f", "     ")
+
+
+def redact_text(text: str) -> str:
+    """遮盖终端展示中的常见密钥、令牌、Authorization 头与敏感环境变量。"""
+    if not text:
+        return text
+    text = _PRIVATE_KEY_RE.sub("[已脱敏私钥]", text)
+    text = _AUTHORIZATION_RE.sub(lambda match: match.group(1) + REDACTED, text)
+    text = _ASSIGNMENT_RE.sub(lambda match: match.group("prefix") + REDACTED, text)
+    text = _CLI_SECRET_RE.sub(lambda match: match.group("prefix") + REDACTED, text)
+    text = _URL_CREDENTIALS_RE.sub(lambda match: match.group(1) + REDACTED + "@", text)
+    text = _JWT_RE.sub(REDACTED, text)
+    return _TOKEN_PREFIX_RE.sub(REDACTED, text)
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -317,6 +373,7 @@ class Transcript(VerticalScroll):
 
     def add_tool_call(self, name: str, arguments: str) -> None:
         """调用先挂一条收起条目，回执到达时补进同一条：一次调用只占一行。"""
+        arguments = redact_text(arguments)
         preview = _truncate_text(arguments, MAX_TOOL_TITLE_ARGUMENT)
         tag = f"[tool] {name} {preview}".rstrip()
         body = Static(
@@ -332,6 +389,7 @@ class Transcript(VerticalScroll):
 
     def add_tool_result(self, content: str) -> None:
         """回执补进对应的调用条目；没有待补条目时退化为独立的结果条目。"""
+        content = redact_text(content)
         entry = self._pending_tool
         body = self._pending_tool_body
         tag = self._pending_tool_tag
@@ -369,10 +427,10 @@ class Transcript(VerticalScroll):
         )
 
     def add_error(self, text: str) -> None:
-        self._add_entry(f"[错误] {text}", "error")
+        self._add_entry(f"[错误] {redact_text(text)}", "error")
 
     def add_notice(self, text: str) -> None:
-        self._add_entry(f"[提示] {text}", "notice")
+        self._add_entry(f"[提示] {redact_text(text)}", "notice")
 
     def _add_entry(self, content: str, entry_kind: str) -> Static:
         return self._mount_entry(Static(Text(content), classes=f"entry {entry_kind}"))
@@ -468,7 +526,7 @@ class Composer(Vertical):
 
 
 class ApprovalScreen(ModalScreen[bool]):
-    """命令审批窗口：默认拒绝，Esc 等同拒绝，超时自动关闭。"""
+    """命令或文件变更审批窗口：默认拒绝，Esc 等同拒绝，超时自动关闭。"""
 
     BINDINGS = [Binding("escape", "deny", "拒绝")]
 
@@ -493,7 +551,9 @@ class ApprovalScreen(ModalScreen[bool]):
         border: solid $background 60%;
         padding: 0 1;
     }
-    ApprovalScreen #approval-command {
+    ApprovalScreen #approval-command,
+    ApprovalScreen #approval-summary,
+    ApprovalScreen #approval-diff {
         height: auto;
         text-wrap: wrap;
     }
@@ -529,18 +589,29 @@ class ApprovalScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="approval-dialog"):
-            yield Label("允许执行该命令？")
-            yield Static(Text(f"工作目录：{self._request.cwd}"))
+            is_write = isinstance(self._request, WriteApprovalRequest)
+            yield Label("允许应用该文件变更？" if is_write else "允许执行该命令？")
+            yield Static(Text(f"工作目录：{redact_text(self._request.cwd)}"))
             with VerticalScroll(id="approval-preview"):
-                yield Static(Text("命令（引用已还原）："))
-                yield Static(
-                    Text(_format_command(self._request.argv)), id="approval-command"
-                )
-                yield Static(
-                    Text(_approval_risk_summary(self._request)), id="approval-risk"
-                )
+                if is_write:
+                    request = self._request
+                    yield Static(Text("变更摘要："))
+                    yield Static(
+                        Text(redact_text(request.summary)), id="approval-summary"
+                    )
+                    yield Static(Text("差异预览："))
+                    yield Static(Text(redact_text(request.diff)), id="approval-diff")
+                else:
+                    yield Static(Text("命令（引用已还原）："))
+                    yield Static(
+                        Text(redact_text(_format_command(self._request.argv))),
+                        id="approval-command",
+                    )
+                    yield Static(
+                        Text(_approval_risk_summary(self._request)), id="approval-risk"
+                    )
             yield Static(Text(""), id="approval-countdown")
-            yield Static(Text(SANDBOX_WARNING))
+            yield Static(Text(WRITE_WARNING if is_write else SANDBOX_WARNING))
             with Horizontal(id="approval-buttons"):
                 yield Button("拒绝", id="approval-deny", variant="error")
                 yield Button("允许", id="approval-allow", variant="success")

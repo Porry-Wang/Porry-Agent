@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import json
 import os
@@ -23,6 +24,7 @@ from porry_agent.command_runner import (
     MAX_COMMAND_YIELD_SECONDS,
     CommandApproval,
     CommandError,
+    CommandRequest,
     CommandResult,
     CommandSessions,
     CommandStopSignal,
@@ -34,10 +36,12 @@ from porry_agent.messages import ToolCall
 from porry_agent.patch import (
     MAX_FILE_BYTES,
     MAX_MATCH_CANDIDATES,
+    FilePatch,
     PatchError,
     apply_patch as apply_workspace_patch,
     atomic_write,
     detect_newline,
+    parse_patch,
 )
 from porry_agent.resource_budget import ResourceBudget, ResourceLimitError
 
@@ -51,6 +55,8 @@ DEFAULT_SEARCH_LIMIT = 50
 MAX_SEARCH_LIMIT = 200
 MAX_SEARCH_LINE_LENGTH = 500
 MAX_TOOL_ERROR_CHARACTERS = 2_000
+MAX_WRITE_DIFF_CHARACTERS = 32_000
+MAX_WRITE_SUMMARY_CHARACTERS = 1_000
 CANCELLED_TOOL_RESULT = "[未执行 cancelled] 收到停止请求，该工具调用未执行。"
 MAX_DIRECTORY_ENTRIES = 10_000
 MAX_SCAN_ENTRIES = 20_000
@@ -99,6 +105,82 @@ class ToolSpec(BaseModel):
     parameters: dict
     handler: Callable[[dict], ToolResult]
     read_only: bool = False
+
+
+@dataclass(frozen=True)
+class WriteApprovalRequest(CommandRequest):
+    """文件写操作审批请求；argv 仅标识工具与目标路径，不参与执行。"""
+
+    summary: str
+    diff: str
+
+
+def _truncate_write_text(text: str, limit: int, label: str) -> str:
+    """限制审批预览长度，避免把超大补丁完整搬进终端。"""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n[已截断] {label}超过 {limit} 字符。"
+
+
+def _render_write_diff(path: str, before: str | None, after: str) -> str:
+    """生成有长度上限的统一差异，空旧内容表示新建文件。"""
+    from_path = "/dev/null" if before is None else path
+    lines = difflib.unified_diff(
+        (before or "").splitlines(),
+        after.splitlines(),
+        fromfile=from_path,
+        tofile=path,
+        lineterm="",
+    )
+    chunks: list[str] = []
+    used = 0
+    truncated = False
+    for line in lines:
+        separator = 1 if chunks else 0
+        cost = separator + len(line)
+        if used + cost > MAX_WRITE_DIFF_CHARACTERS:
+            remaining = MAX_WRITE_DIFF_CHARACTERS - used - separator
+            if remaining > 0:
+                chunks.append(line[:remaining])
+            truncated = True
+            break
+        chunks.append(line)
+        used += cost
+    text = "\n".join(chunks)
+    if truncated:
+        return text + f"\n[已截断] 差异预览超过 {MAX_WRITE_DIFF_CHARACTERS} 字符。"
+    return text
+
+
+def _summarize_write_patch(files: tuple[FilePatch, ...]) -> str:
+    """汇总批量补丁的操作、路径与 hunk 数量。"""
+    labels = {
+        "update": "更新",
+        "add": "新增",
+        "delete": "删除",
+        "move": "移动",
+    }
+    counts = {
+        operation: sum(item.operation == operation for item in files)
+        for operation in labels
+    }
+    operations = "、".join(
+        f"{labels[operation]} {counts[operation]}"
+        for operation in labels
+        if counts[operation]
+    )
+    paths: list[str] = []
+    for item in files:
+        path = item.path
+        if item.operation == "move" and item.move_to is not None:
+            path = f"{path} -> {item.move_to}"
+        paths.append(path)
+    hunk_count = sum(len(item.hunks) for item in files)
+    summary = (
+        f"批量补丁：{len(files)} 个文件（{operations}），{hunk_count} 个 hunk；"
+        + "；".join(paths)
+    )
+    return _truncate_write_text(summary, MAX_WRITE_SUMMARY_CHARACTERS, "变更摘要")
 
 
 def _resolve_in(root: Path, raw: object) -> Path:
@@ -460,13 +542,18 @@ def build_default_tools(
     workspace_root: Path,
     *,
     approve_command: CommandApproval | None = None,
+    approve_write: CommandApproval | None = None,
     command_sessions: CommandSessions | None = None,
     should_stop: CommandStopSignal | None = None,
 ) -> dict[str, ToolSpec]:
-    """构造默认工具集；handler 绑定工作目录，读取版本账本每套独立。"""
+    """构造默认工具集；handler 绑定工作目录，写审批回调缺省时直接执行。"""
     root = workspace_root.resolve()
     read_ledger = ReadLedger()
     sessions = command_sessions or CommandSessions(root)
+
+    def require_write_approval(request: WriteApprovalRequest) -> None:
+        if approve_write is not None and not approve_write(request):
+            raise ToolError("permission_denied", "文件变更未获批准，未执行。")
 
     def read_file(args: dict) -> ToolResult:
         """分页读取文本文件，并把成功读取的路径记入版本账本。"""
@@ -727,7 +814,16 @@ def build_default_tools(
                 f"文件 {path.relative_to(root)} 修改后超过单次编辑上限 "
                 f"{MAX_FILE_BYTES} 字节。",
             )
-        _assert_file_unchanged(path, path.relative_to(root).as_posix(), data)
+        display_path = path.relative_to(root).as_posix()
+        require_write_approval(
+            WriteApprovalRequest(
+                argv=("edit_file", display_path),
+                cwd=".",
+                summary=f"编辑 {display_path}，替换 1 处。",
+                diff=_render_write_diff(display_path, text, updated),
+            )
+        )
+        _assert_file_unchanged(path, display_path, data)
         try:
             atomic_write(path, updated)
         except AtomicWriteError as exc:
@@ -831,6 +927,16 @@ def build_default_tools(
                 f"{path.relative_to(root)} 在 read_file 后已被删除，请重新读取。",
             )
 
+        display_path = path.relative_to(root).as_posix()
+        action = "覆盖" if previous_text is not None else "新建"
+        require_write_approval(
+            WriteApprovalRequest(
+                argv=("write_file", display_path),
+                cwd=".",
+                summary=(f"{action} {display_path}，共 {len(content_bytes)} 字节。"),
+                diff=_render_write_diff(display_path, previous_text, content),
+            )
+        )
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -838,7 +944,6 @@ def build_default_tools(
                 "io_error",
                 f"无法创建父目录 {path.parent.relative_to(root)}：{exc}",
             ) from exc
-        display_path = path.relative_to(root).as_posix()
         if previous_bytes is None:
             _assert_new_target_absent(path, display_path)
         else:
@@ -891,7 +996,6 @@ def build_default_tools(
                 )
             raise ToolError("io_error", "写后校验失败，已回滚原内容。", retryable=True)
         read_ledger.invalidate(path)
-        action = "覆盖" if previous_text is not None else "新建"
         return ToolResult(
             ok=True,
             content=f"已{action} {path.relative_to(root)}，共 {len(content_bytes)} 字节。",
@@ -900,6 +1004,21 @@ def build_default_tools(
     def apply_patch(args: dict) -> ToolResult:
         """应用多文件补丁；失败即停，失效已改动路径并回执部分提交。"""
         patch_text = _required_text(args, "patch")
+        try:
+            files = parse_patch(patch_text)
+        except PatchError:
+            files = None
+        if files is not None:
+            require_write_approval(
+                WriteApprovalRequest(
+                    argv=("apply_patch",),
+                    cwd=".",
+                    summary=_summarize_write_patch(files),
+                    diff=_truncate_write_text(
+                        patch_text, MAX_WRITE_DIFF_CHARACTERS, "差异预览"
+                    ),
+                )
+            )
         try:
             applied = apply_workspace_patch(root, read_ledger, patch_text)
         except PatchError as exc:
@@ -1158,7 +1277,8 @@ def build_default_tools(
         "edit_file": ToolSpec(
             name="edit_file",
             description="把文件中唯一匹配的 old_string 替换为 new_string；"
-            "会修改文件，只能在用户明确要求修改文件时调用",
+            "会修改文件，只能在用户明确要求修改文件时调用；"
+            "执行前按当前权限策略审批",
             parameters={
                 "type": "object",
                 "properties": {
@@ -1178,7 +1298,8 @@ def build_default_tools(
             f"单文件最多 {MAX_FILE_BYTES} 字节；"
             "原子写入并执行写后校验，校验失败时回滚；"
             "已 read_file 的文件会校验读取后的版本；"
-            "会修改文件，只能在用户明确要求修改文件时调用",
+            "会修改文件，只能在用户明确要求修改文件时调用；"
+            "执行前按当前权限策略审批",
             parameters={
                 "type": "object",
                 "properties": {
@@ -1206,7 +1327,8 @@ def build_default_tools(
             "hunk 按顺序唯一匹配；已 read_file 的文件会校验读取后的版本；"
             "整批预检后逐个文件原子写入，失败即停并报告部分提交，不自动回滚；"
             "新旧内容总字节数超过预算时整批拒绝，请拆分补丁；"
-            "会修改文件，只能在用户明确要求修改文件时调用",
+            "会修改文件，只能在用户明确要求修改文件时调用；"
+            "执行前按当前权限策略审批",
             parameters={
                 "type": "object",
                 "properties": {
