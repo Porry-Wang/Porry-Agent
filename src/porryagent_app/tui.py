@@ -16,6 +16,7 @@ from textual.message import Message as TextualMessage
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.config import Settings
+from porry_agent.logging_setup import default_log_path
 from porry_agent.loop import LoopError, LoopResult, run_loop
 from porry_agent.messages import Message, ReasoningDelta, StreamProgress, ToolCall
 from porry_agent.openai_provider import ProviderError
@@ -56,6 +57,7 @@ CANCEL_NOTICE = "已取消当前轮次。"
 FAILED_TURN_NOTICE = "本轮未完成，以上输出不会作为上下文发送给模型。"
 APPROVAL_TIMEOUT_NOTICE = "审批超时，操作已自动拒绝。"
 APPROVAL_OPEN_FAILED_NOTICE = "审批窗口打开失败，操作已拒绝。"
+STREAM_BUFFER_INTERVAL = 0.05
 
 logger = logging.getLogger(__name__)
 
@@ -131,8 +133,94 @@ class UiApprovalRequested(TextualMessage):
         self.ticket = ticket
 
 
+class _StreamEventBuffer:
+    """在工作线程按时间窗口合并流式片段，终态与工具事件前强制冲刷。"""
+
+    def __init__(
+        self,
+        post_message: Callable[[TextualMessage], bool],
+        transcript: Transcript,
+    ) -> None:
+        self._post_message = post_message
+        self._transcript = transcript
+        self._lock = threading.Lock()
+        self._pending: list[tuple[str, str]] = []
+        self._timer: threading.Timer | None = None
+        self._generation = 0
+        self._closed = False
+
+    def append_assistant(self, fragment: str) -> None:
+        self._append("assistant", fragment)
+
+    def append_reasoning(self, fragment: str) -> None:
+        self._append("reasoning", fragment)
+
+    def _append(self, kind: str, fragment: str) -> None:
+        if not fragment:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            self._pending.append((kind, fragment))
+            if self._timer is not None:
+                return
+            self._generation += 1
+            self._timer = threading.Timer(
+                STREAM_BUFFER_INTERVAL,
+                self._expire,
+                args=(self._generation,),
+            )
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _expire(self, generation: int) -> None:
+        with self._lock:
+            if generation != self._generation:
+                return
+            self._flush_locked()
+
+    def flush(self) -> None:
+        with self._lock:
+            self._flush_locked()
+
+    def _flush_locked(self) -> None:
+        self._generation += 1
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        pending = self._pending
+        self._pending = []
+        batches: list[tuple[str, list[str]]] = []
+        for kind, fragment in pending:
+            if batches and batches[-1][0] == kind:
+                batches[-1][1].append(fragment)
+            else:
+                batches.append((kind, [fragment]))
+        for kind, fragments in batches:
+            text = "".join(fragments)
+            if kind == "assistant":
+                self._post_message(UiAssistantText(text, self._transcript))
+            else:
+                self._post_message(UiReasoningDelta(text, self._transcript))
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._flush_locked()
+
+
 class PorryTui(App[None]):
     """单列终端界面：状态区、对话区、输入区与快捷键提示。"""
+
+    DEFAULT_CSS = """
+    PorryTui #shortcuts {
+        height: 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    """
 
     BINDINGS = [
         Binding("ctrl+c", "cancel_turn", "取消本轮", priority=True),
@@ -156,6 +244,7 @@ class PorryTui(App[None]):
         self._state: TuiState = "idle"
         self._history: list[Message] = []
         self._agent_thread: threading.Thread | None = None
+        self._stream_buffer: _StreamEventBuffer | None = None
         self._turn_active = False
         self._exit_started = False
         self._resources_closed = False
@@ -197,7 +286,7 @@ class PorryTui(App[None]):
             vendor=self._settings.vendor,
             workspace=self._settings.resolved_workspace_root,
         )
-        yield Transcript()
+        yield Transcript(archive_path=default_log_path().with_name("transcript.jsonl"))
         yield Composer()
         yield Static(Text(SHORTCUT_HINTS["idle"]), id="shortcuts")
 
@@ -304,14 +393,22 @@ class PorryTui(App[None]):
           _execute_tool_with_transcript_updates / _post_assistant_text 承担；
         - 不在这里做状态迁移，状态迁移由 _handle_turn_completion / _handle_turn_failure 负责。
         """
+        buffer = _StreamEventBuffer(self.post_message, transcript)
+        self._stream_buffer = buffer
+
+        def finish(message: TextualMessage) -> None:
+            buffer.close()
+            self.post_message(message)
+
         try:
             runtime = self._runtime
             if runtime is None:
                 logger.error("runtime_missing")
-                self.post_message(UiTurnFailed("运行时尚未装配。"))
+                finish(UiTurnFailed("运行时尚未装配。"))
                 return
 
             def on_tool_result(call: ToolCall, result: ToolResult) -> None:
+                buffer.flush()
                 log = logger.warning if not result.ok else logger.info
                 log(
                     "tool_finished",
@@ -332,16 +429,17 @@ class PorryTui(App[None]):
 
             def execute_tool_with_transcript_updates(call: ToolCall) -> str:
                 return self._execute_tool_with_transcript_updates(
-                    call, executor, transcript
+                    call, executor, transcript, buffer
                 )
 
             def on_assistant_text(fragment: str) -> None:
-                self._post_assistant_text(fragment, transcript)
+                self._post_assistant_text(fragment, buffer)
 
             def on_progress(event: StreamProgress) -> None:
                 if isinstance(event, ReasoningDelta):
-                    self.post_message(UiReasoningDelta(event.text, transcript))
+                    buffer.append_reasoning(event.text)
                 else:
+                    buffer.flush()
                     self.post_message(UiActivity(f"准备 {event.name}", transcript))
 
             self.post_message(UiActivity("请求中", transcript))
@@ -361,48 +459,61 @@ class PorryTui(App[None]):
             logger.exception(
                 "provider_request_failed", extra={"error_type": type(exc).__name__}
             )
-            self.post_message(UiTurnFailed(f"模型请求失败：{exc}"))
+            finish(UiTurnFailed(f"模型请求失败：{exc}"))
         except LoopError as exc:
             logger.exception(
                 "agent_loop_failed", extra={"error_type": type(exc).__name__}
             )
-            self.post_message(UiTurnFailed(f"主循环错误：{exc}"))
+            finish(UiTurnFailed(f"主循环错误：{exc}"))
         except Exception as exc:
             logger.exception("turn_failed", extra={"error_type": type(exc).__name__})
-            self.post_message(UiTurnFailed(f"未预期的错误：{exc}"))
+            finish(UiTurnFailed(f"未预期的错误：{exc}"))
         else:
-            self.post_message(UiTurnFinished(result))
+            finish(UiTurnFinished(result))
+        finally:
+            buffer.close()
+            if self._stream_buffer is buffer:
+                self._stream_buffer = None
 
     def _execute_tool_with_transcript_updates(
         self,
         call: ToolCall,
         executor: Callable[[ToolCall], str],
         transcript: Transcript,
+        buffer: _StreamEventBuffer,
     ) -> str:
         """执行一个工具调用，并在执行前后把调用、阶段与结果写入对话区。
 
         这是 run_loop 的 execute_tool 回调：run_loop 决定「何时调」，
         本方法负责「调的时候怎么展示」。
         """
+        buffer.flush()
         logger.info("tool_started", extra={"tool": call.name})
         self.post_message(UiToolCall(call.name, call.arguments, transcript))
         self.post_message(UiActivity(f"执行 {call.name}", transcript))
         output = executor(call)
+        buffer.flush()
         self.post_message(UiActivity("请求中", transcript))
         return output
 
-    def _post_assistant_text(self, fragment: str, transcript: Transcript) -> None:
-        """把模型流式片段追加到对话区的助手条目。
+    def _post_assistant_text(
+        self,
+        fragment: str,
+        buffer: _StreamEventBuffer,
+    ) -> None:
+        """把模型流式片段交给工作线程缓冲，按时间窗口合并后上屏。
 
         这是 run_loop 的 on_text 回调：run_loop 决定「何时吐片段」，
         本方法负责「吐出来之后怎么展示」。
         """
-        self.post_message(UiAssistantText(fragment, transcript))
+        buffer.append_assistant(fragment)
 
     def _handle_approval_request(self, request: CommandRequest) -> None:
         ticket = self._bridge.pending_ticket
         if ticket is None or ticket.command != request:
             return
+        if self._stream_buffer is not None:
+            self._stream_buffer.flush()
         if not self.post_message(UiApprovalRequested(ticket)):
             # 界面已收尾，请求无处可去；立刻拒绝，避免工作线程永久等待。
             self._bridge.resolve(False, request_id=ticket.request_id)

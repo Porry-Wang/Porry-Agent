@@ -30,6 +30,9 @@ from porryagent_app.tui import (
     EXIT_NOTICE,
     FAILED_TURN_NOTICE,
     PorryTui,
+    _StreamEventBuffer,
+    UiAssistantText,
+    UiReasoningDelta,
     run_tui,
 )
 from porryagent_app.widgets import (
@@ -110,6 +113,10 @@ def make_app(monkeypatch, tmp_path):
     ):
         monkeypatch.setattr(
             "porry_agent.runtime.build_provider", lambda settings, specs: provider
+        )
+        monkeypatch.setattr(
+            "porryagent_app.tui.default_log_path",
+            lambda: tmp_path / "tui.jsonl",
         )
         settings = Settings(
             _env_file=None,
@@ -377,6 +384,48 @@ def test_approval_bridge_stale_id_cannot_deny_next_request():
     assert second_outcome == [False]
 
 
+def test_stream_buffer_coalesces_high_frequency_fragments(monkeypatch):
+    monkeypatch.setattr("porryagent_app.tui.STREAM_BUFFER_INTERVAL", 0.05)
+    posted = []
+    buffer = _StreamEventBuffer(
+        lambda message: posted.append(message) or True, Transcript()
+    )
+
+    for _ in range(1_000):
+        buffer.append_assistant("x")
+    for _ in range(1_000):
+        buffer.append_reasoning("y")
+    time.sleep(0.1)
+    buffer.close()
+
+    assert len(posted) == 2
+    assert isinstance(posted[0], UiAssistantText)
+    assert isinstance(posted[1], UiReasoningDelta)
+    assert posted[0].fragment == "x" * 1_000
+    assert posted[1].fragment == "y" * 1_000
+
+
+def test_stream_buffer_flush_preserves_content_before_close():
+    posted = []
+    buffer = _StreamEventBuffer(
+        lambda message: posted.append(message) or True, Transcript()
+    )
+    buffer.append_assistant("甲")
+    buffer.append_reasoning("乙")
+    assert posted == []
+
+    buffer.flush()
+    buffer.append_assistant("丙")
+    buffer.close()
+    buffer.close()
+
+    assert [(type(message), message.fragment) for message in posted] == [
+        (UiAssistantText, "甲"),
+        (UiReasoningDelta, "乙"),
+        (UiAssistantText, "丙"),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_startup_shows_model_and_idle_state(make_app):
     app, _ = make_app(_ScriptedProvider([]))
@@ -390,6 +439,25 @@ async def test_startup_shows_model_and_idle_state(make_app):
         assert "Ctrl+J 换行" in app.query_one("#shortcuts").content.plain
         assert "Ctrl+C 取消" in app.query_one("#shortcuts").content.plain
         assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
+
+
+@pytest.mark.asyncio
+async def test_transcript_uses_default_archive_path(make_app, tmp_path):
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test():
+        archive = app.query_one(Transcript)._archive
+        assert archive is not None
+        assert archive.path == tmp_path / "transcript.jsonl"
+
+
+@pytest.mark.asyncio
+async def test_shortcut_hint_stays_on_one_line_when_narrow(make_app):
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test(size=(40, 24)) as pilot:
+        hint = app.query_one("#shortcuts", Static)
+        await pilot.pause()
+        assert hint.region.height == 1
+        assert hint.render_line(0).text.endswith("…")
 
 
 @pytest.mark.asyncio
@@ -527,6 +595,56 @@ async def test_tool_call_and_result_shown_without_empty_assistant_entry(make_app
         assert entries[1].startswith('[tool] list_directory {"path": "."}')
         assert entries[2] == "助手：目录已列出"
         assert len(entries) == 3
+
+
+@pytest.mark.asyncio
+async def test_stream_buffer_flushes_before_tool_boundary(make_app):
+    class BoundaryProvider(_ScriptedProvider):
+        def stream_complete(
+            self,
+            messages,
+            *,
+            on_text,
+            on_progress=None,
+            should_stop=None,
+        ) -> Message:
+            reply = self._next(messages)
+            if reply.tool_calls:
+                on_progress(ReasoningDelta(text="先想"))
+                on_progress(ReasoningDelta(text="一下"))
+                on_text("处理")
+                on_text("中")
+            else:
+                on_text("完成")
+            return reply
+
+    provider = BoundaryProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(id="c1", name="list_directory", arguments='{"path": "."}')
+                ],
+            ),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "处理任务")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+        await _wait_typing_drained(app, pilot)
+
+        entries = _entries(app)
+        assert entries[0] == "你：处理任务"
+        assert entries[1].startswith("[思考] 先想一下")
+        assert entries[2] == "助手：处理中"
+        assert entries[3].startswith('[tool] list_directory {"path": "."}')
+        assert entries[4] == "助手：完成"
 
 
 @pytest.mark.asyncio

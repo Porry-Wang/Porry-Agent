@@ -16,6 +16,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.events import Resize
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.timer import Timer
@@ -25,12 +26,14 @@ from textual.widgets import Button, Collapsible, Label, Static, TextArea
 from porry_agent.command_runner import CommandRequest
 from porry_agent.tools import ToolResult, WriteApprovalRequest
 from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS
+from porryagent_app.transcript_archive import TranscriptArchive, TranscriptRecord
 
 EntryWidget = TypeVar("EntryWidget", bound=Widget)
 
 MAX_TOOL_TITLE_ARGUMENT = 60
 MAX_ENTRY_TITLE = 80
 MAX_ENTRY_BODY = 32_000
+MAX_TRANSCRIPT_ENTRIES = 200
 TRUNCATION_MARK = "…（已截断）"
 MAX_ACTIVITY_DETAIL = 30
 ACTIVITY_DETAIL_TICKS = 3
@@ -210,14 +213,21 @@ class StatusBar(Static):
         self._state = label
         self._refresh_status()
 
+    def on_mount(self) -> None:
+        self._refresh_status()
+
+    def on_resize(self, event: Resize) -> None:
+        self._refresh_status()
+
     def _refresh_status(self) -> None:
-        """状态与模型放最前：窄终端裁掉的是尾部的工作目录，不是当前状态。"""
-        self.update(
-            Text(
-                f"状态：{self._state}｜模型：{self._model}｜"
-                f"默认厂商：{self._vendor}｜工作目录：{self._workspace}"
-            )
-        )
+        """状态与模型始终可见，厂商和工作目录随终端宽度逐级显示。"""
+        parts = [f"状态：{self._state}", f"模型：{self._model}"]
+        width = self.app.size.width if self.is_mounted else self.size.width
+        if width >= 60:
+            parts.append(f"默认厂商：{self._vendor}")
+        if width >= 100:
+            parts.append(f"工作目录：{self._workspace}")
+        self.update(Text("｜".join(parts)))
 
 
 class Transcript(VerticalScroll):
@@ -261,6 +271,12 @@ class Transcript(VerticalScroll):
         height: 1;
         margin-left: 1;
     }
+    Transcript #transcript-archive {
+        height: auto;
+        color: $text-muted;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
     Transcript #transcript-follow {
         dock: bottom;
         align-horizontal: right;
@@ -271,12 +287,20 @@ class Transcript(VerticalScroll):
     }
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, archive_path: Path | None = None) -> None:
         super().__init__()
+        self._archive = TranscriptArchive(archive_path) if archive_path else None
+        self._entries: list[Widget] = []
+        self._archived_count = 0
+        self._archive_failed = False
+        self._archive_notice: Static | None = None
+        self._trim_scheduled = False
         self._follow_output = True
         self._follow_button: Button | None = None
         self._assistant: Static | None = None
-        self._assistant_text = ""
+        self._assistant_fragments: list[str] = []
+        self._assistant_length = 0
+        self._assistant_rendered = Text("助手：")
         self._assistant_pending = ""
         self._assistant_timer: Timer | None = None
         self._assistant_closed = False
@@ -295,10 +319,17 @@ class Transcript(VerticalScroll):
         self._pending_tool_tag = ""
         self._pending_tool_arguments = ""
 
+    @property
+    def _assistant_text(self) -> str:
+        return "".join(self._assistant_fragments)
+
     def compose(self) -> ComposeResult:
+        yield Static("", id="transcript-archive")
         yield Button("回到底部", id="transcript-follow", compact=True, flat=True)
 
     def on_mount(self) -> None:
+        self._archive_notice = self.query_one("#transcript-archive", Static)
+        self._archive_notice.display = False
         self._follow_button = self.query_one("#transcript-follow", Button)
         self._follow_button.display = False
 
@@ -356,7 +387,7 @@ class Transcript(VerticalScroll):
         if self._assistant is None or self._assistant_closed:
             self.begin_assistant_message()
         self._assistant_pending += fragment
-        if not self._assistant_text:
+        if self._assistant_length == 0:
             self._flush_pending_assistant_text()
         self._ensure_assistant_timer()
 
@@ -383,16 +414,19 @@ class Transcript(VerticalScroll):
                 len(self._assistant_pending) // ASSISTANT_CATCHUP_DIVISOR,
             ),
         )
-        self._assistant_text += self._assistant_pending[:take]
+        fragment = self._assistant_pending[:take]
         self._assistant_pending = self._assistant_pending[take:]
-        self._assistant.update(Text(f"助手：{self._assistant_text}"))
+        self._assistant_fragments.append(fragment)
+        self._assistant_length += len(fragment)
+        self._assistant_rendered.append(fragment)
+        self._assistant.update(self._assistant_rendered)
         self._scroll_to_end_if_following()
 
     def end_assistant_message(self) -> None:
         """本轮正文结束：不再接收片段，已积压的内容由节拍继续打完。"""
         if self._assistant is None:
             return
-        if not self._assistant_text and not self._assistant_pending:
+        if self._assistant_length == 0 and not self._assistant_pending:
             self._finish_assistant_message()
             return
         self._assistant_closed = True
@@ -407,16 +441,24 @@ class Transcript(VerticalScroll):
         prefix = "助手（未完成）：" if incomplete else "助手："
         if self._assistant is not None:
             if self._assistant_pending:
-                self._assistant_text += self._assistant_pending
+                fragment = self._assistant_pending
                 self._assistant_pending = ""
-            if self._assistant_text:
-                self._assistant.update(Text(f"{prefix}{self._assistant_text}"))
+                self._assistant_fragments.append(fragment)
+                self._assistant_length += len(fragment)
+                self._assistant_rendered.append(fragment)
+            if self._assistant_length:
                 if incomplete:
+                    self._assistant.update(Text(f"{prefix}{self._assistant_text}"))
                     self._assistant.add_class("incomplete")
+                else:
+                    self._assistant.update(self._assistant_rendered)
             else:
+                self._forget_entry(self._assistant)
                 self._assistant.remove()
         self._assistant = None
-        self._assistant_text = ""
+        self._assistant_fragments = []
+        self._assistant_length = 0
+        self._assistant_rendered = Text("助手：")
         self._assistant_pending = ""
         self._assistant_closed = False
 
@@ -592,7 +634,7 @@ class Transcript(VerticalScroll):
         """终结当前阶段的条目：定稿助手条目、摘除活动行，再挂载保证活动行只在末尾。"""
         self.clear_activity()
         self._finish_assistant_message()
-        self.mount(entry)
+        self._mount_last(entry)
         self._scroll_to_end_if_following()
         return entry
 
@@ -605,10 +647,90 @@ class Transcript(VerticalScroll):
         return entry
 
     def _mount_last(self, entry: EntryWidget) -> None:
-        """挂在对话区末尾，活动行紧跟其后，保证活动行始终是最后一行。"""
+        """挂在对话区末尾并维持可见条目上限，活动行始终保持在最后。"""
         self.mount(entry)
+        self._entries.append(entry)
+        self._trim_entries()
         if self._activity is not None:
             self.move_child(self._activity, after=entry)
+
+    def _forget_entry(self, entry: Widget) -> None:
+        if entry in self._entries:
+            self._entries.remove(entry)
+
+    def _trim_entries(self) -> None:
+        protected = {self._assistant, self._activity, self._pending_tool}
+        records: list[TranscriptRecord] = []
+        while len(self._entries) > MAX_TRANSCRIPT_ENTRIES:
+            oldest = next(
+                (entry for entry in self._entries if entry not in protected),
+                None,
+            )
+            if oldest is None:
+                break
+            if not oldest.is_mounted:
+                self._schedule_trim()
+                break
+            records.append(self._archive_record(oldest))
+            self._forget_entry(oldest)
+            oldest.remove()
+            self._archived_count += 1
+        if records and self._archive is not None:
+            try:
+                self._archive.append(records)
+            except OSError:
+                self._archive_failed = True
+        self._refresh_archive_notice()
+
+    def _schedule_trim(self) -> None:
+        if self._trim_scheduled:
+            return
+        self._trim_scheduled = True
+        self.call_after_refresh(self._trim_mounted_entries)
+
+    def _trim_mounted_entries(self) -> None:
+        self._trim_scheduled = False
+        self._trim_entries()
+
+    def _archive_record(self, entry: Widget) -> TranscriptRecord:
+        kind = next(
+            (
+                name
+                for name in (
+                    "user",
+                    "assistant",
+                    "tool",
+                    "reasoning",
+                    "error",
+                    "notice",
+                )
+                if name in entry.classes
+            ),
+            "entry",
+        )
+        if isinstance(entry, Collapsible):
+            title = entry.title
+            body = _static_text(entry.query_one(".entry-body", Static))
+        else:
+            title = ""
+            body = _static_text(entry)
+        return {
+            "kind": kind,
+            "title": redact_text(title),
+            "body": redact_text(body),
+        }
+
+    def _refresh_archive_notice(self) -> None:
+        if self._archive_notice is None or not self._archived_count:
+            return
+        if self._archive is None:
+            text = f"已移除 {self._archived_count} 条较早记录（未启用归档）"
+        else:
+            text = f"已归档 {self._archived_count} 条较早记录：{self._archive.path}"
+        if self._archive_failed:
+            text += "（归档写入失败）"
+        self._archive_notice.update(Text(text))
+        self._archive_notice.display = True
 
 
 class ComposerInput(TextArea):
@@ -652,6 +774,17 @@ class Composer(Vertical):
             placeholder="输入任务，Enter 发送 / Ctrl+J 换行",
         )
         yield Button("发送", id="composer-send")
+
+    def on_mount(self) -> None:
+        self._update_input_height()
+
+    def on_resize(self, event: Resize) -> None:
+        self._update_input_height()
+
+    def _update_input_height(self) -> None:
+        width = self.app.size.width if self.is_mounted else self.size.width
+        height = 3 if width < 60 else 5
+        self.query_one("#composer-input", TextArea).styles.height = height
 
     @property
     def text(self) -> str:
@@ -778,6 +911,7 @@ class ApprovalScreen(ModalScreen[bool]):
 
     def on_mount(self) -> None:
         self._timer = self.set_interval(0.25, self._refresh_countdown)
+        self._update_dialog_layout()
         self._refresh_countdown()
         if self._finished:
             return
@@ -787,10 +921,22 @@ class ApprovalScreen(ModalScreen[bool]):
                 self.timed_out = True
                 self.call_after_refresh(self._finish, False)
 
+    def on_resize(self, event: Resize) -> None:
+        self._update_dialog_layout()
+
     def on_unmount(self) -> None:
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
+
+    def _update_dialog_layout(self) -> None:
+        dialog = self.query_one("#approval-dialog", Vertical)
+        if self.size.width < 60:
+            dialog.styles.width = "100%"
+            dialog.styles.padding = (1, 0)
+        else:
+            dialog.styles.width = "80%"
+            dialog.styles.padding = (1, 2)
 
     def _refresh_countdown(self) -> None:
         if self._finished:

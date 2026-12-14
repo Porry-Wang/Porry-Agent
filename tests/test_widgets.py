@@ -1,14 +1,19 @@
+import json
+from pathlib import Path
+
 import pytest
 from textual.app import App, ComposeResult
 from textual.widgets import Button, Collapsible, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.tools import ToolResult
+from porryagent_app.transcript_archive import TranscriptArchive
 from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
     MAX_ACTIVITY_DETAIL,
     MAX_ENTRY_BODY,
     MAX_TOOL_TITLE_ARGUMENT,
+    MAX_TRANSCRIPT_ENTRIES,
     REASONING_PHASE,
     SANDBOX_WARNING,
     TRUNCATION_MARK,
@@ -23,13 +28,19 @@ REQUEST = CommandRequest(argv=("git", "status"), cwd=".")
 
 
 class _WidgetsHost(App):
-    def __init__(self, *, workspace: str = "/tmp/ws") -> None:
+    def __init__(
+        self,
+        *,
+        workspace: str = "/tmp/ws",
+        archive_path: Path | None = None,
+    ) -> None:
         super().__init__()
         self._workspace = workspace
+        self._archive_path = archive_path
 
     def compose(self) -> ComposeResult:
         yield StatusBar(model="mock", vendor=None, workspace=self._workspace)
-        yield Transcript()
+        yield Transcript(archive_path=self._archive_path)
         yield Composer()
 
 
@@ -87,7 +98,7 @@ def _plain(widget: Static) -> str:
 
 @pytest.mark.asyncio
 async def test_status_bar_shows_model_vendor_workspace_and_state():
-    async with _WidgetsHost().run_test() as pilot:
+    async with _WidgetsHost().run_test(size=(120, 24)) as pilot:
         bar = pilot.app.query_one(StatusBar)
         text = bar.content.plain
         assert "模型：mock" in text
@@ -102,19 +113,25 @@ async def test_status_bar_shows_model_vendor_workspace_and_state():
 
 @pytest.mark.asyncio
 async def test_status_bar_single_line_when_narrow():
-    """窄终端不折行：单行省略，被裁掉的是末尾工作目录而不是状态与模型。"""
+    """窄终端只保留状态与模型，厂商和工作目录不参与展示。"""
     workspace = "/Users/porry/VibeCoding/AgentDevelop/PorryAgent"
     async with _WidgetsHost(workspace=workspace).run_test(size=(40, 24)) as pilot:
         bar = pilot.app.query_one(StatusBar)
         bar.set_state_label("运行中")
         await pilot.pause()
 
-        rendered = bar.render_line(0).text
+        assert bar.content.plain == "状态：运行中｜模型：mock"
         assert bar.region.height == 1
-        assert rendered.startswith("状态：运行中｜模型：mock｜")
-        assert rendered.endswith("…")
-        assert "工作目录" not in rendered
-        assert f"工作目录：{workspace}" in bar.content.plain
+        assert bar.render_line(0).text.strip() == "状态：运行中｜模型：mock"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [60, 80])
+async def test_status_bar_adds_vendor_at_medium_width(width):
+    async with _WidgetsHost().run_test(size=(width, 24)) as pilot:
+        bar = pilot.app.query_one(StatusBar)
+        assert bar.content.plain == "状态：空闲｜模型：mock｜默认厂商：未设置"
+        assert "工作目录" not in bar.content.plain
 
 
 @pytest.mark.asyncio
@@ -642,6 +659,85 @@ async def test_empty_reasoning_produces_no_entry():
 
 
 @pytest.mark.asyncio
+async def test_transcript_archives_old_entries_and_redacts_secrets(tmp_path):
+    archive_path = tmp_path / "transcript.jsonl"
+    async with _WidgetsHost(archive_path=archive_path).run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        for index in range(MAX_TRANSCRIPT_ENTRIES + 5):
+            suffix = " sk-test-123456789" if index == 0 else ""
+            transcript.add_user_message(f"消息 {index}{suffix}")
+        await pilot.pause()
+
+        assert len(transcript._entries) == MAX_TRANSCRIPT_ENTRIES
+        records = [
+            json.loads(line)
+            for line in archive_path.read_text(encoding="utf-8").splitlines()
+        ]
+        assert [record["body"] for record in records] == [
+            "你：消息 0 [已脱敏]",
+            *[f"你：消息 {index}" for index in range(1, 5)],
+        ]
+        assert "[已脱敏]" in records[0]["body"]
+        assert "sk-test-123456789" not in archive_path.read_text(encoding="utf-8")
+        assert transcript._archived_count == 5
+        assert _entries(transcript)[0] == "你：消息 5"
+        notice = transcript.query_one("#transcript-archive", Static)
+        assert notice.display is True
+        assert "已归档 5 条较早记录" in notice.content.plain
+
+
+@pytest.mark.asyncio
+async def test_transcript_protects_current_assistant_and_pending_tool(tmp_path):
+    archive_path = tmp_path / "transcript.jsonl"
+    async with _WidgetsHost(archive_path=archive_path).run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        for index in range(MAX_TRANSCRIPT_ENTRIES):
+            transcript.add_user_message(f"消息 {index}")
+        await pilot.pause()
+
+        transcript.append_assistant_text("当前回答")
+        assistant = transcript._assistant
+        transcript.add_tool_call("read_file", "{}")
+        for index in range(5):
+            transcript.add_notice(f"新提示 {index}")
+        await pilot.pause()
+
+        assert len(transcript._entries) == MAX_TRANSCRIPT_ENTRIES
+        assert assistant in transcript._entries
+        assert transcript._pending_tool in transcript._entries
+        assert assistant.content.plain == "助手：当前回答"
+        assert _entries(transcript)[-1] == "[提示] 新提示 4"
+
+
+@pytest.mark.asyncio
+async def test_assistant_streaming_reuses_fragments_and_rich_text():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_assistant_text("开头")
+        rendered = transcript._assistant_rendered
+        entry = transcript._assistant
+
+        transcript.append_assistant_text("后续内容")
+        await pilot.pause(0.2)
+
+        assert transcript._assistant_rendered is rendered
+        assert entry.content is rendered
+        assert "".join(transcript._assistant_fragments) == "开头后续内容"
+        assert entry.content.plain == "助手：开头后续内容"
+
+
+def test_transcript_archive_rotates_and_keeps_backups(tmp_path):
+    path = tmp_path / "transcript.jsonl"
+    archive = TranscriptArchive(path, max_bytes=1, backup_count=2)
+    for index in range(3):
+        archive.append([{"kind": "notice", "title": "", "body": str(index)}])
+
+    assert json.loads(path.read_text())["body"] == "2"
+    assert json.loads((tmp_path / "transcript.jsonl.1").read_text())["body"] == "1"
+    assert json.loads((tmp_path / "transcript.jsonl.2").read_text())["body"] == "0"
+
+
+@pytest.mark.asyncio
 async def test_composer_consume_input_text_returns_and_clears():
     async with _WidgetsHost().run_test() as pilot:
         composer = pilot.app.query_one(Composer)
@@ -691,6 +787,27 @@ async def test_composer_set_enabled_disables_input_and_send():
 
         assert composer.query_one("#composer-input", TextArea).disabled is False
         assert composer.query_one("#composer-send", Button).disabled is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("width", "expected_height"), [(40, 3), (60, 5), (120, 5)])
+async def test_composer_height_follows_terminal_width(width, expected_height):
+    async with _WidgetsHost().run_test(size=(width, 24)) as pilot:
+        composer = pilot.app.query_one(Composer)
+        await pilot.pause()
+        assert (
+            composer.query_one("#composer-input", TextArea).styles.height.value
+            == expected_height
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("width", "expected_width"), [(40, 40), (120, 96)])
+async def test_approval_dialog_width_follows_terminal(width, expected_width):
+    async with _ApprovalHost().run_test(size=(width, 24)) as pilot:
+        await pilot.pause()
+        dialog = pilot.app.screen.query_one("#approval-dialog")
+        assert dialog.region.width == expected_width
 
 
 @pytest.mark.asyncio
