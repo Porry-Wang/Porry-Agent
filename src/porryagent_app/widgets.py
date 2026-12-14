@@ -26,6 +26,7 @@ from textual.widgets import Button, Collapsible, Label, Static, TextArea
 from porry_agent.command_runner import CommandRequest
 from porry_agent.tools import ToolResult, WriteApprovalRequest
 from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS
+from porryagent_app.rendering import style_diff, style_markdown
 from porryagent_app.transcript_archive import TranscriptArchive, TranscriptRecord
 
 EntryWidget = TypeVar("EntryWidget", bound=Widget)
@@ -112,6 +113,25 @@ def _entry_text(content: str, entry_kind: str) -> Text:
         if content.startswith(prefix):
             text.stylize("bold", 0, len(prefix))
             break
+    return text
+
+
+def _assistant_text(prefix: str, body: str) -> Text:
+    """定稿助手正文时追加一次有限 Markdown 样式。"""
+    text = _entry_text(f"{prefix}{body}", "assistant")
+    style_markdown(text, start=len(prefix))
+    return text
+
+
+def _tool_body_text(content: str, arguments: str | None = None) -> Text:
+    """工具参数保持纯文本，只对结果部分尝试 diff 高亮。"""
+    if arguments is None:
+        text = Text(content)
+        style_diff(text)
+        return text
+    prefix = f"参数：{arguments}\n\n结果：\n"
+    text = Text(f"{prefix}{content}")
+    style_diff(text, start=len(prefix))
     return text
 
 
@@ -384,6 +404,7 @@ class Transcript(VerticalScroll):
         self._assistant_pending = ""
         self._assistant_timer: Timer | None = None
         self._assistant_closed = False
+        self._assistant_styled = False
         self._reasoning_text = ""
         self._reasoning_tail = ""
         self._activity: Static | None = None
@@ -446,6 +467,7 @@ class Transcript(VerticalScroll):
         self._assistant_rendered = _entry_text("助手：", "assistant")
         self._assistant_pending = ""
         self._assistant_closed = False
+        self._assistant_styled = False
         self._reasoning_text = ""
         self._reasoning_tail = ""
         self._activity = None
@@ -513,6 +535,7 @@ class Transcript(VerticalScroll):
 
     def begin_assistant_message(self) -> None:
         self._assistant = self._add_entry("助手：", "assistant")
+        self._assistant_styled = False
 
     def append_assistant_text(self, fragment: str) -> None:
         """接住流式片段：上一段已定稿或没有条目时另起一条，其余交给节拍出字。"""
@@ -552,6 +575,14 @@ class Transcript(VerticalScroll):
         self._assistant_length += len(fragment)
         self._assistant_rendered.append(fragment)
         self._assistant.update(self._assistant_rendered)
+        if (
+            self._assistant_closed
+            and not self._assistant_pending
+            and not self._assistant_styled
+        ):
+            self._assistant_rendered = _assistant_text("助手：", self._assistant_text)
+            self._assistant.update(self._assistant_rendered)
+            self._assistant_styled = True
         self._scroll_to_end_if_following()
 
     def end_assistant_message(self) -> None:
@@ -586,6 +617,11 @@ class Transcript(VerticalScroll):
                     )
                     self._assistant.add_class("incomplete")
                 else:
+                    if not self._assistant_styled:
+                        self._assistant_rendered = _assistant_text(
+                            "助手：", self._assistant_text
+                        )
+                        self._assistant_styled = True
                     self._assistant.update(self._assistant_rendered)
             else:
                 self._forget_entry(self._assistant)
@@ -596,6 +632,7 @@ class Transcript(VerticalScroll):
         self._assistant_rendered = _entry_text("助手：", "assistant")
         self._assistant_pending = ""
         self._assistant_closed = False
+        self._assistant_styled = False
 
     def append_reasoning(self, fragment: str) -> None:
         """累积思考全文；活动行只显示词边界上的尾窗，全文要等阶段结束才折叠上屏。"""
@@ -676,10 +713,9 @@ class Transcript(VerticalScroll):
         arguments: str | None = None,
         output_path: str | None = None,
     ) -> tuple[Vertical, Static, ToolOutputButton]:
-        text = content
-        if arguments is not None:
-            text = f"参数：{arguments}\n\n结果：\n{content}"
-        body = Static(Text(text), classes="tool-body entry-body")
+        body = Static(
+            _tool_body_text(content, arguments), classes="tool-body entry-body"
+        )
         open_button = ToolOutputButton(output_path or "")
         open_button.display = bool(output_path)
         buttons: list[Button] = [
@@ -747,7 +783,7 @@ class Transcript(VerticalScroll):
         if state_class:
             entry.add_class(state_class)
         entry.title = _collapsed_title(tag, content)
-        body.update(Text(f"参数：{arguments}\n\n结果：\n{content}"))
+        body.update(_tool_body_text(content, arguments))
         if result is not None and result.output_path and open_button is not None:
             open_button.output_path = result.output_path
             open_button.display = True

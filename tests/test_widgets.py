@@ -8,6 +8,7 @@ from textual.widgets import Button, Collapsible, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.tools import ToolResult
+from porryagent_app.rendering import style_markdown
 from porryagent_app.transcript_archive import TranscriptArchive
 from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
@@ -182,6 +183,105 @@ async def test_transcript_keeps_markup_like_text_literal():
         await pilot.pause(0.5)
 
         assert _entries(transcript) == ["助手：[bold]你好[/bold]"]
+
+
+@pytest.mark.asyncio
+async def test_assistant_markdown_waits_until_turn_finishes(monkeypatch):
+    calls: list[tuple[str, int]] = []
+
+    def record_style(text, *, start=0):
+        calls.append((text.plain, start))
+        style_markdown(text, start=start)
+
+    monkeypatch.setattr("porryagent_app.widgets.style_markdown", record_style)
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        source = "# 标题\n`代码`"
+        transcript.begin_assistant_message()
+        transcript.append_assistant_text(source)
+
+        assert calls == []
+        assert _entries(transcript)[0].startswith("助手：")
+
+        transcript.end_assistant_message()
+        await pilot.pause(0.8)
+
+        assert len(calls) == 1
+        assert calls[0][0] == f"助手：{source}"
+        content = transcript.query_one(".assistant", Static).content
+        assert content.plain == f"助手：{source}"
+        assert (
+            content.get_style_at_offset(pilot.app.console, len("助手：")).bold is True
+        )
+        assert (
+            content.get_style_at_offset(pilot.app.console, len("助手：# 标题\n")).bold
+            is True
+        )
+
+
+@pytest.mark.asyncio
+async def test_failed_assistant_does_not_render_markdown(monkeypatch):
+    calls: list[str] = []
+
+    def unexpected_style(text, *, start=0):
+        calls.append(text.plain)
+
+    monkeypatch.setattr("porryagent_app.widgets.style_markdown", unexpected_style)
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_assistant_text("# 半截标题\n`未闭合")
+        transcript.fail_assistant_message()
+        await pilot.pause()
+
+        assert calls == []
+        content = transcript.query_one(".assistant.incomplete", Static).content
+        assert content.plain == "助手（未完成）：# 半截标题\n`未闭合"
+        assert len(content.spans) == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_result_renders_diff_without_changing_text():
+    diff = "@@ -1 +1 @@\n-old\n+new\n context\n"
+    arguments = '{"path": "a.py"}'
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_tool_call("apply_patch", arguments)
+        transcript.add_tool_result(diff)
+        await pilot.pause()
+
+        entry = _tool_result(transcript)
+        entry.collapsed = False
+        await pilot.pause()
+        body = entry.query_one(".entry-body", Static).content
+        prefix = f"参数：{arguments}\n\n结果：\n"
+        assert body.plain == f"{prefix}{diff}"
+        assert (
+            body.get_style_at_offset(
+                pilot.app.console, len(prefix) + len("@@ -1 +1 @@\n")
+            ).color.name
+            == "red"
+        )
+        assert (
+            body.get_style_at_offset(
+                pilot.app.console, len(prefix) + len("@@ -1 +1 @@\n-old\n")
+            ).color.name
+            == "green"
+        )
+
+
+@pytest.mark.asyncio
+async def test_plain_tool_output_is_not_rendered_as_diff():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_tool_result("- 普通文本\n+ 普通文本")
+        await pilot.pause()
+
+        entry = _tool_result(transcript)
+        entry.collapsed = False
+        await pilot.pause()
+        body = entry.query_one(".entry-body", Static).content
+        assert body.plain == "- 普通文本\n+ 普通文本"
+        assert body.spans == []
 
 
 @pytest.mark.asyncio

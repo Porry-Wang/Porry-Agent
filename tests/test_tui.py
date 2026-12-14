@@ -764,6 +764,27 @@ async def test_send_streams_reply_into_single_entry(make_app):
 
 
 @pytest.mark.asyncio
+async def test_markdown_rendering_preserves_model_history_and_plain_text(make_app):
+    markdown = "# 标题\n\n- 第一项\n- 第二项\n\n`代码`"
+    provider = _ScriptedProvider([Message(role="assistant", content=markdown)])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "显示 Markdown")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+        await _wait_typing_drained(app, pilot)
+
+        assert app._history[-1].content == markdown
+        assert provider.requests[0][-1].content == "显示 Markdown"
+        content = app.query_one(".assistant", Static).content
+        assert content.plain == f"助手：{markdown}"
+        assert (
+            content.get_style_at_offset(pilot.app.console, len("助手：")).bold is True
+        )
+        assert any(span.style == "bold" for span in content.spans[1:])
+
+
+@pytest.mark.asyncio
 async def test_ctrl_j_inserts_newline_and_enter_submits(make_app):
     provider = _ScriptedProvider([Message(role="assistant", content="收到")])
     app, _ = make_app(provider)
