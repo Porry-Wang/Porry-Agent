@@ -765,7 +765,7 @@ async def test_send_streams_reply_into_single_entry(make_app):
 
 
 @pytest.mark.asyncio
-async def test_markdown_rendering_preserves_model_history_and_plain_text(make_app):
+async def test_markdown_text_preserves_model_history_and_stays_plain(make_app):
     markdown = "# 标题\n\n- 第一项\n- 第二项\n\n`代码`"
     provider = _ScriptedProvider([Message(role="assistant", content=markdown)])
     app, _ = make_app(provider)
@@ -779,22 +779,12 @@ async def test_markdown_rendering_preserves_model_history_and_plain_text(make_ap
         assert provider.requests[0][-1].content == "显示 Markdown"
         content = app.query_one(".assistant", Static).content
         assert content.plain == f"助手：{markdown}"
-        assert (
-            content.get_style_at_offset(pilot.app.console, len("助手：")).bold is True
-        )
-        assert (
-            content.get_style_at_offset(pilot.app.console, len("助手：")).color.name
-            == "cyan"
-        )
-        list_style = content.get_style_at_offset(
-            pilot.app.console, len("助手：") + markdown.index("- 第一项")
-        )
-        assert list_style.color.name == "bright_blue"
-        inline_code_style = content.get_style_at_offset(
-            pilot.app.console, len("助手：") + markdown.index("`代码`")
-        )
-        assert inline_code_style.color.name == "black"
-        assert inline_code_style.bgcolor.name == "grey70"
+        assert len(content.spans) == 1
+        assert content.get_style_at_offset(pilot.app.console, 0).bold is True
+        body_style = content.get_style_at_offset(pilot.app.console, len("助手："))
+        assert body_style.bold is not True
+        assert body_style.color is None
+        assert body_style.bgcolor is None
 
 
 @pytest.mark.asyncio

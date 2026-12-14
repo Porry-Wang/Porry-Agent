@@ -1,76 +1,11 @@
 from rich.console import Console
 from rich.text import Text
 
-from porryagent_app.rendering import style_diff, style_markdown
+from porryagent_app.rendering import style_diff
 
 
 def _style_at(text: Text, offset: int):
     return text.get_style_at_offset(Console(), offset)
-
-
-def test_markdown_styles_preserve_original_text():
-    source = (
-        "# 标题\n- 列表项\n> 引用\n`code` 和 **重点**\n```python\nprint('ok')\n```\n"
-    )
-    text = Text(source)
-
-    style_markdown(text)
-
-    assert text.plain == source
-    assert _style_at(text, 0).bold is True
-    assert _style_at(text, source.index("- 列表")).bold is True
-    assert _style_at(text, source.index("> 引用")).dim is True
-    assert _style_at(text, source.index("`code`")).bold is True
-    assert _style_at(text, source.index("**重点**")).bold is True
-    assert _style_at(text, source.index("```python")).bold is True
-    assert _style_at(text, source.index("print")).dim is True
-    assert _style_at(text, source.rindex("```")).bold is True
-
-
-def test_markdown_visible_styles_include_colors_and_backgrounds():
-    source = "# 标题\n- 列表项\n> 引用\n`代码` 和 **重点**\n---\n```text\n代码块\n```\n"
-    text = Text(source)
-
-    style_markdown(text)
-
-    heading = _style_at(text, source.index("# 标题"))
-    assert heading.bold is True
-    assert heading.color.name == "cyan"
-    assert _style_at(text, source.index("- 列表")).color.name == "bright_blue"
-    assert _style_at(text, source.index("> 引用")).color.name == "yellow"
-    inline_code = _style_at(text, source.index("`代码`"))
-    assert inline_code.bold is True
-    assert inline_code.color.name == "black"
-    assert inline_code.bgcolor.name == "grey70"
-    assert _style_at(text, source.index("**重点**")).color.name == "bright_white"
-    assert _style_at(text, source.index("---")).color.name == "bright_black"
-    assert _style_at(text, source.index("```text")).color.name == "bright_black"
-    code_block = _style_at(text, source.index("代码块"))
-    assert code_block.color.name == "grey93"
-    assert code_block.bgcolor.name == "grey15"
-    assert text.plain == source
-
-
-def test_markdown_keeps_markup_links_and_html_literal():
-    source = "[bold]原文[/bold] [链接](https://example.com) <tag>\n"
-    text = Text(source)
-
-    style_markdown(text)
-
-    assert text.plain == source
-    assert text.spans == []
-
-
-def test_unclosed_code_fence_is_styled_safely_to_end():
-    source = "开头\n```text\n第一行\n第二行"
-    text = Text(source)
-
-    style_markdown(text)
-
-    assert text.plain == source
-    assert _style_at(text, source.index("```text")).bold is True
-    assert _style_at(text, source.index("第一行")).dim is True
-    assert _style_at(text, source.index("第二行")).dim is True
 
 
 def test_diff_styles_only_when_hunk_header_exists():

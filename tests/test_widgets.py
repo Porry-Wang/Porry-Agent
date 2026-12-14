@@ -8,7 +8,6 @@ from textual.widgets import Button, Collapsible, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.tools import ToolResult
-from porryagent_app.rendering import style_markdown
 from porryagent_app.transcript_archive import TranscriptArchive
 from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
@@ -186,64 +185,36 @@ async def test_transcript_keeps_markup_like_text_literal():
 
 
 @pytest.mark.asyncio
-async def test_assistant_markdown_waits_until_turn_finishes(monkeypatch):
-    calls: list[tuple[str, int]] = []
-
-    def record_style(text, *, start=0):
-        calls.append((text.plain, start))
-        style_markdown(text, start=start)
-
-    monkeypatch.setattr("porryagent_app.widgets.style_markdown", record_style)
+async def test_assistant_markdown_stays_plain_after_turn_finishes():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
-        source = "# 标题\n`代码`"
+        source = "# 标题\n- 列表项\n`代码`"
         transcript.begin_assistant_message()
         transcript.append_assistant_text(source)
 
-        assert calls == []
         assert _entries(transcript)[0].startswith("助手：")
 
         transcript.end_assistant_message()
         await pilot.pause(0.8)
 
-        assert len(calls) == 1
-        assert calls[0][0] == f"助手：{source}"
         content = transcript.query_one(".assistant", Static).content
         assert content.plain == f"助手：{source}"
-        assert (
-            content.get_style_at_offset(pilot.app.console, len("助手：")).bold is True
-        )
-        assert (
-            content.get_style_at_offset(pilot.app.console, len("助手：")).color.name
-            == "cyan"
-        )
-        inline_code = content.get_style_at_offset(
-            pilot.app.console, len("助手：# 标题\n")
-        )
-        assert inline_code.bold is True
-        assert inline_code.color.name == "black"
-        assert inline_code.bgcolor.name == "grey70"
-        assert (
-            content.get_style_at_offset(pilot.app.console, len("助手：# 标题\n")).bold
-            is True
-        )
+        assert len(content.spans) == 1
+        assert content.get_style_at_offset(pilot.app.console, 0).bold is True
+        body_style = content.get_style_at_offset(pilot.app.console, len("助手："))
+        assert body_style.bold is not True
+        assert body_style.color is None
+        assert body_style.bgcolor is None
 
 
 @pytest.mark.asyncio
-async def test_failed_assistant_does_not_render_markdown(monkeypatch):
-    calls: list[str] = []
-
-    def unexpected_style(text, *, start=0):
-        calls.append(text.plain)
-
-    monkeypatch.setattr("porryagent_app.widgets.style_markdown", unexpected_style)
+async def test_failed_assistant_keeps_partial_markdown_literal():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
         transcript.append_assistant_text("# 半截标题\n`未闭合")
         transcript.fail_assistant_message()
         await pilot.pause()
 
-        assert calls == []
         content = transcript.query_one(".assistant.incomplete", Static).content
         assert content.plain == "助手（未完成）：# 半截标题\n`未闭合"
         assert len(content.spans) == 1
