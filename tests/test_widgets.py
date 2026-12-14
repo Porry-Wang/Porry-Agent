@@ -5,9 +5,9 @@ from textual.widgets import Button, Collapsible, Static, TextArea
 from porry_agent.command_runner import CommandRequest
 from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
+    MAX_ENTRY_BODY,
+    MAX_ENTRY_TITLE,
     MAX_TOOL_ARGUMENT_PREVIEW,
-    MAX_TOOL_RESULT_BODY,
-    MAX_TOOL_RESULT_TITLE,
     SANDBOX_WARNING,
     TRUNCATION_MARK,
     ApprovalScreen,
@@ -49,7 +49,7 @@ def _entries(transcript: Transcript) -> list[str]:
             if entry.collapsed:
                 rendered.append(entry.title)
             else:
-                body = entry.query_one(".tool-result-body", Static)
+                body = entry.query_one(".entry-body", Static)
                 rendered.append(f"{entry.title}\n{_plain(body)}")
         else:
             rendered.append(entry.content.plain)
@@ -241,17 +241,17 @@ async def test_transcript_clips_tool_previews():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
         transcript.add_tool_call("apply_patch", "x" * (MAX_TOOL_ARGUMENT_PREVIEW + 100))
-        transcript.add_tool_result("y" * (MAX_TOOL_RESULT_BODY + 100))
+        transcript.add_tool_result("y" * (MAX_ENTRY_BODY + 100))
 
         call_text, result_text = _entries(transcript)
         assert call_text.startswith("[tool] apply_patch ")
         assert call_text.endswith(TRUNCATION_MARK)
         assert len(call_text) < MAX_TOOL_ARGUMENT_PREVIEW + 200
         summary = result_text.removeprefix(
-            f"[result] 共 1 行 {MAX_TOOL_RESULT_BODY + 100} 字｜"
+            f"[result] 共 1 行 {MAX_ENTRY_BODY + 100} 字｜"
         )
         assert summary.endswith(TRUNCATION_MARK)
-        assert len(summary) == MAX_TOOL_RESULT_TITLE + len(TRUNCATION_MARK)
+        assert len(summary) == MAX_ENTRY_TITLE + len(TRUNCATION_MARK)
 
 
 @pytest.mark.asyncio
@@ -296,10 +296,59 @@ async def test_tool_result_empty_output_title_and_expandable():
         await pilot.pause()
 
         result = _tool_result(transcript)
-        assert result.title == "[result] （空结果）"
+        assert result.title == "[result] （空）"
         result.collapsed = False
         await pilot.pause()
-        assert _entries(transcript) == ["[result] （空结果）\n   \n  "]
+        assert _entries(transcript) == ["[result] （空）\n   \n  "]
+
+
+@pytest.mark.asyncio
+async def test_reasoning_full_text_collapses_when_phase_ends():
+    """思考全文不留尾窗：阶段收尾时折成一条，展开能读到拼接后的原文。"""
+    fragments = ["先看目录结构，", "再决定", "改哪个文件。\n最后一行的结论"]
+    full_text = "".join(fragments)
+    tail = "先看目录结构，再决定改哪个文件。 最后一行的结论"
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        for fragment in fragments:
+            transcript.append_reasoning(fragment)
+        assert transcript._reasoning_text == full_text
+
+        await pilot.pause(0.8)
+        assert any(e.endswith(tail) for e in _entries(transcript))
+
+        transcript.add_tool_call("read_file", "{}")
+        await pilot.pause()
+
+        thinking = transcript.query_one(Collapsible)
+        assert thinking.collapsed is True
+        expected_title = (
+            f"[思考] 共 2 行 {len(full_text)} 字｜先看目录结构，再决定改哪个文件。"
+        )
+        assert thinking.title == expected_title
+        assert _entries(transcript) == [
+            thinking.title,
+            "[tool] read_file {}",
+        ]
+
+        thinking.collapsed = False
+        await pilot.pause()
+        assert _entries(transcript) == [
+            f"{thinking.title}\n{full_text}",
+            "[tool] read_file {}",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_empty_reasoning_produces_no_entry():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.set_activity("思考中", "只有阶段没有文本")
+        transcript.clear_activity()
+        await pilot.pause()
+
+        assert list(transcript.query(Collapsible)) == []
+        assert _entries(transcript) == []
 
 
 @pytest.mark.asyncio

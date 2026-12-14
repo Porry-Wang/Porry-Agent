@@ -21,7 +21,6 @@ from porry_agent.runtime import Runtime, build_runtime
 from porry_agent.tools import make_executor
 from porryagent_app.approval import ApprovalBridge
 from porryagent_app.widgets import (
-    MAX_ACTIVITY_DETAIL,
     ApprovalScreen,
     Composer,
     StatusBar,
@@ -82,6 +81,15 @@ class UiActivity(TextualMessage):
         super().__init__()
         self.phase = phase
         self.detail = detail
+        self.transcript = transcript
+
+
+class UiReasoningDelta(TextualMessage):
+    """工作线程投递的思考片段，全文由对话区累积后折叠回看。"""
+
+    def __init__(self, fragment: str, transcript: Transcript) -> None:
+        super().__init__()
+        self.fragment = fragment
         self.transcript = transcript
 
 
@@ -253,15 +261,9 @@ class PorryTui(App[None]):
         def on_assistant_text(fragment: str) -> None:
             self._post_assistant_text(fragment, transcript)
 
-        reasoning_tail = ""
-
         def on_progress(event: StreamProgress) -> None:
-            nonlocal reasoning_tail
             if isinstance(event, ReasoningDelta):
-                reasoning_tail = (reasoning_tail + " ".join(event.text.split()))[
-                    -MAX_ACTIVITY_DETAIL:
-                ]
-                self.post_message(UiActivity("思考中", transcript, reasoning_tail))
+                self.post_message(UiReasoningDelta(event.text, transcript))
             else:
                 self.post_message(UiActivity(f"准备 {event.name}", transcript))
 
@@ -337,6 +339,11 @@ class PorryTui(App[None]):
         if self._resources_closed:
             return
         message.transcript.set_activity(message.phase, message.detail)
+
+    def on_ui_reasoning_delta(self, message: UiReasoningDelta) -> None:
+        if self._resources_closed:
+            return
+        message.transcript.append_reasoning(message.fragment)
 
     def on_ui_turn_finished(self, message: UiTurnFinished) -> None:
         if self._resources_closed:

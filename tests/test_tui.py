@@ -837,3 +837,10 @@ async def test_activity_line_shows_clipped_reasoning_tail(make_app):
         await _wait_until(pilot, lambda: app.state == "idle")
         assert _entries(app)[-1] == "助手：结论"
         assert len(app.query_one(Transcript).query(".activity")) == 0
+
+        thinking = app.query_one(Transcript).query_one(Collapsible)
+        assert thinking.collapsed is True
+        assert (
+            thinking.query_one(".reasoning-body", Static).content.plain
+            == "这段开头会被截掉" + "尾" * 30 + "新"
+        )

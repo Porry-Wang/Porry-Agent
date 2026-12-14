@@ -20,8 +20,8 @@ from porry_agent.command_runner import CommandRequest
 EntryWidget = TypeVar("EntryWidget", bound=Widget)
 
 MAX_TOOL_ARGUMENT_PREVIEW = 500
-MAX_TOOL_RESULT_TITLE = 80
-MAX_TOOL_RESULT_BODY = 32_000
+MAX_ENTRY_TITLE = 80
+MAX_ENTRY_BODY = 32_000
 TRUNCATION_MARK = "…（已截断）"
 MAX_ACTIVITY_DETAIL = 30
 ACTIVITY_DETAIL_TICKS = 3
@@ -37,6 +37,16 @@ def _truncate_text(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
     return text[:max_chars] + TRUNCATION_MARK
+
+
+def _collapsed_title(tag: str, content: str) -> str:
+    """收起态标题：规模在前、首行摘要在后，窄终端裁掉的只会是摘要而不是规模。"""
+    lines = content.splitlines()
+    summary = next((line.strip() for line in lines if line.strip()), "")
+    head = f"{tag} "
+    if summary and (len(lines) > 1 or len(content) > MAX_ENTRY_TITLE):
+        head = f"{head}共 {len(lines)} 行 {len(content)} 字｜"
+    return f"{head}{_truncate_text(summary or '（空）', MAX_ENTRY_TITLE)}"
 
 
 class StatusBar(Static):
@@ -102,6 +112,8 @@ class Transcript(VerticalScroll):
         self._assistant_pending = ""
         self._assistant_timer: Timer | None = None
         self._assistant_closed = False
+        self._reasoning_text = ""
+        self._reasoning_tail = ""
         self._activity: Static | None = None
         self._activity_phase = ""
         self._activity_detail = ""
@@ -177,6 +189,14 @@ class Transcript(VerticalScroll):
         self._assistant_pending = ""
         self._assistant_closed = False
 
+    def append_reasoning(self, fragment: str) -> None:
+        """累积思考全文；活动行只显示尾窗，全文要等阶段结束才折叠上屏。"""
+        self._reasoning_text += fragment
+        self._reasoning_tail = (self._reasoning_tail + " ".join(fragment.split()))[
+            -MAX_ACTIVITY_DETAIL:
+        ]
+        self.set_activity("思考中", self._reasoning_tail)
+
     def set_activity(self, phase: str, detail: str = "") -> None:
         """显示当前阶段与已持续时长；detail 是尾窗文本，由定时器按拍取最新值。"""
         self._activity_detail = detail
@@ -194,7 +214,10 @@ class Transcript(VerticalScroll):
         self.scroll_end(animate=False)
 
     def clear_activity(self) -> None:
-        """摘除活动行并停表；定时器挂在 Transcript 上，移除子组件不会停它。"""
+        """摘除活动行并停表；定时器挂在 Transcript 上，移除子组件不会停它。
+
+        活动行是思考文本唯一的可见处，它消失即代表该阶段文本定稿，顺手把全文折成条目。
+        """
         if self._activity_timer is not None:
             self._activity_timer.stop()
             self._activity_timer = None
@@ -204,6 +227,18 @@ class Transcript(VerticalScroll):
         self._activity_phase = ""
         self._activity_detail = ""
         self._shown_detail = ""
+        self._commit_reasoning()
+
+    def _commit_reasoning(self) -> None:
+        """把累积的思考全文挂成一条收起条目；没有文字就不产生条目。"""
+        text = self._reasoning_text
+        self._reasoning_text = ""
+        self._reasoning_tail = ""
+        if not text.strip():
+            return
+        entry = self._collapsed_entry(_collapsed_title("[思考]", text), text, "reasoning")
+        self.mount(entry)
+        self.scroll_end(animate=False)
 
     def _refresh_activity_line(self) -> None:
         if self._activity is None:
@@ -224,22 +259,21 @@ class Transcript(VerticalScroll):
         self._add_entry(f"[tool] {name} {preview}", "tool")
 
     def add_tool_result(self, content: str) -> None:
-        """工具结果收成一行：标题给规模与首行摘要，展开才渲染完整回执。"""
-        lines = content.splitlines()
-        summary = next((line.strip() for line in lines if line.strip()), "")
-        head = "[result] "
-        if summary and (len(lines) > 1 or len(content) > MAX_TOOL_RESULT_TITLE):
-            head = f"{head}共 {len(lines)} 行 {len(content)} 字｜"
-        entry = Collapsible(
+        """工具结果折成一行，展开才渲染完整回执。"""
+        title = _collapsed_title("[result]", content)
+        self._mount_entry(self._collapsed_entry(title, content, "tool-result"))
+
+    def _collapsed_entry(self, title: str, body: str, kind: str) -> Collapsible:
+        """收起态条目：只占标题一行，正文留到展开才参与布局。"""
+        return Collapsible(
             Static(
-                Text(_truncate_text(content, MAX_TOOL_RESULT_BODY)),
-                classes="tool-result-body",
+                Text(_truncate_text(body, MAX_ENTRY_BODY)),
+                classes=f"{kind}-body entry-body",
             ),
-            title=f"{head}{_truncate_text(summary or '（空结果）', MAX_TOOL_RESULT_TITLE)}",
+            title=title,
             collapsed=True,
-            classes="entry tool",
+            classes=f"entry {kind}",
         )
-        self._mount_entry(entry)
 
     def add_error(self, text: str) -> None:
         self._add_entry(f"[错误] {text}", "error")
