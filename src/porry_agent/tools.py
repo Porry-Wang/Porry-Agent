@@ -25,6 +25,7 @@ from porry_agent.command_runner import (
     CommandError,
     CommandResult,
     CommandSessions,
+    CommandStopSignal,
     render_command_result,
     run_workspace_command,
 )
@@ -50,6 +51,7 @@ DEFAULT_SEARCH_LIMIT = 50
 MAX_SEARCH_LIMIT = 200
 MAX_SEARCH_LINE_LENGTH = 500
 MAX_TOOL_ERROR_CHARACTERS = 2_000
+CANCELLED_TOOL_RESULT = "[未执行 cancelled] 收到停止请求，该工具调用未执行。"
 MAX_DIRECTORY_ENTRIES = 10_000
 MAX_SCAN_ENTRIES = 20_000
 MAX_FIND_MATCHES = 10_000
@@ -459,6 +461,7 @@ def build_default_tools(
     *,
     approve_command: CommandApproval | None = None,
     command_sessions: CommandSessions | None = None,
+    should_stop: CommandStopSignal | None = None,
 ) -> dict[str, ToolSpec]:
     """构造默认工具集；handler 绑定工作目录，读取版本账本每套独立。"""
     root = workspace_root.resolve()
@@ -981,6 +984,7 @@ def build_default_tools(
                 approve=approve_command,
                 background=args.get("background", False),
                 sessions=sessions,
+                should_stop=should_stop,
             )
         except CommandError as exc:
             raise ToolError(exc.error_type, str(exc)) from exc
@@ -995,6 +999,7 @@ def build_default_tools(
                 yield_time_seconds=args.get(
                     "yield_time_seconds", DEFAULT_COMMAND_YIELD_SECONDS
                 ),
+                should_stop=should_stop,
             )
         except CommandError as exc:
             raise ToolError(exc.error_type, str(exc)) from exc
@@ -1312,11 +1317,15 @@ def build_default_tools(
     }
 
 
-def make_executor(tools: dict[str, ToolSpec]) -> Callable[[ToolCall], str]:
+def make_executor(
+    tools: dict[str, ToolSpec], *, should_stop: CommandStopSignal | None = None
+) -> Callable[[ToolCall], str]:
     """把工具集包装成主循环的执行回调：查工具、解析参数、执行，失败一律转成错误文本。"""
 
     def execute(call: ToolCall) -> str:
         """执行单个工具调用，任何失败都转成错误文本，不向主循环抛异常。"""
+        if should_stop is not None and should_stop():
+            return CANCELLED_TOOL_RESULT
         spec = tools.get(call.name)
         if spec is None:
             return f"[工具错误 unknown_tool] 未知工具：{call.name}"

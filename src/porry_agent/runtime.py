@@ -8,6 +8,7 @@ from porry_agent.command_runner import (
     CommandApproval,
     CommandRequest,
     CommandSessions,
+    CommandStopSignal,
 )
 from porry_agent.config import Settings
 from porry_agent.provider import MockProvider, Provider, build_provider
@@ -74,7 +75,10 @@ class Runtime:
 
 
 def build_runtime(
-    settings: Settings, *, confirm_command: CommandApproval | None = None
+    settings: Settings,
+    *,
+    confirm_command: CommandApproval | None = None,
+    should_stop: CommandStopSignal | None = None,
 ) -> Runtime:
     """按配置组装运行时；Provider 组装失败时先关闭命令会话再抛错。
 
@@ -85,6 +89,7 @@ def build_runtime(
         settings.resolved_workspace_root,
         approve_command=make_command_approval(settings, confirm_command),
         command_sessions=sessions,
+        should_stop=should_stop,
     )
     try:
         provider = build_provider(settings, tools)

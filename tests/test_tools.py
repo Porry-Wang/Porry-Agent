@@ -11,6 +11,7 @@ import porry_agent.tools as tools_module
 from porry_agent.command_runner import CommandResult, CommandSessions
 from porry_agent.messages import ToolCall
 from porry_agent.tools import (
+    CANCELLED_TOOL_RESULT,
     ToolError,
     ToolSpec,
     build_default_tools,
@@ -1515,6 +1516,99 @@ def test_run_command_executes_argv(command_executor):
     assert "status=completed exit_code=0" in out
     assert "hello" in out
     assert "output_path=.porry_agent/commands/" in out
+
+
+def test_make_executor_skips_tool_when_stop_requested():
+    calls = []
+
+    def handler(args):
+        calls.append(args)
+        return tools_module.ToolResult(ok=True, content="done")
+
+    spec = ToolSpec(
+        name="noop",
+        description="noop",
+        parameters={"type": "object"},
+        handler=handler,
+    )
+    executor = make_executor({"noop": spec}, should_stop=lambda: True)
+
+    out = executor(ToolCall(id="t1", name="noop", arguments="{}"))
+
+    assert out == CANCELLED_TOOL_RESULT
+    assert calls == []
+
+
+def test_run_command_cancellation_returns_stopped(workspace):
+    marker = workspace / "started"
+    stop = marker.exists
+    executor = make_executor(
+        build_default_tools(
+            workspace,
+            approve_command=lambda request: True,
+            should_stop=stop,
+        )
+    )
+
+    out = call(
+        executor,
+        "run_command",
+        command=[
+            sys.executable,
+            "-u",
+            "-c",
+            "import time; from pathlib import Path; "
+            f"print('started', flush=True); Path({str(marker)!r}).write_text('x'); "
+            "time.sleep(30)",
+        ],
+    )
+
+    assert "status=stopped" in out
+    assert "started" in out
+    assert "[工具错误" not in out
+
+
+def test_write_stdin_cancellation_returns_stopped(workspace, command_sessions):
+    marker = workspace / "ready"
+    stop = {"armed": False}
+
+    def should_stop():
+        return stop["armed"] and marker.exists()
+
+    executor = make_executor(
+        build_default_tools(
+            workspace,
+            approve_command=lambda request: True,
+            command_sessions=command_sessions,
+            should_stop=should_stop,
+        )
+    )
+    started = call(
+        executor,
+        "run_command",
+        command=[
+            sys.executable,
+            "-u",
+            "-c",
+            "import time; from pathlib import Path; "
+            f"print('ready', flush=True); Path({str(marker)!r}).write_text('x'); "
+            "time.sleep(30)",
+        ],
+        background=True,
+    )
+    session_id = started.split("session_id=", 1)[1].split()[0]
+    stop["armed"] = True
+
+    out = call(
+        executor,
+        "write_stdin",
+        session_id=session_id,
+        yield_time_seconds=30,
+    )
+
+    assert "status=stopped" in out
+    assert "ready" in out
+    assert "[工具错误" not in out
 
 
 def test_background_command_accepts_stdin_and_polls(command_executor):

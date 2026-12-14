@@ -8,6 +8,7 @@ import pytest
 from porry_agent import command_runner
 from porry_agent.command_runner import (
     MAX_COMMAND_INPUT_BYTES,
+    TERMINATION_GRACE_SECONDS,
     CommandError,
     CommandSessions,
     run_workspace_command,
@@ -156,6 +157,104 @@ def test_background_stop_is_idempotent(sessions):
     assert repeated.stop_reason == "stopped"
     assert process.poll() is not None
     assert process.stdin is not None and process.stdin.closed
+
+
+def test_foreground_cancellation_stops_process_and_keeps_output(tmp_path):
+    marker = tmp_path / "started"
+    command = [
+        sys.executable,
+        "-u",
+        "-c",
+        "import time; from pathlib import Path; "
+        f"print('started', flush=True); Path({str(marker)!r}).write_text('x'); "
+        "time.sleep(30)",
+    ]
+    started_at = time.monotonic()
+
+    result = run_workspace_command(
+        tmp_path,
+        command=command,
+        approve=lambda request: True,
+        should_stop=marker.exists,
+    )
+
+    elapsed = time.monotonic() - started_at
+    assert result.stop_reason == "stopped"
+    assert result.exit_code is not None
+    assert "started" in result.preview
+    assert elapsed < 3
+
+
+def test_write_stdin_cancellation_interrupts_wait_and_stops_session(sessions):
+    started = start_sleep(sessions)
+    assert started.session_id is not None
+    process = sessions._sessions[started.session_id].process
+    stop_at = time.monotonic() + 0.1
+    started_at = time.monotonic()
+
+    result = sessions.write_stdin(
+        session_id=started.session_id,
+        yield_time_seconds=30,
+        should_stop=lambda: time.monotonic() >= stop_at,
+    )
+
+    assert result.stop_reason == "stopped"
+    assert process.poll() is not None
+    assert time.monotonic() - started_at < 3
+
+
+def test_write_stdin_cancellation_skips_pending_input(sessions):
+    started = sessions.start_session(
+        command=[
+            sys.executable,
+            "-u",
+            "-c",
+            "import sys; print('echo=' + sys.stdin.readline().strip(), flush=True)",
+        ],
+        approve=lambda request: True,
+    )
+    assert started.session_id is not None
+
+    result = sessions.write_stdin(
+        session_id=started.session_id,
+        chars="must-not-be-written\n",
+        should_stop=lambda: True,
+    )
+
+    assert result.stop_reason == "stopped"
+    assert "must-not-be-written" not in result.preview
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGTERM 忽略行为仅适用于 POSIX")
+def test_close_shares_termination_budget_across_sessions(tmp_path):
+    manager = CommandSessions(tmp_path)
+    try:
+        command = [
+            sys.executable,
+            "-u",
+            "-c",
+            "import signal, time; from pathlib import Path; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"Path({str(tmp_path / 'ready')!r}).write_text('x'); time.sleep(30)",
+        ]
+        started = [
+            manager.start_session(command=command, approve=lambda request: True)
+            for _ in range(2)
+        ]
+        ready = tmp_path / "ready"
+        deadline = time.monotonic() + 3
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists()
+        processes = [manager._sessions[item.session_id].process for item in started]
+        started_at = time.monotonic()
+
+        manager.close()
+
+        assert time.monotonic() - started_at < TERMINATION_GRACE_SECONDS + 1.5
+        assert all(process.poll() is not None for process in processes)
+    finally:
+        manager.close()
 
 
 def test_background_timeout_returns_partial_output(sessions):
