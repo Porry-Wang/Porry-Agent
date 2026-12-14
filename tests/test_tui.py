@@ -5,18 +5,24 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Literal
 
 import pytest
 from textual.containers import VerticalScroll
 from textual.widgets import Collapsible, Static, TextArea
 
-from porry_agent.command_runner import CommandRequest
+from porry_agent.command_runner import CommandRequest, CommandSessions
 from porry_agent.config import Settings
 from porry_agent.messages import Message, ReasoningDelta, ToolCall, ToolCallNamed
 from porry_agent.openai_provider import ProviderError
 from porry_agent.runtime import build_runtime
-from porry_agent.tools import ToolResult, ToolSpec
+from porry_agent.tools import (
+    ToolResult,
+    ToolSpec,
+    build_default_tools,
+    make_executor,
+)
 from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS, ApprovalBridge
 from porryagent_app.tui import (
     APPROVAL_TIMEOUT_NOTICE,
@@ -178,6 +184,64 @@ def _single_tool_reply(name: str, arguments: str) -> Message:
         content="",
         tool_calls=[ToolCall(id="c1", name=name, arguments=arguments)],
     )
+
+
+def test_executor_reports_full_structured_result_before_text_truncation():
+    full_content = "错误详情" * 1_000
+    result = ToolResult(
+        ok=False,
+        content=full_content,
+        error_type="io_error",
+        retryable=True,
+        output_path="/tmp/command-output.txt",
+    )
+    spec = ToolSpec(
+        name="boom",
+        description="测试用：返回结构化错误",
+        parameters={"type": "object", "properties": {}},
+        handler=lambda args: result,
+    )
+    seen: list[tuple[ToolCall, ToolResult]] = []
+    call = ToolCall(id="c1", name="boom", arguments="{}")
+
+    output = make_executor(
+        {"boom": spec}, on_result=lambda current, item: seen.append((current, item))
+    )(call)
+
+    assert seen == [(call, result)]
+    assert output.startswith("[工具错误 io_error]")
+    assert len(output) < len(full_content)
+
+
+def test_command_executor_reports_output_artifact(tmp_path):
+    sessions = CommandSessions(tmp_path)
+    try:
+        tools = build_default_tools(
+            tmp_path,
+            approve_command=lambda request: True,
+            command_sessions=sessions,
+        )
+        seen: list[ToolResult] = []
+        call = ToolCall(
+            id="c1",
+            name="run_command",
+            arguments=json.dumps(
+                {"command": [sys.executable, "-c", "print('x' * 100000)"]}
+            ),
+        )
+
+        output = make_executor(
+            tools, on_result=lambda current, result: seen.append(result)
+        )(call)
+    finally:
+        sessions.close()
+
+    result = seen[0]
+    assert result.ok is True
+    assert result.truncated is True
+    assert result.output_path is not None
+    assert Path(result.output_path).is_file()
+    assert len(output) < 100_000
 
 
 def _two_tool_reply() -> Message:
@@ -493,7 +557,9 @@ async def test_long_tool_result_stays_collapsed_until_expanded(make_app, tmp_pat
 
         result = app.query_one(Transcript).query_one(Collapsible)
         assert result.collapsed is True
-        assert result.title.startswith('[tool] read_file {"path": "notes.txt"} 共 ')
+        assert result.title.startswith(
+            '[tool] read_file {"path": "notes.txt"} [成功] 共 '
+        )
         assert "｜第 0 行内容" in result.title
         assert _entries(app) == [
             "你：读文件",
@@ -683,7 +749,7 @@ async def test_approval_allow_runs_tool(make_app):
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert decisions == [True]
-        assert "[tool] needs_approval {} 已处理" in _entries(app)
+        assert "[tool] needs_approval {} [成功] 已处理" in _entries(app)
 
 
 @pytest.mark.asyncio

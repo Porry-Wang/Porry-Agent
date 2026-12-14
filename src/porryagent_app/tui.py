@@ -19,7 +19,7 @@ from porry_agent.loop import LoopError, LoopResult, run_loop
 from porry_agent.messages import Message, ReasoningDelta, StreamProgress, ToolCall
 from porry_agent.openai_provider import ProviderError
 from porry_agent.runtime import Runtime, build_runtime
-from porry_agent.tools import make_executor
+from porry_agent.tools import ToolResult, make_executor
 from porryagent_app.approval import (
     DEFAULT_APPROVAL_TIMEOUT_SECONDS,
     ApprovalBridge,
@@ -76,11 +76,11 @@ class UiToolCall(TextualMessage):
 
 
 class UiToolResult(TextualMessage):
-    """工作线程投递的工具结果。"""
+    """工作线程投递的结构化工具结果。"""
 
-    def __init__(self, content: str, transcript: Transcript) -> None:
+    def __init__(self, result: ToolResult, transcript: Transcript) -> None:
         super().__init__()
-        self.content = content
+        self.result = result
         self.transcript = transcript
 
 
@@ -300,7 +300,15 @@ class PorryTui(App[None]):
             if runtime is None:
                 self.post_message(UiTurnFailed("运行时尚未装配。"))
                 return
-            executor = make_executor(runtime.tools, should_stop=self._stop.is_set)
+
+            def on_tool_result(call: ToolCall, result: ToolResult) -> None:
+                self.post_message(UiToolResult(result, transcript))
+
+            executor = make_executor(
+                runtime.tools,
+                should_stop=self._stop.is_set,
+                on_result=on_tool_result,
+            )
 
             def execute_tool_with_transcript_updates(call: ToolCall) -> str:
                 return self._execute_tool_with_transcript_updates(
@@ -351,7 +359,6 @@ class PorryTui(App[None]):
         self.post_message(UiToolCall(call.name, call.arguments, transcript))
         self.post_message(UiActivity(f"执行 {call.name}", transcript))
         output = executor(call)
-        self.post_message(UiToolResult(output, transcript))
         self.post_message(UiActivity("请求中", transcript))
         return output
 
@@ -384,7 +391,9 @@ class PorryTui(App[None]):
     def on_ui_tool_result(self, message: UiToolResult) -> None:
         if self._resources_closed:
             return
-        message.transcript.add_tool_result(message.content)
+        message.transcript.add_tool_result(
+            message.result.content, result=message.result
+        )
 
     def on_ui_activity(self, message: UiActivity) -> None:
         if self._resources_closed:

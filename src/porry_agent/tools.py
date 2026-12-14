@@ -72,12 +72,14 @@ EXCLUDED_DIRECTORY_NAMES = frozenset(
 
 
 class ToolResult(BaseModel):
-    """工具执行的统一回执。"""
+    """工具执行的统一回执；展示层可据此读取状态与完整输出位置。"""
 
     ok: bool
     content: str
     error_type: str | None = None
     retryable: bool = False
+    truncated: bool = False
+    output_path: str | None = None
 
 
 class ToolError(Exception):
@@ -1084,11 +1086,20 @@ def build_default_tools(
 
     def render_command_tool_result(result: CommandResult) -> ToolResult:
         content = render_command_result(result, root)
+        tool_result = ToolResult(
+            ok=True,
+            content=content,
+            truncated=result.output_bytes > len(result.preview.encode("utf-8")),
+            output_path=str(result.output_path),
+        )
         if result.stop_reason == "timeout":
-            return ToolResult(ok=False, content=content, error_type="command_timeout")
-        if result.stop_reason == "output_limit":
-            return ToolResult(ok=False, content=content, error_type="output_limit")
-        return ToolResult(ok=True, content=content)
+            tool_result.ok = False
+            tool_result.error_type = "command_timeout"
+        elif result.stop_reason == "output_limit":
+            tool_result.ok = False
+            tool_result.error_type = "output_limit"
+            tool_result.truncated = True
+        return tool_result
 
     def run_command(args: dict) -> ToolResult:
         """执行一个获批准的 argv 命令，并返回内联预览与完整输出路径。"""
@@ -1440,23 +1451,61 @@ def build_default_tools(
 
 
 def make_executor(
-    tools: dict[str, ToolSpec], *, should_stop: CommandStopSignal | None = None
+    tools: dict[str, ToolSpec],
+    *,
+    should_stop: CommandStopSignal | None = None,
+    on_result: Callable[[ToolCall, ToolResult], None] | None = None,
 ) -> Callable[[ToolCall], str]:
-    """把工具集包装成主循环的执行回调：查工具、解析参数、执行，失败一律转成错误文本。"""
+    """把工具集包装成主循环执行回调；结构化回执可选交给展示层，模型仍接收文本。"""
 
     def execute(call: ToolCall) -> str:
         """执行单个工具调用，任何失败都转成错误文本，不向主循环抛异常。"""
+
+        def finish(result: ToolResult, *, truncatable: bool = True) -> str:
+            if on_result is not None:
+                on_result(call, result)
+            if result.ok:
+                return result.content
+            content = result.content
+            if truncatable and len(content) > MAX_TOOL_ERROR_CHARACTERS:
+                content = (
+                    content[:MAX_TOOL_ERROR_CHARACTERS]
+                    + f"\n[truncated] 错误信息超过 {MAX_TOOL_ERROR_CHARACTERS} 字符，"
+                    "仅显示开头部分。"
+                )
+            if result.error_type == "cancelled":
+                return content
+            return f"[工具错误 {result.error_type}] {content}"
+
         if should_stop is not None and should_stop():
-            return CANCELLED_TOOL_RESULT
+            return finish(
+                ToolResult(
+                    ok=False,
+                    content=CANCELLED_TOOL_RESULT,
+                    error_type="cancelled",
+                )
+            )
         spec = tools.get(call.name)
         if spec is None:
-            return f"[工具错误 unknown_tool] 未知工具：{call.name}"
+            return finish(
+                ToolResult(
+                    ok=False,
+                    content=f"未知工具：{call.name}",
+                    error_type="unknown_tool",
+                )
+            )
         try:
             args = json.loads(call.arguments) if call.arguments else {}
             if not isinstance(args, dict):
                 raise ValueError("参数必须是 JSON 对象")
         except (json.JSONDecodeError, ValueError) as exc:
-            return f"[工具错误 invalid_args] 参数解析失败：{exc}"
+            return finish(
+                ToolResult(
+                    ok=False,
+                    content=f"参数解析失败：{exc}",
+                    error_type="invalid_args",
+                )
+            )
         truncatable = True
         try:
             result = spec.handler(args)
@@ -1472,16 +1521,7 @@ def make_executor(
             result = ToolResult(
                 ok=False, content=f"工具执行异常：{exc}", error_type="tool_error"
             )
-        if result.ok:
-            return result.content
-        content = result.content
-        if truncatable and len(content) > MAX_TOOL_ERROR_CHARACTERS:
-            content = (
-                content[:MAX_TOOL_ERROR_CHARACTERS]
-                + f"\n[truncated] 错误信息超过 {MAX_TOOL_ERROR_CHARACTERS} 字符，"
-                "仅显示开头部分。"
-            )
-        return f"[工具错误 {result.error_type}] {content}"
+        return finish(result, truncatable=truncatable)
 
     return execute
 

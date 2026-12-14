@@ -23,7 +23,7 @@ from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Label, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
-from porry_agent.tools import WriteApprovalRequest
+from porry_agent.tools import ToolResult, WriteApprovalRequest
 from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS
 
 EntryWidget = TypeVar("EntryWidget", bound=Widget)
@@ -129,6 +129,11 @@ def _single_line(text: str) -> str:
     return text.translate(LINE_BREAK_TABLE)
 
 
+def _static_text(widget: Static) -> str:
+    content = widget.content
+    return content if isinstance(content, str) else content.plain
+
+
 def _format_command(argv: tuple[str, ...]) -> str:
     """按当前平台的引用规则还原命令，避免直接展示 Python 元组。"""
     if os.name == "nt":
@@ -152,6 +157,33 @@ def _collapsed_title(tag: str, content: str) -> str:
     if summary and (len(lines) > 1 or len(content) > MAX_ENTRY_TITLE):
         head = f"{head}共 {len(lines)} 行 {len(content)} 字｜"
     return f"{head}{_truncate_text(summary or '（空）', MAX_ENTRY_TITLE)}"
+
+
+def _tool_status(result: ToolResult) -> str:
+    """把结构化回执压成标题中的状态标签。"""
+    if result.ok:
+        label = "成功"
+    elif result.error_type == "command_timeout":
+        label = "超时"
+    else:
+        label = "失败"
+    details = []
+    if result.error_type:
+        details.append(result.error_type)
+    if result.truncated:
+        details.append("已截断")
+    suffix = f"｜{'｜'.join(details)}" if details else ""
+    return f"[{label}{suffix}]"
+
+
+class ToolOutputButton(Button):
+    """打开命令完整输出文件；路径来自结构化工具回执。"""
+
+    def __init__(self, output_path: str) -> None:
+        super().__init__(
+            "打开输出文件", classes="open-tool-output", compact=True, flat=True
+        )
+        self.output_path = output_path
 
 
 class StatusBar(Static):
@@ -212,6 +244,20 @@ class Transcript(VerticalScroll):
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
+    Transcript .tool-entry-body {
+        height: auto;
+    }
+    Transcript .tool-actions {
+        height: auto;
+        align-horizontal: right;
+        padding: 0 0 1 0;
+    }
+    Transcript .tool-actions Button {
+        width: auto;
+        min-width: 12;
+        height: 1;
+        margin-left: 1;
+    }
     Transcript #transcript-follow {
         dock: bottom;
         align-horizontal: right;
@@ -242,6 +288,7 @@ class Transcript(VerticalScroll):
         self._activity_timer: Timer | None = None
         self._pending_tool: Collapsible | None = None
         self._pending_tool_body: Static | None = None
+        self._pending_tool_open_button: ToolOutputButton | None = None
         self._pending_tool_tag = ""
         self._pending_tool_arguments = ""
 
@@ -283,8 +330,17 @@ class Transcript(VerticalScroll):
             self.scroll_end(animate=False, immediate=True, x_axis=False)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "transcript-follow":
+        button = event.button
+        if button.id == "transcript-follow":
             self.follow_output()
+        elif "copy-tool-result" in button.classes:
+            actions = button.parent
+            if isinstance(actions, Horizontal) and isinstance(actions.parent, Vertical):
+                body = actions.parent.query_one(".entry-body", Static)
+                self.app.copy_to_clipboard(_static_text(body))
+                self.app.notify("已复制工具结果（已脱敏）。")
+        elif isinstance(button, ToolOutputButton):
+            self.app.open_url(Path(button.output_path).as_uri())
 
     def add_user_message(self, text: str) -> None:
         self._add_entry(f"你：{text}", "user")
@@ -423,48 +479,82 @@ class Transcript(VerticalScroll):
             line = f"{line}｜{self._shown_detail}"
         self._activity.update(Text(line))
 
+    def _make_tool_body(
+        self,
+        content: str,
+        *,
+        arguments: str | None = None,
+        output_path: str | None = None,
+    ) -> tuple[Vertical, Static, ToolOutputButton]:
+        text = content
+        if arguments is not None:
+            text = f"参数：{arguments}\n\n结果：\n{content}"
+        body = Static(Text(text), classes="tool-body entry-body")
+        open_button = ToolOutputButton(output_path or "")
+        open_button.display = bool(output_path)
+        buttons: list[Button] = [
+            Button("复制结果", classes="copy-tool-result", compact=True, flat=True),
+            open_button,
+        ]
+        actions = Horizontal(*buttons, classes="tool-actions")
+        return (
+            Vertical(body, actions, classes="tool-entry-body"),
+            body,
+            open_button,
+        )
+
     def add_tool_call(self, name: str, arguments: str) -> None:
         """调用先挂一条收起条目，回执到达时补进同一条：一次调用只占一行。"""
         arguments = redact_text(arguments)
         preview = _truncate_text(arguments, MAX_TOOL_TITLE_ARGUMENT)
         tag = f"[tool] {name} {preview}".rstrip()
-        body = Static(
-            Text(_truncate_text(f"参数：{arguments}", MAX_ENTRY_BODY)),
-            classes="tool-body entry-body",
-        )
-        entry = Collapsible(body, title=tag, collapsed=True, classes="entry tool")
+        container, body, open_button = self._make_tool_body("", arguments=arguments)
+        entry = Collapsible(container, title=tag, collapsed=True, classes="entry tool")
         self._pending_tool = entry
         self._pending_tool_tag = tag
         self._pending_tool_arguments = arguments
         self._pending_tool_body = body
+        self._pending_tool_open_button = open_button
         self._mount_record(entry)
 
-    def add_tool_result(self, content: str) -> None:
-        """回执补进对应的调用条目；没有待补条目时退化为独立的结果条目。"""
+    def add_tool_result(
+        self, content: str, *, result: ToolResult | None = None
+    ) -> None:
+        """回执补进对应调用条目；结构化状态与完整输出位置保留给展示层。"""
         content = redact_text(content)
         entry = self._pending_tool
         body = self._pending_tool_body
+        open_button = self._pending_tool_open_button
         tag = self._pending_tool_tag
         arguments = self._pending_tool_arguments
         self._pending_tool = None
         self._pending_tool_body = None
+        self._pending_tool_open_button = None
         self._pending_tool_tag = ""
         self._pending_tool_arguments = ""
+        if result is not None:
+            tag = f"{tag} {_tool_status(result)}"
         if entry is None or body is None:
+            container, _, _ = self._make_tool_body(
+                content, output_path=result.output_path if result else None
+            )
             self._mount_record(
-                self._collapsed_entry(
-                    _collapsed_title("[result]", content), content, "tool-result"
+                Collapsible(
+                    container,
+                    title=_collapsed_title(
+                        f"[result] {_tool_status(result)}" if result else "[result]",
+                        content,
+                    ),
+                    collapsed=True,
+                    classes="entry tool-result",
                 )
             )
             return
         entry.title = _collapsed_title(tag, content)
-        body.update(
-            Text(
-                _truncate_text(
-                    f"参数：{arguments}\n\n结果：\n{content}", MAX_ENTRY_BODY
-                )
-            )
-        )
+        body.update(Text(f"参数：{arguments}\n\n结果：\n{content}"))
+        if result is not None and result.output_path and open_button is not None:
+            open_button.output_path = result.output_path
+            open_button.display = True
 
     def _collapsed_entry(self, title: str, body: str, kind: str) -> Collapsible:
         """收起态条目：只占标题一行，正文留到展开才参与布局。"""

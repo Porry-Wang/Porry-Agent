@@ -3,6 +3,7 @@ from textual.app import App, ComposeResult
 from textual.widgets import Button, Collapsible, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
+from porry_agent.tools import ToolResult
 from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
     MAX_ACTIVITY_DETAIL,
@@ -343,23 +344,24 @@ async def test_transcript_drops_empty_assistant_before_new_entry():
 
 
 @pytest.mark.asyncio
-async def test_transcript_clips_tool_previews():
+async def test_transcript_clips_title_but_keeps_full_tool_output():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
+        full_output = "y" * (MAX_ENTRY_BODY + 100)
         transcript.add_tool_call("apply_patch", "x" * (MAX_TOOL_TITLE_ARGUMENT + 100))
-        transcript.add_tool_result("y" * (MAX_ENTRY_BODY + 100))
+        transcript.add_tool_result(full_output)
 
         entry = _tool_result(transcript)
         assert entry.title.startswith("[tool] apply_patch ")
         assert entry.title.endswith(TRUNCATION_MARK)
-        assert f"共 1 行 {MAX_ENTRY_BODY + 100} 字｜" in entry.title
+        assert f"共 1 行 {len(full_output)} 字｜" in entry.title
 
         entry.collapsed = False
         await pilot.pause()
         body = entry.query_one(".entry-body", Static).content.plain
         assert body.startswith("参数：xxx")
-        assert "\n\n结果：\n" in body
-        assert len(body) == MAX_ENTRY_BODY + len(TRUNCATION_MARK)
+        assert body.endswith(full_output)
+        assert len(body) > MAX_ENTRY_BODY
 
 
 @pytest.mark.asyncio
@@ -413,6 +415,42 @@ async def test_tool_result_collapses_full_output_behind_size_title():
         await pilot.pause()
 
         assert _entries(transcript) == [f"{result.title}\n{full_output}"]
+
+
+@pytest.mark.asyncio
+async def test_structured_tool_result_shows_status_and_actions(monkeypatch):
+    copied: list[str] = []
+    opened: list[str] = []
+    async with _WidgetsHost().run_test() as pilot:
+        monkeypatch.setattr(pilot.app, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(pilot.app, "open_url", opened.append)
+        transcript = pilot.app.query_one(Transcript)
+        result = ToolResult(
+            ok=False,
+            content="命令超时，令牌 sk-test-123456789",
+            error_type="command_timeout",
+            truncated=True,
+            output_path="/tmp/command-output.txt",
+        )
+        transcript.add_tool_call("run_command", '{"command": "sleep 10"}')
+        transcript.add_tool_result(result.content, result=result)
+
+        entry = _tool_result(transcript)
+        assert "[超时｜command_timeout｜已截断]" in entry.title
+        assert "sk-test-123456789" not in entry.title
+
+        entry.collapsed = False
+        await pilot.pause()
+        body = entry.query_one(".entry-body", Static).content.plain
+        assert "命令超时，令牌 [已脱敏]" in body
+        assert "sk-test-123456789" not in body
+
+        entry.query_one(".copy-tool-result", Button).press()
+        entry.query_one(".open-tool-output", Button).press()
+        await pilot.pause()
+
+        assert copied == [body]
+        assert opened == ["file:///tmp/command-output.txt"]
 
 
 @pytest.mark.asyncio
