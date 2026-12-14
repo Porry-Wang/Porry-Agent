@@ -20,6 +20,7 @@ MAX_TOOL_RESULT_PREVIEW = 2000
 TRUNCATION_MARK = "…（已截断）"
 MAX_ACTIVITY_DETAIL = 30
 ACTIVITY_DETAIL_TICKS = 3
+ASSISTANT_FLUSH_INTERVAL = 0.1
 
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 
@@ -82,6 +83,8 @@ class Transcript(VerticalScroll):
         super().__init__()
         self._assistant: Static | None = None
         self._assistant_text = ""
+        self._assistant_pending = ""
+        self._assistant_timer: Timer | None = None
         self._activity: Static | None = None
         self._activity_phase = ""
         self._activity_detail = ""
@@ -99,19 +102,37 @@ class Transcript(VerticalScroll):
         self._assistant_text = ""
 
     def append_assistant(self, fragment: str) -> None:
-        """把流式片段接到当前助手条目；没有当前条目时先开一条。"""
+        """接住流式片段：条目里先落第一段，其余攒到节拍再刷新。"""
         if self._assistant is None:
             self.begin_assistant()
-        self._assistant_text += fragment
+        self._assistant_pending += fragment
+        if not self._assistant_text:
+            self._flush_assistant()
+        elif self._assistant_timer is None:
+            self._assistant_timer = self.set_interval(
+                ASSISTANT_FLUSH_INTERVAL, self._flush_assistant
+            )
+
+    def _flush_assistant(self) -> None:
+        """把攒下的片段一次性接上屏幕，一个节拍只重排一次。"""
+        if self._assistant is None or not self._assistant_pending:
+            return
+        self._assistant_text += self._assistant_pending
+        self._assistant_pending = ""
         self._assistant.update(Text(f"助手：{self._assistant_text}"))
         self.scroll_end(animate=False)
 
     def end_assistant(self) -> None:
-        """结束当前助手条目；没有任何片段时移除空条目。"""
+        """结束当前助手条目：先把剩余片段上屏；没有片段时移除空条目。"""
+        if self._assistant_timer is not None:
+            self._assistant_timer.stop()
+            self._assistant_timer = None
+        self._flush_assistant()
         if self._assistant is not None and not self._assistant_text:
             self._assistant.remove()
         self._assistant = None
         self._assistant_text = ""
+        self._assistant_pending = ""
 
     def set_activity(self, phase: str, detail: str = "") -> None:
         """显示当前阶段与已持续时长；detail 是尾窗文本，由定时器按拍取最新值。"""

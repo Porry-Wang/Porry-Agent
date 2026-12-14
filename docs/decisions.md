@@ -10,7 +10,8 @@
 
 决定：模型窗口、单价这类事实数据移入按模型名查询的注册表；规范确定的策略值写成代码常量；只有随用户、机器、任务变化的值（接哪个模型、密钥、日志级别等）保留为环境变量。
 
-理由：每个环境变量都是一条额外的输入路径，配置面越大，行为偏离预期的入口越多。事实数据放全局配置还有正确性问题：主 Agent 与子 Agent 使用不同模型时，单一的全局窗口和单价必然算错。
+理由：每个环境变量都是一条额外的输入路径，配置面越大，行为偏离预期的入口越多。事实数据放全局配置还有正确性问题：主 Agent 与子
+Agent 使用不同模型时，单一的全局窗口和单价必然算错。
 
 被否方案：全量旋钮化。机制可以实现，但参数不需要全部开放配置。
 
@@ -20,7 +21,8 @@
 
 决定：模型信息集中在注册表：DEFAULT_MODELS 是内置快照，MODELS_FILE 指向的 TOML 按模型名覆盖。resolve_model 拒绝未注册的模型。
 
-理由：注册表提供上下文窗口等事实，压缩与请求参数都依赖它；未知模型没有窗口数据，放行会让后续计算失去依据。TOML 覆盖使新增厂商只需改配置文件，形态参考 Continue 的用户配置。
+理由：注册表提供上下文窗口等事实，压缩与请求参数都依赖它；未知模型没有窗口数据，放行会让后续计算失去依据。TOML
+覆盖使新增厂商只需改配置文件，形态参考 Continue 的用户配置。
 
 被否方案：在代码中逐个硬编码新模型；LiteLLM 式未知模型直通（缺少窗口事实，有真实需求时再评估）。
 
@@ -38,7 +40,8 @@
 
 背景：models.py 初版有 18 个字段和连接解析函数，但当时没有任何代码消费它们。
 
-决定：以「是否直接服务主链路（选模型 → 连模型 → 跑循环）」决定去留。字段作为扩展点可以保留，没有消费方的逻辑删除。ModelSpec 收敛到 5 个字段，resolve_connection 删除。
+决定：以「是否直接服务主链路（选模型 → 连模型 → 跑循环）」决定去留。字段作为扩展点可以保留，没有消费方的逻辑删除。ModelSpec 收敛到
+5 个字段，resolve_connection 删除。
 
 理由：没有消费方的逻辑无法被真实验证，维护成本却立即产生；等消费方出现时重建，设计依据更充分。
 
@@ -58,7 +61,8 @@
 
 背景：完整的上下文系统（裁剪、压缩、投影）尚未建设，循环需要消息载体。
 
-决定：Message 只含 role / content / tool_calls / tool_call_id；messages 列表保存全量历史，不做裁剪。消息结构从 provider.py 拆出，独立成模块。
+决定：Message 只含 role / content / tool_calls / tool_call_id；messages 列表保存全量历史，不做裁剪。消息结构从 provider.py
+拆出，独立成模块。
 
 理由：当前对话长度远小于模型窗口，裁剪没有触发条件。消息是循环、工具、provider 共用的数据，不应隶属于其中任何一方。
 
@@ -68,7 +72,8 @@
 
 背景：真实 API 接入前需要验证循环与工具的完整链路；真实请求有成本且输出不确定，不适合做回归测试。
 
-决定：MockProvider 作为产品默认的离线模式保留。测试分三层：脚本化假模型验证机制（工具执行、磁盘改动、消息配对走真代码）；httpx.MockTransport 假造 HTTP 层验证协议解析；真实 API 验证模型行为质量。
+决定：MockProvider 作为产品默认的离线模式保留。测试分三层：脚本化假模型验证机制（工具执行、磁盘改动、消息配对走真代码）；httpx.MockTransport
+假造 HTTP 层验证协议解析；真实 API 验证模型行为质量。
 
 理由：三层各自隔离一个变量——决策、协议、模型行为，测试失败时能直接定位到层。
 
@@ -78,7 +83,8 @@
 
 背景：模型需要操作文件，文件编辑是 CodingAgent 的核心副作用。
 
-决定：编辑约束：先读后写；old_string 唯一匹配，多处匹配时报出候选行号；写入用临时文件加 os.replace 原子替换；写后重读校验，不一致则回滚。路径经 resolve 后校验在工作目录内，拦截 .. 与符号链接逃逸。
+决定：编辑约束：先读后写；old_string 唯一匹配，多处匹配时报出候选行号；写入用临时文件加 os.replace 原子替换；写后重读校验，不一致则回滚。路径经
+resolve 后校验在工作目录内，拦截 .. 与符号链接逃逸。
 
 理由：这些约束针对真实故障：模型基于过时的文件内容编辑、匹配到错误位置、写入中断留下不完整文件。边界校验防误操作，但进程权限未被隔离，因此明确声明不是安全沙箱。
 
@@ -98,7 +104,8 @@
 
 背景：provider 阶段需要把注册表中的连接字段解析为实际请求参数。
 
-决定：resolve_connection 返回 (base_url, api_key)，按模型条目覆盖、全局配置兜底的优先级取值，错误抛 ProviderError。重试次数、超时、退避间隔为代码常量。
+决定：resolve_connection 返回 (base_url, api_key)，按模型条目覆盖、全局配置兜底的优先级取值，错误抛
+ProviderError。重试次数、超时、退避间隔为代码常量。
 
 理由：解析逻辑放在唯一消费方旁边，注册表保持纯数据。这些参数不随用户或任务变化，不构成配置项。
 
@@ -128,7 +135,8 @@
 
 背景：评审适配器时发现未检查 finish_reason。模型回复被 max_tokens 截断时，半截内容会当作正常回复进入循环。
 
-决定：_parse_reply 检查 finish_reason，为 length 时抛 ProviderError，说明回复被 max_tokens 截断、应调大该模型的 max_output_tokens，不重试。
+决定：_parse_reply 检查 finish_reason，为 length 时抛 ProviderError，说明回复被 max_tokens 截断、应调大该模型的
+max_output_tokens，不重试。
 
 理由：截断由请求参数决定，参数不变时重试必然再次截断，只会重复花钱；截断的 tool_calls 参数可能不完整，放行会让工具执行拿到残缺输入。报错把问题交给配置侧解决。
 
@@ -136,11 +144,14 @@
 
 ## 2026-11-18 适配器兼容厂商的实际协议偏差
 
-背景：评审识别出三类真实端点可能偏离 OpenAI 规范的行为：http 到 https 的跳转、tool_calls 的 arguments 返回 dict 而非字符串、错误详情放在响应 JSON 的 error.message 字段。
+背景：评审识别出三类真实端点可能偏离 OpenAI 规范的行为：http 到 https 的跳转、tool_calls 的 arguments 返回 dict
+而非字符串、错误详情放在响应 JSON 的 error.message 字段。
 
-决定：httpx.Client 开启 follow_redirects；arguments 为 dict 时用 json.dumps 归一为字符串再构造 ToolCall；错误详情优先提取 error.message，取不到退回响应正文截断 200 字符，瞬时与永久两个失败分支共用。
+决定：httpx.Client 开启 follow_redirects；arguments 为 dict 时用 json.dumps 归一为字符串再构造 ToolCall；错误详情优先提取
+error.message，取不到退回响应正文截断 200 字符，瞬时与永久两个失败分支共用。
 
-理由：3xx 若不跟随会落进「其余 4xx 立即失败」之外的未定义分支；dict 型 arguments 直接构造 ToolCall 会触发校验错误，被笼统包装成「响应格式不对」，掩盖真实原因；厂商错误正文常是 HTML 或空串，error.message 才是可读的诊断信息。
+理由：3xx 若不跟随会落进「其余 4xx 立即失败」之外的未定义分支；dict 型 arguments 直接构造 ToolCall
+会触发校验错误，被笼统包装成「响应格式不对」，掩盖真实原因；厂商错误正文常是 HTML 或空串，error.message 才是可读的诊断信息。
 
 被否方案：严格按规范实现、遇到偏差再修（偏差可预见，修复成本低）；为 tool_call_id 为 None 加防御（循环的配对不变量已保证，不加）。
 
@@ -148,9 +159,11 @@
 
 背景：httpx.Client 持有连接池，长跑调用方复用 provider 时若不关闭会泄漏连接。
 
-决定：OpenAIProvider 增加 close() 与 __enter__/__exit__。CLI 入口在 finally 中经 getattr 取 close 关闭，MockProvider 无此方法则跳过。
+决定：OpenAIProvider 增加 close () 与 __enter__/ __exit__。CLI 入口在 finally 中经 getattr 取 close 关闭，MockProvider
+无此方法则跳过。
 
-理由：一次性 CLI 进程退出时操作系统会回收资源，但 provider 是公开接口，无法假设调用方都是一次性进程；上下文管理器是 httpx 自身的惯用形态。MockProvider 不持有资源，不为接口对称补空方法。
+理由：一次性 CLI 进程退出时操作系统会回收资源，但 provider 是公开接口，无法假设调用方都是一次性进程；上下文管理器是 httpx
+自身的惯用形态。MockProvider 不持有资源，不为接口对称补空方法。
 
 被否方案：依赖进程退出回收；给 MockProvider 补空 close 换取形式统一。
 
@@ -158,9 +171,11 @@
 
 背景：项目至此只有后台核心，唯一调用方是测试，需要确定真人如何输入任务；用户提出尚无前台交互模块。
 
-决定：以 `python -m porry_agent "任务"` 的一次性 CLI 作为第一个入口，核心保持纯后台库。交互式对话推迟到状态层阶段，HTTP 服务与 Web 界面等有真实需求再建。
+决定：以 `python -m porry_agent "任务"` 的一次性 CLI 作为第一个入口，核心保持纯后台库。交互式对话推迟到状态层阶段，HTTP 服务与
+Web 界面等有真实需求再建。
 
-理由：run_loop 只认字符串输入、结果输出，暴露方式不影响核心。一次性 CLI 足以兑现 DoD 的真实任务与文件改动验证；交互式对话依赖多轮会话状态与当前模型管理，属于状态层职责；HTTP 与 Web 是产品化包装，届时只是新增调用方，核心无需改动。
+理由：run_loop 只认字符串输入、结果输出，暴露方式不影响核心。一次性 CLI 足以兑现 DoD
+的真实任务与文件改动验证；交互式对话依赖多轮会话状态与当前模型管理，属于状态层职责；HTTP 与 Web 是产品化包装，届时只是新增调用方，核心无需改动。
 
 被否方案：先建交互式 REPL 或 HTTP 服务再跑冒烟。
 
@@ -168,9 +183,11 @@
 
 背景：真实 API 阶段清单需要划定范围，避免把后续阶段的能力提前堆入。
 
-决定：不新增任何环境变量。流式输出、整轮墙钟上限、成本上限、日志脱敏、async 化推迟；usage 解析留到成本阶段，context_window 联动留到压缩阶段（届时 400 错误需细分上下文超长与参数错误）。
+决定：不新增任何环境变量。流式输出、整轮墙钟上限、成本上限、日志脱敏、async 化推迟；usage 解析留到成本阶段，context_window
+联动留到压缩阶段（届时 400 错误需细分上下文超长与参数错误）。
 
-理由：单请求超时已覆盖请求挂死风险，整轮墙钟与成本上限依赖尚不存在的计量模块；流式输出当前无消费方，CLI 打印完整回复即可；日志脱敏等真实密钥进入日志链路时再做。延续「机制必要不等于现在实现」的保留标准。
+理由：单请求超时已覆盖请求挂死风险，整轮墙钟与成本上限依赖尚不存在的计量模块；流式输出当前无消费方，CLI
+打印完整回复即可；日志脱敏等真实密钥进入日志链路时再做。延续「机制必要不等于现在实现」的保留标准。
 
 被否方案：接入真实 API 时一并实现流式与全部运行上限。
 
@@ -178,9 +195,11 @@
 
 背景：审查全部模块的 docstring，发现覆盖不对称：部分公开函数缺 docstring，新增私有 helper 也没有。
 
-决定：为 complete、run_loop、resolve_model、setup_logging 补一行契约式 docstring；_to_wire、_tool_to_wire、_error_detail、_parse_reply 不补。
+决定：为 complete、run_loop、resolve_model、setup_logging 补一行契约式 docstring；_to_wire、_tool_to_wire、_error_detail、_
+parse_reply 不补。
 
-理由：docstring 的读者是调用方，公开接口的重试行为与异常契约不应靠读实现获知；私有 helper 只有一个调用方且同文件可见，函数名已表达职责，复述名字的 docstring 是噪音。_parse_reply 的两条防御规则在代码中是显式分支，可读性足够。
+理由：docstring 的读者是调用方，公开接口的重试行为与异常契约不应靠读实现获知；私有 helper 只有一个调用方且同文件可见，函数名已表达职责，复述名字的
+docstring 是噪音。_parse_reply 的两条防御规则在代码中是显式分支，可读性足够。
 
 被否方案：全量补齐所有函数；给 _parse_reply 单独补一句（可选项，未采纳）。
 
@@ -190,7 +209,8 @@
 
 决定：两批各自独立提交，不合并为一条。
 
-理由：两批各有独立验收点——适配器以离线测试全绿验收，入口以真实模型改动文件验收。一条提交对应一个验收点，出问题时能定位到适配层还是接线层；Review 时 diff 也更小。
+理由：两批各有独立验收点——适配器以离线测试全绿验收，入口以真实模型改动文件验收。一条提交对应一个验收点，出问题时能定位到适配层还是接线层；Review
+时 diff 也更小。
 
 被否方案：两批合并为一条提交（粒度粗，回溯定位能力弱）。
 
@@ -198,9 +218,11 @@
 
 背景：两个数字字段原本必填，但唯一消费方（压缩模块）尚未建设；开源用户添加中转模型时，被迫在首跑前查询窗口数字。
 
-决定：context_window 与 max_output_tokens 改为可选，缺省 None 表示未知，填了必须为正。max_output_tokens 为 None 时请求不带 max_tokens 键，使用端点默认输出上限。
+决定：context_window 与 max_output_tokens 改为可选，缺省 None 表示未知，填了必须为正。max_output_tokens 为 None 时请求不带
+max_tokens 键，使用端点默认输出上限。
 
-理由：没有消费方的强制事实，等于把查数字的成本转嫁给每个用户；端点自身有默认输出上限，不带该参数是合法行为，截断时已有 finish_reason=length 报错兜底。
+理由：没有消费方的强制事实，等于把查数字的成本转嫁给每个用户；端点自身有默认输出上限，不带该参数是合法行为，截断时已有
+finish_reason=length 报错兜底。
 
 被否方案：保持必填（消费方未建却向所有用户收成本）；缺省时填保守默认值（伪造事实比承认未知更糟，压缩模块将来需要的是真实数字）。
 
@@ -208,7 +230,9 @@
 
 背景：内置的 deepseek-chat 已被官方停用，开箱即错；核对四家官方源时发现部分现行模型与我们的请求方式存在协议差异。
 
-决定：内置表更新为 mock、gpt-4o-mini、deepseek-flash、qwen3.8-flash。收录标准两条：数字与端点经官方源核实；chat completions + tools + max_tokens 主链路与该模型兼容。kimi-k3 与 gpt-5.x 暂不收录：前者官方参数名为 max_completion_tokens，对 max_tokens 的兼容性未验证；后者（gpt-5.6）的 chat completions 与函数工具不能同时使用，除非 reasoning_effort=none。
+决定：内置表更新为 mock、gpt-4o-mini、deepseek-flash、qwen3.8-flash。收录标准两条：数字与端点经官方源核实；chat completions +
+tools + max_tokens 主链路与该模型兼容。kimi-k3 与 gpt-5.x 暂不收录：前者官方参数名为 max_completion_tokens，对 max_tokens
+的兼容性未验证；后者（gpt-5.6）的 chat completions 与函数工具不能同时使用，除非 reasoning_effort=none。
 
 理由：内置表是开箱即用的承诺，收录主链路未验证的模型等于假承诺。这些模型可经 MODELS_FILE 自行添加，参数名适配等真实接入需求出现再做。
 
@@ -216,21 +240,27 @@
 
 ## 2026-11-18 两处高频配置报错说人话
 
-背景：真实冒烟踩过两类启动失败：密钥写进 ~/.zshrc 但执行终端未 source；NO_PROXY 含非法条目 [::1] 导致 httpx 构造期抛 InvalidURL。原报错都不指向根因。
+背景：真实冒烟踩过两类启动失败：密钥写进 ~/.zshrc 但执行终端未 source；NO_PROXY 含非法条目 [::1] 导致 httpx 构造期抛
+InvalidURL。原报错都不指向根因。
 
-决定：api_key_env 分支的缺密钥报错追加 source 提示；构造 httpx.Client 时捕获 InvalidURL，转为点名 NO_PROXY 并给出清空前缀的 ProviderError。
+决定：api_key_env 分支的缺密钥报错追加 source 提示；构造 httpx.Client 时捕获 InvalidURL，转为点名 NO_PROXY 并给出清空前缀的
+ProviderError。
 
-理由：两类错误在开源用户中复发率高（shell 配置与代理环境因机器而异），报错里多一句话的成本远低于用户自行排查。兜底分支的 PORRY_AGENT_API_KEY 可经 .env 提供，不涉及 shell source，不加提示。
+理由：两类错误在开源用户中复发率高（shell 配置与代理环境因机器而异），报错里多一句话的成本远低于用户自行排查。兜底分支的
+PORRY_AGENT_API_KEY 可经 .env 提供，不涉及 shell source，不加提示。
 
 被否方案：把排查步骤写进 README 代替改报错（用户先看到报错，不是先看到文档）；请求期再捕获 URL 异常（构造期拦截已覆盖已知根因）。
 
 ## 2026-11-18 内置快照留在代码，涨到十几条再挪数据文件
 
-背景：讨论模型事实硬编码在代码中是否合适。主流形态有代码内字典、随包数据文件（LiteLLM、Aider）、构建期抓取嵌入（Goose）、活的外部注册表（opencode 使用的 models.dev）。
+背景：讨论模型事实硬编码在代码中是否合适。主流形态有代码内字典、随包数据文件（LiteLLM、Aider）、构建期抓取嵌入（Goose）、活的外部注册表（opencode
+使用的 models.dev）。
 
-决定：4 条快照暂留 DEFAULT_MODELS。触发点：开源后内置表涨到十几条，或频繁收到加模型的 PR。届时把快照挪成随包 TOML 数据文件（与 MODELS_FILE 同一 schema），load_models 先读内置文件再读用户文件。活注册表是更后面的可选项。
+决定：4 条快照暂留 DEFAULT_MODELS。触发点：开源后内置表涨到十几条，或频繁收到加模型的 PR。届时把快照挪成随包 TOML 数据文件（与
+MODELS_FILE 同一 schema），load_models 先读内置文件再读用户文件。活注册表是更后面的可选项。
 
-理由：硬编码事实的代价是腐烂与更新需发版，但 4 条规模下代价趋近于零；挪数据文件让数据更新与代码分离，社区可直接提 PR 改数据。活注册表解决几百个模型的事实保鲜，代价是网络依赖与上游滞后，当前事实的消费方都未建成。
+理由：硬编码事实的代价是腐烂与更新需发版，但 4 条规模下代价趋近于零；挪数据文件让数据更新与代码分离，社区可直接提 PR
+改数据。活注册表解决几百个模型的事实保鲜，代价是网络依赖与上游滞后，当前事实的消费方都未建成。
 
 被否方案：立即挪数据文件（无规模压力，徒增打包复杂度）；立即接 models.dev（纯预支）。
 
@@ -238,209 +268,332 @@
 
 背景：讨论是否直接引用 LiteLLM 的统一接口代替自写适配器。
 
-决定：不引入。将来需要时写一个 LiteLLMProvider 接入 build_provider 工厂，循环与工具层不动。触发点：同时需要多个非 OpenAI 原生协议，或跨厂商 fallback 成为真实需求；成本阶段需要几百个模型的单价时，优先只消费它的 JSON 数据文件而非 SDK。
+决定：不引入。将来需要时写一个 LiteLLMProvider 接入 build_provider 工厂，循环与工具层不动。触发点：同时需要多个非 OpenAI
+原生协议，或跨厂商 fallback 成为真实需求；成本阶段需要几百个模型的单价时，优先只消费它的 JSON 数据文件而非 SDK。
 
-理由：目标厂商全部走 OpenAI 兼容，适配层没有缺口；引 SDK 带来依赖树与版本 churn，错误被裹进它自己的异常体系（刚做的人话报错被埋掉），ModelResponse 到 Message 的转换照样要写。Provider Protocol 使该决策可逆，可逆的决策不必提前拍板。适配层也是本项目从零吃透机制的目标之一。
+理由：目标厂商全部走 OpenAI 兼容，适配层没有缺口；引 SDK 带来依赖树与版本 churn，错误被裹进它自己的异常体系（刚做的人话报错被埋掉），ModelResponse
+到 Message 的转换照样要写。Provider Protocol 使该决策可逆，可逆的决策不必提前拍板。适配层也是本项目从零吃透机制的目标之一。
 
 被否方案：现在引入 SDK（此刻没有它要解决的问题，成本却全要付）。
 
 ## 2026-11-19 配置解析链收敛进 provider 工厂
 
-背景：调用方要手工衔接 load_settings → load_models → resolve_model → resolve_connection → build_provider，且一条连接解析规则劈在 models.py 与 openai_provider.py 两处，读懂主流程必须跨文件拼凑。
+背景：调用方要手工衔接 load_settings → load_models → resolve_model → resolve_connection → build_provider，且一条连接解析规则劈在
+models.py 与 openai_provider.py 两处，读懂主流程必须跨文件拼凑。
 
-决定：load_models 调用下沉进 build_provider(settings, registry)；resolve_connection 迁入 provider.py，返回 (protocol, base_url, key) 三元组，mock 短路。主链路收为三步：load_settings → build_default_registry → build_provider。
+决定：load_models 调用下沉进 build_provider (settings, registry)；resolve_connection 迁入 provider.py，返回 (protocol,
+base_url, key) 三元组，mock 短路。主链路收为三步：load_settings → build_default_registry → build_provider。
 
-理由：工厂是解析结果的唯一消费方，规则放在消费方旁边才能一处读完；调用方不再持有中间的 models 字典，穿线消失。这延续了「逻辑放在唯一消费方旁边」的既有原则——11-18 把解析放 openai_provider.py 是因为当时消费方在那里，现在消费方是工厂，位置随消费方移动。
+理由：工厂是解析结果的唯一消费方，规则放在消费方旁边才能一处读完；调用方不再持有中间的 models
+字典，穿线消失。这延续了「逻辑放在唯一消费方旁边」的既有原则——11-18 把解析放 openai_provider.py
+是因为当时消费方在那里，现在消费方是工厂，位置随消费方移动。
 
 被否方案：保持现状只加注释（注释消除不了穿线）；引入统一 Config 门面对象（多一层间接，三步已经够短）。
 
 ## 2026-11-19 protocol 显式化，TOML 覆盖改为字段合并
 
-背景：Settings.provider 全局兜底造成「忘了配置就静默走 mock」；TOML 整条替换会丢掉内置条目的 protocol 与连接字段，用户只想改一个窗口数字却把连接改坏。
+背景：Settings.provider 全局兜底造成「忘了配置就静默走 mock」；TOML 整条替换会丢掉内置条目的 protocol
+与连接字段，用户只想改一个窗口数字却把连接改坏。
 
-决定：删除 Settings.provider，protocol 只由模型条目决定。TOML 同名条目与内置条目按字段合并后重新校验（ModelSpec(**{**base, **table})）；新条目必须声明 protocol，否则启动报错。base_url 与 api_key 的全局兜底保留。
+决定：删除 Settings.provider，protocol 只由模型条目决定。TOML 同名条目与内置条目按字段合并后重新校验（ModelSpec (**{**
+base, **table})）；新条目必须声明 protocol，否则启动报错。base_url 与 api_key 的全局兜底保留。
 
-理由：protocol 是模型自身的事实，应挂在模型条目上；全局兜底制造第二个事实来源，两者不一致时行为不可预测。合并保留未覆盖字段，改一个数字不再破坏连接；重新构造走完整 pydantic 校验，model_copy(update=) 会跳过校验。base_url/api_key 兜底服务「多个模型共用一个中转」的真实场景，不用时可完全无视，符合保留标准。
+理由：protocol 是模型自身的事实，应挂在模型条目上；全局兜底制造第二个事实来源，两者不一致时行为不可预测。合并保留未覆盖字段，改一个数字不再破坏连接；重新构造走完整
+pydantic 校验，model_copy (update=) 会跳过校验。base_url/api_key 兜底服务「多个模型共用一个中转」的真实场景，不用时可完全无视，符合保留标准。
 
-被否方案：保留 provider 兜底只加告警（两个事实来源仍在）；model_copy(update=) 合并（跳过校验）；要求所有 TOML 条目必填 protocol（同名覆盖内置条目时被迫重写连接信息）。
+被否方案：保留 provider 兜底只加告警（两个事实来源仍在）；model_copy (update=) 合并（跳过校验）；要求所有 TOML 条目必填
+protocol（同名覆盖内置条目时被迫重写连接信息）。
 
 ## 2026-11-19 mock 默认保留但显性化，启动与报错可自证来源
 
-背景：未指定模型时静默走 mock 零反馈，用户会把回声当成真实模型；启动行只打印模型名，改了 .env 不生效时无法自证来源；CLI 入参错误被报成环境变量名。
+背景：未指定模型时静默走 mock 零反馈，用户会把回声当成真实模型；启动行只打印模型名，改了 .env 不生效时无法自证来源；CLI
+入参错误被报成环境变量名。
 
-决定：保留 mock 默认。启动行标注模型名来源（命令行 / 环境变量 / .env / 默认，排除法推断）、类型与模型表；来源为「默认」且走 mock 时向 stderr 打醒目警告。load_settings 报错按来源归因：overrides 里的字段报「命令行参数」。
+决定：保留 mock 默认。启动行标注模型名来源（命令行 / 环境变量 / .env / 默认，排除法推断）、类型与模型表；来源为「默认」且走 mock
+时向 stderr 打醒目警告。load_settings 报错按来源归因：overrides 里的字段报「命令行参数」。
 
-理由：默认的价值是零配置离线跑通链路，缺陷是静默而不是默认本身，显性化保留价值、去掉缺陷。来源用排除法推断而非回读 .env，避免制造第二条解析路径。两个已接受的取舍：连接事实（端点、密钥变量名）不回传入口显示，否则要把刚下沉的解析重新拉回调用方，类型已足以区分离线与真实；.env 显式写 model=mock 会被排除法标为「默认」并触发告警，属纯展示瑕疵，CLI 与环境变量显式选择 mock 不受影响。
+理由：默认的价值是零配置离线跑通链路，缺陷是静默而不是默认本身，显性化保留价值、去掉缺陷。来源用排除法推断而非回读
+.env，避免制造第二条解析路径。两个已接受的取舍：连接事实（端点、密钥变量名）不回传入口显示，否则要把刚下沉的解析重新拉回调用方，类型已足以区分离线与真实；.env
+显式写 model=mock 会被排除法标为「默认」并触发告警，属纯展示瑕疵，CLI 与环境变量显式选择 mock 不受影响。
 
-被否方案：取消 mock 默认改为报错（破坏离线可测性，代价大于收益）；解析出的端点与密钥变量名回传启动行（重新穿线）；回读 .env 判断来源（重复解析规则）。
+被否方案：取消 mock 默认改为报错（破坏离线可测性，代价大于收益）；解析出的端点与密钥变量名回传启动行（重新穿线）；回读 .env
+判断来源（重复解析规则）。
 
 ## 2026-11-19 内置模型表提前挪随包 TOML，数据单形态（反转 11-18 规模触发条款）
 
-背景：内置快照以 Python 字典存在，用户覆盖文件是 TOML，同一类数据两种形态，读代码要在两者间切换；11-18 决策按规模触发（涨到十几条再挪）。用户评审认为核心内容放配置文件加载更好，工作重复。
+背景：内置快照以 Python 字典存在，用户覆盖文件是 TOML，同一类数据两种形态，读代码要在两者间切换；11-18
+决策按规模触发（涨到十几条再挪）。用户评审认为核心内容放配置文件加载更好，工作重复。
 
-决定：反转规模触发条款，立即把 4 条快照挪成包内 default_models.toml，与用户 TOML 同一 schema；load_models 改为「读内置文件 → 合并用户文件」，两份文件共用 _merge_file 一套合并与校验，内置文件从空表起步、每条按新条目规则校验 protocol 必填。
+决定：反转规模触发条款，立即把 4 条快照挪成包内 default_models.toml，与用户 TOML 同一 schema；load_models 改为「读内置文件 →
+合并用户文件」，两份文件共用 _merge_file 一套合并与校验，内置文件从空表起步、每条按新条目规则校验 protocol 必填。
 
-理由：数据只有一种表示后，加模型、改快照、写覆盖都是同一动作，校验规则零分叉；形态统一的收益不依赖规模，4 条时也成立。ADR 是可修订的记录而非法律，新评审推翻旧触发条款时以新条目留痕。挪文件不解决事实腐烂（快照仍随发版更新），只消除形态二重性。
+理由：数据只有一种表示后，加模型、改快照、写覆盖都是同一动作，校验规则零分叉；形态统一的收益不依赖规模，4 条时也成立。ADR
+是可修订的记录而非法律，新评审推翻旧触发条款时以新条目留痕。挪文件不解决事实腐烂（快照仍随发版更新），只消除形态二重性。
 
 被否方案：维持字典到规模触发（形态二重性持续存在，触发条款本身被评审判定过窄）；彻底删内置表只留 mock（破坏零配置离线跑通的承诺）。
 
 ## 2026-11-19 删全局连接兜底，连接解析内联进工厂（反转 11-19「兜底保留」）
 
-背景：Settings.base_url/api_key 全局兜底按「多模型共用一个中转」的推测场景保留，但真实配置里每个模型条目都写全了连接信息，兜底从未被消费；resolve_connection 逻辑本体约十行，独立成函数后读起来是薄封装，用户评审认为意义不大。
+背景：Settings.base_url/api_key 全局兜底按「多模型共用一个中转」的推测场景保留，但真实配置里每个模型条目都写全了连接信息，兜底从未被消费；resolve_connection
+逻辑本体约十行，独立成函数后读起来是薄封装，用户评审认为意义不大。
 
-决定：删除 Settings.base_url/api_key，配置面 7→5 字段，连接信息只存在于模型条目。resolve_connection 删除，mock 短路、URL 校验、按 api_key_env 读环境变量与人话报错全部内联进 build_provider；openai 条目缺 base_url 或 api_key_env 启动即报错点名模型与 MODELS_FILE。
+决定：删除 Settings.base_url/api_key，配置面 7→5 字段，连接信息只存在于模型条目。resolve_connection 删除，mock 短路、URL 校验、按
+api_key_env 读环境变量与人话报错全部内联进 build_provider；openai 条目缺 base_url 或 api_key_env 启动即报错点名模型与
+MODELS_FILE。
 
-理由：没有真实消费方的便利是偶然复杂度；兜底删除后解析规则只剩「条目即事实」，放在组装函数旁边一处读完，不再单独一层。密钥红线不变：api_key_env 只存变量名，密钥本体只从环境变量读，不写进任何文件。
+理由：没有真实消费方的便利是偶然复杂度；兜底删除后解析规则只剩「条目即事实」，放在组装函数旁边一处读完，不再单独一层。密钥红线不变：api_key_env
+只存变量名，密钥本体只从环境变量读，不写进任何文件。
 
-被否方案：保留兜底（推测场景，真实配置未用）；保留 resolve_connection 独立函数（规则薄到不值得单独一层）；密钥允许写配置文件与环境变量双兼容（git 泄漏风险，违反「密钥严禁写入文件」的既定红线，主流同构产品也只存变量名）。
+被否方案：保留兜底（推测场景，真实配置未用）；保留 resolve_connection 独立函数（规则薄到不值得单独一层）；密钥允许写配置文件与环境变量双兼容（git
+泄漏风险，违反「密钥严禁写入文件」的既定红线，主流同构产品也只存变量名）。
 
 ## 2026-11-19 策略模式粒度挂起待评审，不按厂商预建文件
 
-背景：评审讨论 LiteLLM 按厂商分文件管理 API_BASE 等信息（策略模式 + 注册表）是否可参考。初版意见把触发条件收窄到「第二个非 OpenAI 原生协议」，被用户纠正：策略模式不以接入其他厂商为前提，按具体模型建策略也是正当方案。
+背景：评审讨论 LiteLLM 按厂商分文件管理 API_BASE 等信息（策略模式 + 注册表）是否可参考。初版意见把触发条件收窄到「第二个非
+OpenAI 原生协议」，被用户纠正：策略模式不以接入其他厂商为前提，按具体模型建策略也是正当方案。
 
-决定：暂不建按厂商或按模型的策略文件，当前保持数据驱动注册表 + 按协议分发的工厂；粒度问题（按协议 / 按模型）挂起，用户审完本批重构代码后拍板，不预先写「不采纳」。
+决定：暂不建按厂商或按模型的策略文件，当前保持数据驱动注册表 + 按协议分发的工厂；粒度问题（按协议 /
+按模型）挂起，用户审完本批重构代码后拍板，不预先写「不采纳」。
 
-理由：已记录的真实触发点存在——kimi 的 max_completion_tokens、gpt-5 的 reasoning_effort 这类参数差异是数据表达不了的按模型代码分支，届时需要策略承载。但在分支真实出现前预建文件，等于把数据伪装成代码；挂起而非否决，保留用户裁定的方案空间。
+理由：已记录的真实触发点存在——kimi 的 max_completion_tokens、gpt-5 的 reasoning_effort
+这类参数差异是数据表达不了的按模型代码分支，届时需要策略承载。但在分支真实出现前预建文件，等于把数据伪装成代码；挂起而非否决，保留用户裁定的方案空间。
 
 被否方案：立即按厂商建文件（当前厂商差异全是数据，TOML 已覆盖）；把触发条件钉死为第二协议（用户已纠正，过窄）。
 
 ## 2026-11-19 厂商级单 TOML：连接挂厂商，新增模型只加名字（反转内置表保留前提）
 
-背景：用户评审质疑随包内置表 + 用户覆盖表的双文件结构，并定下两条验收需求：官方厂商与中转厂商各有固定端点与密钥，新增模型只需增加名字。交接方案的全局连接层（PORRY_AGENT_BASE_URL/API_KEY_ENV）只能表达一个连接，满足不了官方 + 中转多厂商各持一个密钥并存。
+背景：用户评审质疑随包内置表 +
+用户覆盖表的双文件结构，并定下两条验收需求：官方厂商与中转厂商各有固定端点与密钥，新增模型只需增加名字。交接方案的全局连接层（PORRY_AGENT_BASE_URL/API_KEY_ENV）只能表达一个连接，满足不了官方 +
+中转多厂商各持一个密钥并存。
 
-决定：删除随包 default_models.toml，只保留一份用户 models.toml。[vendors.名] 承载 protocol/base_url/api_key_env/models 列表，连接按厂商配一次，新增模型 = 往列表追加名字；可选 [models."名"] 补窗口事实，禁止连接字段。mock 由代码内置种子（名字保留，厂商不可注册），零配置离线不变；models_file 未设时默认发现当前目录 models.toml，不存在则仅 mock，显式路径不存在仍报错。连接校验（base_url/api_key_env 必填、URL 合法）前移到加载期，工厂只读密钥与组装。未注册名维持 fail-fast，报错指路去厂商列表加名字。官方厂商示例挪 models.toml.example 模板。
+决定：删除随包 default_models.toml，只保留一份用户 models.toml。[vendors.名] 承载 protocol/base_url/api_key_env/models
+列表，连接按厂商配一次，新增模型 = 往列表追加名字；可选 [models."名"] 补窗口事实，禁止连接字段。mock
+由代码内置种子（名字保留，厂商不可注册），零配置离线不变；models_file 未设时默认发现当前目录 models.toml，不存在则仅
+mock，显式路径不存在仍报错。连接校验（base_url/api_key_env 必填、URL 合法）前移到加载期，工厂只读密钥与组装。未注册名维持
+fail-fast，报错指路去厂商列表加名字。官方厂商示例挪 models.toml.example 模板。
 
-理由：两条需求同构——连接是厂商级事实，模型名是唯一变量；连接挂厂商后「加名字」对两类厂商都是唯一动作，多厂商多密钥天然并存。全局 env 层只能承载一个连接，表达多厂商必然退回逐条目抄连接，不如厂商段；批次 B 删兜底的「无真实消费方」结论在此延续，不恢复全局层。内置真实厂商条目的开箱价值让位于单文件清晰，模板保留可发现性。放行的前提是全局模式开关，开关消失后机制失去消费方，且注册成本已降到追加一行，fail-fast 保住拼写保护。校验前移让报错带厂商名，比工厂组装期更早更准。
+理由：两条需求同构——连接是厂商级事实，模型名是唯一变量；连接挂厂商后「加名字」对两类厂商都是唯一动作，多厂商多密钥天然并存。全局
+env 层只能承载一个连接，表达多厂商必然退回逐条目抄连接，不如厂商段；批次 B
+删兜底的「无真实消费方」结论在此延续，不恢复全局层。内置真实厂商条目的开箱价值让位于单文件清晰，模板保留可发现性。放行的前提是全局模式开关，开关消失后机制失去消费方，且注册成本已降到追加一行，fail-fast
+保住拼写保护。校验前移让报错带厂商名，比工厂组装期更早更准。
 
-被否方案：随包内置表 + 用户表双文件（用户判定重复，反转同日「内置表提前挪 TOML」的保留前提）；全局连接层 + 未注册放行（单连接表达不了多厂商，机制无消费方）；按厂商 Python 文件维护模型信息（纯数据伪装成代码，中转个人配置进包分发，加模型要改源码）；恢复密钥值字段（红线：密钥只从 env 读）。策略粒度问题仍挂起：厂商段是数据不是代码分支，kimi/gpt-5 参数触发点未出现。
+被否方案：随包内置表 + 用户表双文件（用户判定重复，反转同日「内置表提前挪 TOML」的保留前提）；全局连接层 +
+未注册放行（单连接表达不了多厂商，机制无消费方）；按厂商 Python 文件维护模型信息（纯数据伪装成代码，中转个人配置进包分发，加模型要改源码）；恢复密钥值字段（红线：密钥只从
+env 读）。策略粒度问题仍挂起：厂商段是数据不是代码分支，kimi/gpt-5 参数触发点未出现。
 
 ## 2026-11-19 厂商档案进代码表 + 前缀选择，删 TOML 注册表层（反转厂商级单 TOML）
 
-背景：厂商级单 TOML 方案以模型名为注册表主键，同名模型在 openlux 与 DashScope 并存被判「重复注册」，用户须删名换厂商才能切换。多轮修补后用户裁定：核心痛点是加载模型的中间机制太绕（从配置到请求要经文件发现、解析、校验、建表、标注、查询、读密钥、组装八跳），而模型数据本身只有几个主流厂商，放代码里完全正当，TOML 结构整体否决。
+背景：厂商级单 TOML 方案以模型名为注册表主键，同名模型在 openlux 与 DashScope
+并存被判「重复注册」，用户须删名换厂商才能切换。多轮修补后用户裁定：核心痛点是加载模型的中间机制太绕（从配置到请求要经文件发现、解析、校验、建表、标注、查询、读密钥、组装八跳），而模型数据本身只有几个主流厂商，放代码里完全正当，TOML
+结构整体否决。
 
-决定：删除 models.py、models.toml、模板与对应测试。厂商连接收敛为 provider.py 的 VENDORS 代码表（openai / deepseek / dashscope / openlux 四条，各含 base_url 与 api_key_env）。选择语法「厂商:模型名」，partition 按第一个冒号切一刀，后段整体是模型名（ollama 式带冒号名字安全）；裸名用默认厂商 PORRY_AGENT_VENDOR，空串视为未设。模型名不再做本地白名单：厂商 API 是名字的权威，本地只对厂商名闭集 fail-fast。mock 为代码保留名。窗口事实与 max_output_tokens 整体推迟到压缩层，截断仍由 finish_reason=length 兜底报错。
+决定：删除 models.py、models.toml、模板与对应测试。厂商连接收敛为 provider.py 的 VENDORS 代码表（openai / deepseek /
+dashscope / openlux 四条，各含 base_url 与 api_key_env）。选择语法「厂商:模型名」，partition 按第一个冒号切一刀，后段整体是模型名（ollama
+式带冒号名字安全）；裸名用默认厂商 PORRY_AGENT_VENDOR，空串视为未设。模型名不再做本地白名单：厂商 API 是名字的权威，本地只对厂商名闭集
+fail-fast。mock 为代码保留名。窗口事实与 max_output_tokens 整体推迟到压缩层，截断仍由 finish_reason=length 兜底报错。
 
-理由：真实主键是厂商×模型名，修正后同名多厂商并存天然成立；前缀语法把本地选择名与远端请求名分离，别名字段不再需要。链路从八跳缩到三跳（配置 → 查表 → 组装），零数据文件，连接不再依赖 cwd。放弃模型名白名单只损失名字拼错的本地拦截，而中转目录常变、白名单必然滞后，维护成本高于拦截收益；厂商集合封闭且小，保护放在可知处。本条继承上一轮「连接是厂商级事实」的判断，反转其 TOML 载体与名字主键。策略粒度挂起问题就此落地：厂商是数据记录，出现真实代码分支（kimi 的 max_completion_tokens、gpt-5 的 reasoning_effort）再升级成类。
+理由：真实主键是厂商×模型名，修正后同名多厂商并存天然成立；前缀语法把本地选择名与远端请求名分离，别名字段不再需要。链路从八跳缩到三跳（配置 →
+查表 → 组装），零数据文件，连接不再依赖
+cwd。放弃模型名白名单只损失名字拼错的本地拦截，而中转目录常变、白名单必然滞后，维护成本高于拦截收益；厂商集合封闭且小，保护放在可知处。本条继承上一轮「连接是厂商级事实」的判断，反转其
+TOML 载体与名字主键。策略粒度挂起问题就此落地：厂商是数据记录，出现真实代码分支（kimi 的 max_completion_tokens、gpt-5 的
+reasoning_effort）再升级成类。
 
-被否方案：TOML 复合主键（治了重复注册但保留文件加载机制，未触核心痛点）；按厂商 Python 策略文件（当前差异全是数据，把数据伪装成代码）；全局 env 连接层（单连接表达不了多厂商多密钥）；保留模型名白名单（滞后数据，维护成本高于收益）。
+被否方案：TOML 复合主键（治了重复注册但保留文件加载机制，未触核心痛点）；按厂商 Python 策略文件（当前差异全是数据，把数据伪装成代码）；全局
+env 连接层（单连接表达不了多厂商多密钥）；保留模型名白名单（滞后数据，维护成本高于收益）。
 
-事实留底（压缩层启动时重建，数字来自被删注册表条目）：deepseek-v4.1-flash context_window=1000000、max_output_tokens=393216；qwen3.8-flash context_window=1000000、max_output_tokens=131072（均经 openlux 中转）。
+事实留底（压缩层启动时重建，数字来自被删注册表条目）：deepseek-v4.1-flash
+context_window=1000000、max_output_tokens=393216；qwen3.8-flash context_window=1000000、max_output_tokens=131072（均经
+openlux 中转）。
 
 ## 2026-11-19 删启动行来源标签，mock 告警改判 model_fields_set（反转显性化条目的来源标签条款）
 
-背景：启动行「来源」标签用排除法推断（命令行 / 环境变量 / .env / 默认），本质是对 pydantic-settings 优先级规则的第二次手工模拟，上一条决策已承认其已知失真：.env 显式写 model=mock 会被标为「默认」并触发误告警。厂商化后启动行已打印模型名、默认厂商、工作目录三个实际值，.env 未加载时凭这三值足以定位，来源标签的边际诊断价值很低。用户评审判定可删。
+背景：启动行「来源」标签用排除法推断（命令行 / 环境变量 / .env / 默认），本质是对 pydantic-settings
+优先级规则的第二次手工模拟，上一条决策已承认其已知失真：.env 显式写 model=mock
+会被标为「默认」并触发误告警。厂商化后启动行已打印模型名、默认厂商、工作目录三个实际值，.env
+未加载时凭这三值足以定位，来源标签的边际诊断价值很低。用户评审判定可删。
 
-决定：删除 _model_source 与启动行「来源」段。mock 告警条件改为 "model" not in settings.model_fields_set：pydantic 记录被任何来源（CLI / 环境变量 / .env）显式提供的字段，落默认值不在集合中。五用例实证：默认为空集、三种显式来源均含 model、.env 只写 vendor 不含 model。.env 显式写 mock 不再误告警，旧失真随之修复。
+决定：删除 _model_source 与启动行「来源」段。mock 告警条件改为 "model" not in settings.model_fields_set：pydantic
+记录被任何来源（CLI / 环境变量 / .env）显式提供的字段，落默认值不在集合中。五用例实证：默认为空集、三种显式来源均含 model、.env
+只写 vendor 不含 model。.env 显式写 mock 不再误告警，旧失真随之修复。
 
-理由：告警是「mock 默认显性化」的本体资产，必须保留；删的是服务标签的近似推断。model_fields_set 是 pydantic v2 公开属性，用解析器自己的记录代替模拟它的规则，消除漂移源，并顺带修复排除法修不了的旧失真。代价是依赖 pydantic-settings 将各来源注入 init 的实现行为，非文档契约；既有显式 mock 用例与新增 .env 显式 mock 用例钉死该行为，版本升级若变会先红而非静默漂移。
+理由：告警是「mock 默认显性化」的本体资产，必须保留；删的是服务标签的近似推断。model_fields_set 是 pydantic v2
+公开属性，用解析器自己的记录代替模拟它的规则，消除漂移源，并顺带修复排除法修不了的旧失真。代价是依赖 pydantic-settings
+将各来源注入 init 的实现行为，非文档契约；既有显式 mock 用例与新增 .env 显式 mock 用例钉死该行为，版本升级若变会先红而非静默漂移。
 
-被否方案：保留排除法（已知失真 + 边际价值低）；连告警一起删（丢失本体资产，用户会把回声当真实模型）；凡 mock 都告警（显式离线调试每次被打扰，反转「显式选择不受影响」的既有承诺）。
+被否方案：保留排除法（已知失真 + 边际价值低）；连告警一起删（丢失本体资产，用户会把回声当真实模型）；凡 mock
+都告警（显式离线调试每次被打扰，反转「显式选择不受影响」的既有承诺）。
 
 ## 2026-11-20 最小 REPL：历史缝续跑，双模式分派，持久化与流式推迟
 
-背景：一次性 CLI 无法追问纠偏；多轮工具循环已在 run_loop 内，缺的是用户对话层。用户裁定下一主线从多轮对话出发，REPL 同时作为真实任务压测（#5）的载具，让窗口压力、中断丢进度、工具缺口在真实使用中暴露。
+背景：一次性 CLI 无法追问纠偏；多轮工具循环已在 run_loop 内，缺的是用户对话层。用户裁定下一主线从多轮对话出发，REPL
+同时作为真实任务压测（#5）的载具，让窗口压力、中断丢进度、工具缺口在真实使用中暴露。
 
-决定：run_loop 加可选 history（非空续跑并忽略 system，拷贝不改调用方）；新增 repl.py 会话循环（exit/quit/EOF/Ctrl-C 四路退出、空输入跳过、单轮失败不结束会话）；__main__ 的 task 改 nargs="?"，带参数走一次性（行为不变），不带进 REPL，启动行、告警、traced 执行器、finally close 两模式共用。不做持久化、resume、流式、上下文裁剪。
+决定：run_loop 加可选 history（非空续跑并忽略 system，拷贝不改调用方）；新增 repl.py 会话循环（exit/quit/EOF/Ctrl-C
+四路退出、空输入跳过、单轮失败不结束会话）； __main__ 的 task 改 nargs="?"，带参数走一次性（行为不变），不带进
+REPL，启动行、告警、traced 执行器、finally close 两模式共用。不做持久化、resume、流式、上下文裁剪。
 
-理由：历史缝复用 LoopResult.messages，核心循环不重构。一次性模式是库的本性契约（退出码 + stdout 供脚本、CI、评测消费），业界主流均保留双入口（claude -p、codex exec、aider --message、goose run），删除会破坏现有测试与 DoD 验收。单轮失败不退出是 REPL 相对一次性的真实价值。历史只增不减，刻意留压测观测窗口，压缩与状态层由失败清单驱动。流式消费方随 REPL 出现，第二批交付；动作级 HITL 批准门等 shell 类危险工具，execute_tool 回调缝届时包确认层即可，无需重构。
+理由：历史缝复用 LoopResult.messages，核心循环不重构。一次性模式是库的本性契约（退出码 + stdout
+供脚本、CI、评测消费），业界主流均保留双入口（claude -p、codex exec、aider --message、goose run），删除会破坏现有测试与 DoD
+验收。单轮失败不退出是 REPL 相对一次性的真实价值。历史只增不减，刻意留压测观测窗口，压缩与状态层由失败清单驱动。流式消费方随
+REPL 出现，第二批交付；动作级 HITL 批准门等 shell 类危险工具，execute_tool 回调缝届时包确认层即可，无需重构。
 
-被否方案：先建状态层与持久化再 REPL（无真实消费方，resume 等中断之痛）；REPL 内联进 __main__（会话逻辑无法独立离线测试）；删除一次性模式（丢自动化契约）；流式与 REPL 同批（首批膨胀，拆第二批）。
+被否方案：先建状态层与持久化再 REPL（无真实消费方，resume 等中断之痛）；REPL 内联进 __main__
+（会话逻辑无法独立离线测试）；删除一次性模式（丢自动化契约）；流式与 REPL 同批（首批膨胀，拆第二批）。
 
 ## 2026-11-20 .env 自 cwd 向上查找，直接启动必须命中（反转 cwd-only 发现语义）
 
-背景：.env 原只按 cwd 发现（pydantic-settings 默认），两次真实失败：/private/tmp 下运行找不到项目根 .env 静默落 mock；PyCharm 直接启动（cwd 落在 src/porry_agent/）同样。用户裁定：直接启动必须可用，让用户改 Working directory 是把产品责任转嫁给用户。
+背景：.env 原只按 cwd 发现（pydantic-settings 默认），两次真实失败：/private/tmp 下运行找不到项目根 .env 静默落 mock；PyCharm
+直接启动（cwd 落在 src/porry_agent/）同样。用户裁定：直接启动必须可用，让用户改 Working directory 是把产品责任转嫁给用户。
 
-决定：load_settings 自 cwd 起逐级向上查找第一个 .env（python-dotenv find_dotenv 同款语义），经 _env_file 传入；类级 env_file 删除，发现只留一条路径。找不到传 None，落默认值。
+决定：load_settings 自 cwd 起逐级向上查找第一个 .env（python-dotenv find_dotenv 同款语义），经 _env_file 传入；类级 env_file
+删除，发现只留一条路径。找不到传 None，落默认值。
 
-理由：项目树内任何位置（根、src 子目录、tests）都命中项目根 .env，IDE 直接启动与深目录启动不再依赖手工配置。向上查找是 dotenv 发现的业界标准语义，用户有既有心智模型。代价接受：可能命中无关祖先目录的 .env（如 ~/.env），与标准语义同款行为，启动行的工作目录与模型名可自证实际生效来源。
+理由：项目树内任何位置（根、src 子目录、tests）都命中项目根 .env，IDE 直接启动与深目录启动不再依赖手工配置。向上查找是 dotenv
+发现的业界标准语义，用户有既有心智模型。代价接受：可能命中无关祖先目录的 .env（如 ~/.env），与标准语义同款行为，启动行的工作目录与模型名可自证实际生效来源。
 
-被否方案：锚定包目录（安装形态包在 site-packages，用户 .env 不应在那里）；要求用户改 IDE Working directory（产品责任转嫁）；保持 cwd-only 只加警告文案（治标不治本，直接启动仍落 mock）。
+被否方案：锚定包目录（安装形态包在 site-packages，用户 .env 不应在那里）；要求用户改 IDE Working directory（产品责任转嫁）；保持
+cwd-only 只加警告文案（治标不治本，直接启动仍落 mock）。
 
 ## 2026-11-20 厂商校验线性化，报错压缩为一问题一动作（反转 11-18 平台教程条款）
 
 背景：用户评审判定 build_provider 校验链与报错又臭又冗余：_split_selection 是薄封装，known 厂商列表算两遍，密钥报错塞五行平台教程淹没诊断信息。
 
-决定：删 _split_selection 内联进 build_provider，线性五步（mock 短路 → 冒号切分 → 空模型名 → 厂商解析与查找 → 密钥）。每条报错只含一个问题与一个动作：模型名为空、未指定厂商（指路格式与 PORRY_AGENT_VENDOR）、未知厂商（列已知）、缺少密钥（点名环境变量名 + 设置后重新启动程序生效）。报错移除 export/PowerShell 教程与「去 VENDORS 加记录」的开发者指引。
+决定：删 _split_selection 内联进 build_provider，线性五步（mock 短路 → 冒号切分 → 空模型名 → 厂商解析与查找 →
+密钥）。每条报错只含一个问题与一个动作：模型名为空、未指定厂商（指路格式与
+PORRY_AGENT_VENDOR）、未知厂商（列已知）、缺少密钥（点名环境变量名 + 设置后重新启动程序生效）。报错移除 export/PowerShell 教程与「去
+VENDORS 加记录」的开发者指引。
 
-理由：薄封装与当初被删的 resolve_connection 同味，规则应在消费方旁边一处读完。报错的职责是定位问题，教程归 README；根因提示（环境变量只对设置后启动的进程生效）压缩为「设置后重新启动程序生效」保留，这是 zshrc 未 source 高频坑的关键机制，不能删。空模型名检查前移到厂商解析之前，裸空名报「模型名为空」而非「未指定厂商」，归因更准。
+理由：薄封装与当初被删的 resolve_connection 同味，规则应在消费方旁边一处读完。报错的职责是定位问题，教程归
+README；根因提示（环境变量只对设置后启动的进程生效）压缩为「设置后重新启动程序生效」保留，这是 zshrc 未 source
+高频坑的关键机制，不能删。空模型名检查前移到厂商解析之前，裸空名报「模型名为空」而非「未指定厂商」，归因更准。
 
-被否方案：保留五行平台教程（冗长淹没诊断，本条反转 11-18「说人话」的报错扩写方向，机制提示保留）；保留 _split_selection 独立函数（薄封装）；开发者指引留在报错里（用户报错不该教改代码）。
+被否方案：保留五行平台教程（冗长淹没诊断，本条反转 11-18「说人话」的报错扩写方向，机制提示保留）；保留 _split_selection
+独立函数（薄封装）；开发者指引留在报错里（用户报错不该教改代码）。
 
 ## 2026-11-20 流式输出：on_text 回调缝，首字前才重试，REPL 收尾去重
 
 背景：REPL 等整段回复生成完才显示，长任务用户面对空白屏幕；流式的消费方随 REPL（#14）出现，交互阶段第二批开工。
 
-决定：分三层。streaming.py 纯逻辑：parse_sse_data 逐行解析（空行/注释/[DONE] 返回 None），StreamAssembler 累积 content 碎片并返回新增文本，tool_calls 按 index 静默拼装，finish_reason 只记录不抛错。openai_provider.stream_complete 发同一请求带 stream:true，新文本实时交 on_text，拼完返回完整 Message；首个文本碎片吐出前的连接错误按既有退避重试，吐出后断流直接抛 ProviderError 不重试；非 200/截断/坏 JSON 与非流式同一套分类，截断文案共用常量。run_loop 加可选 on_text：非空且 provider 有 stream_complete 走流式，否则走 complete（MockProvider 自动回落）；一次性模式不传回调，stdout 契约不变。REPL 回调逐字打印（end=""、flush=True），streamed 标记决定收尾：流过只补换行不重打全文，半截失败也先补换行再报错。
+决定：分三层。streaming.py 纯逻辑：parse_sse_data 逐行解析（空行/注释/[DONE] 返回 None），StreamAssembler 累积 content
+碎片并返回新增文本，tool_calls 按 index 静默拼装，finish_reason 只记录不抛错。openai_provider.stream_complete 发同一请求带
+stream:true，新文本实时交 on_text，拼完返回完整 Message；首个文本碎片吐出前的连接错误按既有退避重试，吐出后断流直接抛
+ProviderError 不重试；非 200/截断/坏 JSON 与非流式同一套分类，截断文案共用常量。run_loop 加可选 on_text：非空且 provider 有
+stream_complete 走流式，否则走 complete（MockProvider 自动回落）；一次性模式不传回调，stdout 契约不变。REPL 回调逐字打印（end="
+"、flush=True），streamed 标记决定收尾：流过只补换行不重打全文，半截失败也先补换行再报错。
 
-理由：回调缝让 Provider Protocol 不动，Mock 与既有测试替身零改动；两条路径返回值都是 Message，历史结构一致，循环的工具执行与判停逻辑零改动。重试边界划在「用户是否已看到文本」：吐出后重试会重复打印半截话，宁可本轮失败（REPL 单轮失败不结束会话已兜底）。截断抛错放 provider 层，避免 streaming 反向 import ProviderError 成环；坏 JSON 透传 JSONDecodeError 由 provider 统一包装，纯逻辑层不自造异常。
+理由：回调缝让 Provider Protocol 不动，Mock 与既有测试替身零改动；两条路径返回值都是
+Message，历史结构一致，循环的工具执行与判停逻辑零改动。重试边界划在「用户是否已看到文本」：吐出后重试会重复打印半截话，宁可本轮失败（REPL
+单轮失败不结束会话已兜底）。截断抛错放 provider 层，避免 streaming 反向 import ProviderError 成环；坏 JSON 透传
+JSONDecodeError 由 provider 统一包装，纯逻辑层不自造异常。
 
-被否方案：Provider Protocol 加流式方法（Mock 与全部测试替身被迫跟进）；yield 事件流（调用方自行拼装，缝变复杂）；断流后也重试（重复输出）；一次性模式同样流式（无消费方价值，退出码+stdout 契约优先）；REPL 结尾重打全文（与逐字打印重复）。
+被否方案：Provider Protocol 加流式方法（Mock 与全部测试替身被迫跟进）；yield
+事件流（调用方自行拼装，缝变复杂）；断流后也重试（重复输出）；一次性模式同样流式（无消费方价值，退出码+stdout 契约优先）；REPL
+结尾重打全文（与逐字打印重复）。
 
 ## 2026-11-20 流式缝显式化：stream_complete 进 Protocol（反转同日流式 ADR 的 getattr 探测条款）
 
-背景：流式 ADR 决定 Provider Protocol 不动、run_loop 用 getattr 探测 stream_complete 回落 complete。实际代价随即显现：调用点无法被搜索（getattr 里的方法名是字符串），「支持不支持」从接口期降级到运行期，静态阅读失效。
+背景：流式 ADR 决定 Provider Protocol 不动、run_loop 用 getattr 探测 stream_complete 回落
+complete。实际代价随即显现：调用点无法被搜索（getattr 里的方法名是字符串），「支持不支持」从接口期降级到运行期，静态阅读失效。
 
-决定：Provider Protocol 同时声明 complete 与 stream_complete；MockProvider 与 RecordingProvider 给退化实现（调 complete，整段当一个碎片交 on_text）；run_loop 删 getattr，on_text 非空即直调 provider.stream_complete。「回落」概念删除。
+决定：Provider Protocol 同时声明 complete 与 stream_complete；MockProvider 与 RecordingProvider 给退化实现（调
+complete，整段当一个碎片交 on_text）；run_loop 删 getattr，on_text 非空即直调 provider.stream_complete。「回落」概念删除。
 
-理由：能力可选把分支成本转嫁给每个消费方；接口齐备后消费方只判断「调用方要不要流式」，不再判断「provider 支不支持」。退化实现比探测分支便宜：三行方法让替身成为接口完整公民，业界同款是 LangChain BaseChatModel 的 invoke/stream 双声明加基类默认适配。LoopingProvider 等只走 complete 路径的替身因结构化类型不受影响，不强制补方法。
+理由：能力可选把分支成本转嫁给每个消费方；接口齐备后消费方只判断「调用方要不要流式」，不再判断「provider
+支不支持」。退化实现比探测分支便宜：三行方法让替身成为接口完整公民，业界同款是 LangChain BaseChatModel 的 invoke/stream
+双声明加基类默认适配。LoopingProvider 等只走 complete 路径的替身因结构化类型不受影响，不强制补方法。
 
-被否方案：保留 getattr 探测（调用点不可见，本轮反转的对象）；独立 StreamProvider Protocol + isinstance runtime_checkable（仍是运行期判断，且替身被迫类型化）；共享 FakeProvider 基类（核磁盘后仅 RecordingProvider 一处需要，建基类是过度抽象）。
+被否方案：保留 getattr 探测（调用点不可见，本轮反转的对象）；独立 StreamProvider Protocol + isinstance
+runtime_checkable（仍是运行期判断，且替身被迫类型化）；共享 FakeProvider 基类（核磁盘后仅 RecordingProvider 一处需要，建基类是过度抽象）。
 
 ## 2026-11-23 适配器收敛到 openai SDK，删手写协议层与 streaming.py（反转流式纯逻辑层与 NO_PROXY 守卫条款）
 
-背景：手写 httpx 协议层（请求构造、重试循环、SSE 解析、状态码分类）与官方 SDK 能力同构，用户评审判定自维护冗余，自研面应收敛到 Agent 本体。落地前探针实证（openai 3.57.0）：SDK 依赖 httpx2 而非 httpx；重试只覆盖请求建立期（429/5xx/连接错误，max_retries=2 即最多 3 次请求），流迭代期错误不重试、以 APIConnectionError 传播；畸形 200 宽容构造出 choices=None 不抛错；厂商偏差的 dict 型 arguments 原样保留；SSE 按规范分帧（事件间空行分隔）。此前探针「SDK 吞断流」的结论是非规范 SSE 帧（单换行）造成的假象，规范帧重测已更正。
+背景：手写 httpx 协议层（请求构造、重试循环、SSE 解析、状态码分类）与官方 SDK 能力同构，用户评审判定自维护冗余，自研面应收敛到
+Agent 本体。落地前探针实证（openai 3.57.0）：SDK 依赖 httpx2 而非 httpx；重试只覆盖请求建立期（429/5xx/连接错误，max_retries=2
+即最多 3 次请求），流迭代期错误不重试、以 APIConnectionError 传播；畸形 200 宽容构造出 choices=None 不抛错；厂商偏差的 dict 型
+arguments 原样保留；SSE 按规范分帧（事件间空行分隔）。此前探针「SDK 吞断流」的结论是非规范 SSE 帧（单换行）造成的假象，规范帧重测已更正。
 
-决定：依赖新增 openai>=3.57,<4 与 httpx2>=2.16,<3，移除 httpx。openai_provider.py 重写为 SDK 版：自建 httpx2.Client 注入（timeout、follow_redirects、可注入 MockTransport），base_url 与鉴权头交 SDK 管理；保留 Message 转换、错误翻译、choices 缺失守卫与流式 finish_reason 完整性守卫。删除 streaming.py 与其测试，SSE 分帧与拼装交 SDK。删除 NO_PROXY/InvalidURL 守卫与对应用例。重试语义不变、承担者变：建立期瞬时错误由 SDK 退避重试（指数退避加抖动、尊重 Retry-After），迭代期错误一律不重试直接抛中断错。
+决定：依赖新增 openai>=3.57,<4 与 httpx2>=2.16,<3，移除 httpx。openai_provider.py 重写为 SDK 版：自建 httpx2.Client
+注入（timeout、follow_redirects、可注入 MockTransport），base_url 与鉴权头交 SDK 管理；保留 Message 转换、错误翻译、choices
+缺失守卫与流式 finish_reason 完整性守卫。删除 streaming.py 与其测试，SSE 分帧与拼装交 SDK。删除 NO_PROXY/InvalidURL
+守卫与对应用例。重试语义不变、承担者变：建立期瞬时错误由 SDK 退避重试（指数退避加抖动、尊重 Retry-After），迭代期错误一律不重试直接抛中断错。
 
-理由：协议层的正确性依赖持续跟踪厂商偏差，SDK 的维护面比单个项目宽；删手写层后自研面只剩数据契约（Message 与 wire 互转）和失败语义（翻译与守卫），两者都有真实消费方。自建 http_client 的三目的实证不变：测试注入、close 关自己的 client、错误翻译经 __cause__ 取回根因不被 SDK 包装埋掉。断流双保险：APIConnectionError 接 TCP 级断开，finish_reason 缺失接无错误的干净早停；重试边界由 SDK 的阶段划分天然保证，emitted 标记删除。NO_PROXY 守卫的根因已被上游修复（httpx2 对 [::1] 不再抛 InvalidURL），base_url 现为代码常量无用户输入路径，按保留标准删除。与 11-18「不引入 LiteLLM SDK」不冲突：openai SDK 是目标协议的官方实现，不是多厂商抽象层；该条「适配层从零吃透机制」的学习目标就此修订为收敛到 Agent 本体，协议机制已经手写阶段与探针吃透。
+理由：协议层的正确性依赖持续跟踪厂商偏差，SDK 的维护面比单个项目宽；删手写层后自研面只剩数据契约（Message 与 wire
+互转）和失败语义（翻译与守卫），两者都有真实消费方。自建 http_client 的三目的实证不变：测试注入、close 关自己的 client、错误翻译经
+__cause__ 取回根因不被 SDK 包装埋掉。断流双保险：APIConnectionError 接 TCP 级断开，finish_reason 缺失接无错误的干净早停；重试边界由
+SDK 的阶段划分天然保证，emitted 标记删除。NO_PROXY 守卫的根因已被上游修复（httpx2 对 [::1] 不再抛 InvalidURL），base_url
+现为代码常量无用户输入路径，按保留标准删除。与 11-18「不引入 LiteLLM SDK」不冲突：openai SDK
+是目标协议的官方实现，不是多厂商抽象层；该条「适配层从零吃透机制」的学习目标就此修订为收敛到 Agent 本体，协议机制已经手写阶段与探针吃透。
 
-被否方案：继续维护手写协议层（学习价值已兑现，跟踪厂商偏差的维护成本持续存在）；保留 streaming.py 作备用解析路径（无消费方，同一职责两份表示）；引 LiteLLM 替代 openai SDK（11-18 的否决理由仍成立：依赖树 churn、错误被裹进其异常体系）。
+被否方案：继续维护手写协议层（学习价值已兑现，跟踪厂商偏差的维护成本持续存在）；保留 streaming.py 作备用解析路径（无消费方，同一职责两份表示）；引
+LiteLLM 替代 openai SDK（11-18 的否决理由仍成立：依赖树 churn、错误被裹进其异常体系）。
 
 ## 2026-11-23 流式完整性判据放宽：迭代正常结束即完成（修订 finish_reason 完整性守卫条款）
 
-背景：首次真实压测（#5）即失败。线级证据：openlux 中转全程 finish_reason=null，流以 [DONE] 收尾，工具请求同样；「未见 finish_reason → 抛错」守卫把正常完成的流误判为中断。守卫来自探针假设（规范厂商发 finish_reason），真实中转违反了它。
+背景：首次真实压测（#5）即失败。线级证据：openlux 中转全程 finish_reason=null，流以 [DONE] 收尾，工具请求同样；「未见
+finish_reason → 抛错」守卫把正常完成的流误判为中断。守卫来自探针假设（规范厂商发 finish_reason），真实中转违反了它。
 
-决定：删除 finish_reason 缺失抛错分支，迭代器正常结束即视为完成；finish_reason=length 截断检查保留（有信号就拦）。对应用例替换为真实中转形状回归用例（finish_reason 全 null + [DONE] 收尾 → 正常返回）。
+决定：删除 finish_reason 缺失抛错分支，迭代器正常结束即视为完成；finish_reason=length
+截断检查保留（有信号就拦）。对应用例替换为真实中转形状回归用例（finish_reason 全 null + [DONE] 收尾 → 正常返回）。
 
-理由：SDK 迭代器只在两种情况结束——收到 [DONE]，或 HTTP 正文正常终结；真正的提前断连（chunked 正文未收完）httpx2 抛 RemoteProtocolError，走 APIConnectionError 中断路径，既有守卫接住。「干净早停且无 [DONE]」需线级插桩才能分辨，无真实失败案例支撑该成本。披露代价：对不发 finish_reason 的中转，length 截断检测失效；当前请求不带 max_tokens，截断风险低，真撞上按失败清单处理。中转另发 reasoning_content 思考碎片，适配器只输出 content 天然忽略，无需改动。
+理由：SDK 迭代器只在两种情况结束——收到 [DONE]，或 HTTP 正文正常终结；真正的提前断连（chunked 正文未收完）httpx2 抛
+RemoteProtocolError，走 APIConnectionError 中断路径，既有守卫接住。「干净早停且无 [DONE]」需线级插桩才能分辨，无真实失败案例支撑该成本。披露代价：对不发
+finish_reason 的中转，length 截断检测失效；当前请求不带 max_tokens，截断风险低，真撞上按失败清单处理。中转另发
+reasoning_content 思考碎片，适配器只输出 content 天然忽略，无需改动。
 
-被否方案：维持严格守卫（误判真实中转，首压测即阻断）；线级插桩区分 [DONE]（无真实失败案例，纯预支）；厂商档案加「是否发 finish_reason」标志（协议偏差数据化可行，当前只有一例偏差样本，等第二例再抽象）。
+被否方案：维持严格守卫（误判真实中转，首压测即阻断）；线级插桩区分 [DONE]（无真实失败案例，纯预支）；厂商档案加「是否发
+finish_reason」标志（协议偏差数据化可行，当前只有一例偏差样本，等第二例再抽象）。
 
 ## 2026-11-23 httpx2 请求日志压到 WARNING，DEBUG 跟随根级别
 
-背景：真实压测中 httpx2 的 INFO 请求日志（HTTP Request: POST ... 200 OK）以 JSON 行进 stderr，与 REPL 流式文本交错。根因：setup_logging 把根日志器设到 INFO，httpx2 请求日志按 INFO 传播到根。
+背景：真实压测中 httpx2 的 INFO 请求日志（HTTP Request: POST ... 200 OK）以 JSON 行进 stderr，与 REPL
+流式文本交错。根因：setup_logging 把根日志器设到 INFO，httpx2 请求日志按 INFO 传播到根。
 
 决定：setup_logging 末尾把 httpx2 logger 设为 WARNING；根级别为 DEBUG 时跟随 D![img.png](img.png)EBUG，保留线级诊断逃生门。
 
-理由：逐请求 INFO 对交互用户是传输噪音，失败诊断已由 ProviderError 人话报错承担，WARNING 以上足够。DEBUG 是既有配置旋钮的深诊断语义，不应无条件静音。与 httpx/openai 官方文档推荐钉 WARNING 的配方同款。硬编码 logger 名，换 HTTP 库时需同步。
+理由：逐请求 INFO 对交互用户是传输噪音，失败诊断已由 ProviderError 人话报错承担，WARNING 以上足够。DEBUG
+是既有配置旋钮的深诊断语义，不应无条件静音。与 httpx/openai 官方文档推荐钉 WARNING 的配方同款。硬编码 logger 名，换 HTTP
+库时需同步。
 
-被否方案：根级别抬到 WARNING（丢自己的 INFO 痕迹）；handler 加按名过滤的 filter（等效但比 setLevel 多一层机制）；不修容忍交错（压测已证实干扰流式阅读）。
+被否方案：根级别抬到 WARNING（丢自己的 INFO 痕迹）；handler 加按名过滤的 filter（等效但比 setLevel
+多一层机制）；不修容忍交错（压测已证实干扰流式阅读）。
 
 ## 2026-11-23 close 缝显式化：进 Provider Protocol，删入口 getattr 探测（反转 11-18「Mock 不补空 close」条款）
 
-背景：__main__.py 的 finally 经 getattr(provider, "close", None) 探测关闭，与流式批反转前的 getattr 探测同款缺陷：调用点不可搜索，「要不要关」从接口期降级到运行期。11-18 决策曾以「MockProvider 不持有资源，不为接口对称补空方法」拒绝补空 close。
+背景： __main__.py 的 finally 经 getattr (provider, "close", None) 探测关闭，与流式批反转前的 getattr
+探测同款缺陷：调用点不可搜索，「要不要关」从接口期降级到运行期。11-18 决策曾以「MockProvider 不持有资源，不为接口对称补空方法」拒绝补空
+close。
 
-决定：Provider Protocol 声明 close()；MockProvider 补空实现（不持有资源，关闭为空操作）；__main__.py 的 finally 直调 provider.close()。新增用例钉住一次性模式结束必关。
+决定：Provider Protocol 声明 close ()；MockProvider 补空实现（不持有资源，关闭为空操作）； __main__.py 的 finally 直调
+provider.close ()。新增用例钉住一次性模式结束必关。
 
-理由：延续流式显式化批确立的原则——退化实现比探测分支便宜，接口齐备后消费方不再判断能力有无。close 与 stream_complete 同为 Provider 生命周期/能力契约，收法一致；只走 complete 路径的测试替身因结构化类型不受影响。11-18 条款的担忧（空方法噪音）被三行成本与可搜索性收益压倒。
+理由：延续流式显式化批确立的原则——退化实现比探测分支便宜，接口齐备后消费方不再判断能力有无。close 与 stream_complete 同为
+Provider 生命周期/能力契约，收法一致；只走 complete 路径的测试替身因结构化类型不受影响。11-18 条款的担忧（空方法噪音）被三行成本与可搜索性收益压倒。
 
-被否方案：保留 getattr 探测（调用点不可见，本轮反转对象）；入口改用 with provider（Mock 需再补 __enter__/__exit__ 两个方法，比补一个 close 贵）；维持 11-18 条款不收（同一缺陷在流式缝已被判定不可接受，close 缝没有理由例外）。
+被否方案：保留 getattr 探测（调用点不可见，本轮反转对象）；入口改用 with provider（Mock 需再补 __enter__/ __exit__ 两个方法，比补一个
+close 贵）；维持 11-18 条款不收（同一缺陷在流式缝已被判定不可接受，close 缝没有理由例外）。
 
 ## 2026-11-25 工具层扩展为目录列举、文件查找与内容搜索，系统提示只保留通用能力契约
 
-背景：工具层首批只有 read_file 与 edit_file，真实多文件盘点中模型需要逐个猜测路径并打开文件。用户将 list_files 改为 list_directory，并新增 find_files 与 search_content 后，需要明确三者的职责边界，以及工具能力与系统提示之间的分工。
+背景：工具层首批只有 read_file 与 edit_file，真实多文件盘点中模型需要逐个猜测路径并打开文件。用户将 list_files 改为
+list_directory，并新增 find_files 与 search_content 后，需要明确三者的职责边界，以及工具能力与系统提示之间的分工。
 
-决定：list_directory 只列直属目录项并支持分页；find_files 按文件名 Glob 递归查找；search_content 按 UTF-8 文本内容检索并返回路径、行号和命中行。三者统一处理分页、结果上限、依赖目录排除与符号链接越界。系统提示不再针对具体压测场景写路径猜测或禁用文件，只保留工具清单、通用能力契约和工具结果的数据边界；edit_file 的描述明确写入授权。
+决定：list_directory 只列直属目录项并支持分页；find_files 按文件名 Glob 递归查找；search_content 按 UTF-8
+文本内容检索并返回路径、行号和命中行。三者统一处理分页、结果上限、依赖目录排除与符号链接越界。系统提示不再针对具体压测场景写路径猜测或禁用文件，只保留工具清单、通用能力契约和工具结果的数据边界；edit_file
+的描述明确写入授权。
 
-理由：目录、文件名和文件内容是不同的查询事实，分给不同工具后模型不必为了盘点读取全部文件。路径与遍历约束放在工具实现中，比依赖提示词遵守更稳定，也能随新工具复用。通用能力契约面向后续能力扩展，任务专用提示会随每个压测场景增长，并容易与用户指令冲突。搜索与列举结果必须有上限，否则工具能力越强，单次 Observation 越容易失控。
+理由：目录、文件名和文件内容是不同的查询事实，分给不同工具后模型不必为了盘点读取全部文件。路径与遍历约束放在工具实现中，比依赖提示词遵守更稳定，也能随新工具复用。通用能力契约面向后续能力扩展，任务专用提示会随每个压测场景增长，并容易与用户指令冲突。搜索与列举结果必须有上限，否则工具能力越强，单次
+Observation 越容易失控。
 
-被否方案：list_directory 递归列举（与 find_files 职责重叠，目录越大代价越高）；为每次压测增加专用提示词（缺少普遍性，且无法覆盖新的真实任务）；允许遍历依赖目录与工作区外符号链接（噪音和越界风险）；继续只靠 read_file 盘点（模型请求与工具调用成本都高）。
+被否方案：list_directory 递归列举（与 find_files
+职责重叠，目录越大代价越高）；为每次压测增加专用提示词（缺少普遍性，且无法覆盖新的真实任务）；允许遍历依赖目录与工作区外符号链接（噪音和越界风险）；继续只靠
+read_file 盘点（模型请求与工具调用成本都高）。
 
 ## 2026-11-25 记忆操作不做核心循环关键词分流，写入授权留在工具执行层
 
 背景：记忆模块尚未实现，但主循环中曾尝试按中英文关键词识别记忆意图，并配套写入授权判断。实际评审认为这会把尚未成形的记忆产品语义塞进核心循环，定制过重，也无法覆盖自然表达。
 
-决定：回退记忆关键词分流与循环内授权判断。run_loop 只负责通用的模型请求、工具执行和 Observation 回传，不识别记忆词汇。未来记忆能力以显式工具或命令接入；记忆写入权限、确认与审计在工具执行层实现。
+决定：回退记忆关键词分流与循环内授权判断。run_loop 只负责通用的模型请求、工具执行和 Observation
+回传，不识别记忆词汇。未来记忆能力以显式工具或命令接入；记忆写入权限、确认与审计在工具执行层实现。
 
 理由：关键词规则同时存在误判和漏判，改写一个说法就可能绕过；核心循环不应依赖某一种产品能力的词汇表。工具执行层已经是文件副作用与权限的边界，记忆写入同样属于副作用，放在这里可以与审计、确认和错误处理共用机制。记忆模块尚未落地，此时建设状态层或授权协议都缺少真实消费方。
 
@@ -448,29 +601,39 @@
 
 ## 2026-11-25 强度压测按场景隔离，人工故障注入不进入真实任务基线
 
-背景：一次 14 轮压测把 46 个真实重构文件与人工生成的 8MB huge_context.py 放在同一工作区和同一历史链中。大文件在末轮触发请求超限，同时其存在和禁用约束贯穿前序历史，干扰了多文件任务与历史总结的真实表现。多轮产物还曾散放在 smoke_ws 根目录，难以区分归属。
+背景：一次 14 轮压测把 46 个真实重构文件与人工生成的 8MB huge_context.py
+放在同一工作区和同一历史链中。大文件在末轮触发请求超限，同时其存在和禁用约束贯穿前序历史，干扰了多文件任务与历史总结的真实表现。多轮产物还曾散放在
+smoke_ws 根目录，难以区分归属。
 
-决定：删除人工大文件，重建不含它的干净基线。多文件重构与多轮历史、合理规模长上下文、大文件故障注入、失败恢复分别作为独立场景验证，不把任一场景的失败混入另一场景结论。每次强度压测在 smoke_ws 下按测试时间与内容简称新建目录，该次脚本、输入、基线、仓库、日志和汇总全部放入目录内。
+决定：删除人工大文件，重建不含它的干净基线。多文件重构与多轮历史、合理规模长上下文、大文件故障注入、失败恢复分别作为独立场景验证，不把任一场景的失败混入另一场景结论。每次强度压测在
+smoke_ws 下按测试时间与内容简称新建目录，该次脚本、输入、基线、仓库、日志和汇总全部放入目录内。
 
 理由：测试输入必须与其声称验证的能力属于同一类问题。人工超大文件可以用于故障注入，但不能代表真实项目规模，也不能作为合理长上下文的证据。场景隔离后，失败可以归因到具体机制，历史与文件副作用不会跨场景污染。独立目录避免覆盖旧日志，也让复跑和对比有固定边界。
 
-被否方案：继续把大文件、重构、历史总结和失败恢复串成一条长链（变量过多，失败原因无法归因）；把 14 轮跑完表述为 14 轮全部成功（末轮实际失败）；保留 smoke_ws 根目录散放产物（归属混乱且容易覆盖）；用 8MB 人工文件推断真实项目的长上下文能力（测试强度与目标不匹配）。
+被否方案：继续把大文件、重构、历史总结和失败恢复串成一条长链（变量过多，失败原因无法归因）；把 14 轮跑完表述为 14
+轮全部成功（末轮实际失败）；保留 smoke_ws 根目录散放产物（归属混乱且容易覆盖）；用 8MB 人工文件推断真实项目的长上下文能力（测试强度与目标不匹配）。
 
 ## 2026-11-26 read_file 分页与单次输出上限，search_content 按文件分组
 
-背景：read_file 原先整文件返回，读取一个大文件就会把大量字节一次性灌入上下文；search_content 的命中按平铺列表返回，同一文件多处命中时路径反复出现，既浪费 token 也不利于定位。
+背景：read_file 原先整文件返回，读取一个大文件就会把大量字节一次性灌入上下文；search_content 的命中按平铺列表返回，同一文件多处命中时路径反复出现，既浪费
+token 也不利于定位。
 
-决定：read_file 按行分页，默认 100 行、最大 500 行，char_offset 支持超长行内续读，单次输出硬上限 32000 字符；未读完时返回 next_offset 与 next_char_offset 续读坐标。search_content 同页结果按文件分组，路径只出现一次，命中行带行号缩进展示。
+决定：read_file 按行分页，默认 100 行、最大 500 行，char_offset 支持超长行内续读，单次输出硬上限 32000 字符；未读完时返回
+next_offset 与 next_char_offset 续读坐标。search_content 同页结果按文件分组，路径只出现一次，命中行带行号缩进展示。
 
-理由：上下文成本由单次 Observation 的字节数决定，分页把读多少变成模型可以逐步决策的动作，而不是被动接受整文件；硬上限保证超长行也不会突破单次输出预算，续读坐标让截断后的内容仍然可达。分组消除重复路径的 token 开销，同文件命中相邻呈现，模型据此可以直接定位编辑位置，减少二次读取。
+理由：上下文成本由单次 Observation 的字节数决定，分页把读多少变成模型可以逐步决策的动作，而不是被动接受整文件；硬上限保证超长行也不会突破单次输出预算，续读坐标让截断后的内容仍然可达。分组消除重复路径的
+token 开销，同文件命中相邻呈现，模型据此可以直接定位编辑位置，减少二次读取。
 
 被否方案：靠系统提示要求模型少读（没有执行层强制，约束不稳定）；截断输出但不给续读坐标（剩余内容不可达，模型只能猜测）；搜索结果保持平铺原始输出（路径重复计费且难以阅读）。
 
 ## 2026-11-26 run_tests 只做 pytest 进程级受限，明确不是安全沙箱
 
-背景：Agent 需要运行测试验证改动，但开放任意 shell 会把不可控命令面引入工具层；同时测试代码本身可以执行任意 Python，这一边界必须如实声明而不是假装能防住。
+背景：Agent 需要运行测试验证改动，但开放任意 shell 会把不可控命令面引入工具层；同时测试代码本身可以执行任意
+Python，这一边界必须如实声明而不是假装能防住。
 
-决定：新增 run_tests，只运行固定 pytest 命令，无 shell、不接受自定义参数；path 必须是工作区内目录或 test_*.py、*_test.py 文件；环境变量走白名单，不继承 PYTHONPATH、pytest 插件自动加载与厂商密钥；60 秒超时、64KiB 输出上限，超时终止整个进程组；测试失败作为正常结果返回退出码，超时与输出超限才是工具错误。描述明确不是安全沙箱，且只能在用户明确要求运行测试时调用。
+决定：新增 run_tests，只运行固定 pytest 命令，无 shell、不接受自定义参数；path 必须是工作区内目录或 test_*.py、*_test.py
+文件；环境变量走白名单，不继承 PYTHONPATH、pytest 插件自动加载与厂商密钥；60 秒超时、64KiB
+输出上限，超时终止整个进程组；测试失败作为正常结果返回退出码，超时与输出超限才是工具错误。描述明确不是安全沙箱，且只能在用户明确要求运行测试时调用。
 
 理由：固定命令加环境白名单把注入面收敛到参数校验一层，比过滤危险命令稳定得多；进程组终止避免超时后孙进程继续占用资源；测试失败是模型修复问题所需的信息，作为正常结果返回才能让模型看到失败详情继续工作。进程级受限防不住测试代码内部的恶意行为，所以边界写进工具描述，由写入授权契约约束调用时机。
 
@@ -480,17 +643,22 @@
 
 背景：apply_patch 首批只支持更新既有文件，真实重构需要新增、删除和重命名，且这些操作经常出现在同一批改动中，拆成多次调用会留下跨工具调用的中间态。
 
-决定：补丁格式支持 *** Add File、*** Delete File，以及 Update File 区段内的 *** Move to（允许无 hunk 的纯移动）；Add 内容行仅以 + 开头，Delete 无内容。整批先预检路径合法性、目标不存在、源文件先读、路径别名与目标冲突，全部通过后顺序写入，活动失败走内存回滚。
+决定：补丁格式支持 *** Add File、*** Delete File，以及 Update File 区段内的 *** Move to（允许无 hunk 的纯移动）；Add
+内容行仅以 + 开头，Delete 无内容。整批先预检路径合法性、目标不存在、源文件先读、路径别名与目标冲突，全部通过后顺序写入，活动失败走内存回滚。
 
-理由：增删移放进同一补丁，模型一次调用就能表达完整重构意图，跨文件一致性由工具保证而不是依赖模型自觉；整批预检把可发现的失败挪到任何写入之前，多数错误不产生副作用；移动挂在 Update 区段的目标路径上，复用同一套 hunk 匹配逻辑，内容修改与重命名在一处完成。
+理由：增删移放进同一补丁，模型一次调用就能表达完整重构意图，跨文件一致性由工具保证而不是依赖模型自觉；整批预检把可发现的失败挪到任何写入之前，多数错误不产生副作用；移动挂在
+Update 区段的目标路径上，复用同一套 hunk 匹配逻辑，内容修改与重命名在一处完成。
 
-被否方案：增删移拆成独立工具（调用次数增加，跨文件一致性失去保证）；边写边检查（失败时已写文件需要回滚，失败面扩大）；顺带支持 End of File 等扩展语法（没有真实需求，不提前建设）。
+被否方案：增删移拆成独立工具（调用次数增加，跨文件一致性失去保证）；边写边检查（失败时已写文件需要回滚，失败面扩大）；顺带支持
+End of File 等扩展语法（没有真实需求，不提前建设）。
 
 ## 2026-11-26 多文件写入采用 Journal 崩溃恢复，冲突保留外部修改
 
 背景：apply_patch 逐文件写入，内存 try/except 回滚依赖进程活着；进程在中途被 kill 或崩溃时，工作区停在改了一半的状态，比完全没改更危险，且用户不知道哪些文件被动过。
 
-决定：新增 journal.py：写入前把旧值备份与 manifest 状态机（prepared/applying/committed）落盘，工作区文件锁保护，文件与目录 fsync；启动或下次写入前扫描日志，prepared/applying 逆序回滚，committed 只清理。恢复时当前内容既非旧值也非新值则判定为外部修改，标记 needs_attention，保留现场并阻断后续写入。活动写入失败仍走内存回滚，Journal 的冲突保守策略只用于崩溃恢复。不承诺断电与硬件级绝对原子。
+决定：新增 journal.py：写入前把旧值备份与 manifest 状态机（prepared/applying/committed）落盘，工作区文件锁保护，文件与目录
+fsync；启动或下次写入前扫描日志，prepared/applying 逆序回滚，committed 只清理。恢复时当前内容既非旧值也非新值则判定为外部修改，标记
+needs_attention，保留现场并阻断后续写入。活动写入失败仍走内存回滚，Journal 的冲突保守策略只用于崩溃恢复。不承诺断电与硬件级绝对原子。
 
 理由：回滚信息落盘后，收拾残局的是下一个活着的进程，不再依赖崩溃进程的异常路径；状态机区分未写、写入中、已完成，恢复动作由落盘事实决定而不是猜测。外部修改可能是用户手工编辑，强行覆盖会造成真实数据丢失，宁可停下等人工处理。活动失败会产生写后损坏（内容既非旧也非新），这类内容必须强制回滚，若复用冲突保留策略会把自身写坏的文件误判为外部修改，破坏既有失败语义。
 
@@ -500,78 +668,218 @@
 
 背景：Journal 恢复能力落地后需要触发点：遗留事务应在进程启动时处理并告知用户结果；出现冲突或日志损坏时，要决定拒绝启动还是降级运行。
 
-决定：入口在工具构造后调用 recover_workspace，回滚与清理信息走 stdout，冲突与损坏走 stderr 警告，启动不中断；edit_file 与 apply_patch 写入前再次恢复并拦截冲突、损坏与锁占用；干净工作区不创建状态目录。.porry_agent 加入递归遍历排除名单，list_directory 仍如实显示。
+决定：入口在工具构造后调用 recover_workspace，回滚与清理信息走 stdout，冲突与损坏走 stderr 警告，启动不中断；edit_file 与
+apply_patch 写入前再次恢复并拦截冲突、损坏与锁占用；干净工作区不创建状态目录。.porry_agent 加入递归遍历排除名单，list_directory
+仍如实显示。
 
-理由：遗留事务不影响只读操作，拒绝启动会把用户锁在工作区外，连排查问题的读取能力都失去；降级为只读保留排查手段，写入拦截防止损害扩大。写入前复查覆盖启动之后新出现的遗留事务（例如并发进程崩溃）。排除状态目录避免日志备份污染搜索结果、浪费 token；list_directory 如实显示与 .git 的处理一致，保留人工检查现场的入口。
+理由：遗留事务不影响只读操作，拒绝启动会把用户锁在工作区外，连排查问题的读取能力都失去；降级为只读保留排查手段，写入拦截防止损害扩大。写入前复查覆盖启动之后新出现的遗留事务（例如并发进程崩溃）。排除状态目录避免日志备份污染搜索结果、浪费
+token；list_directory 如实显示与 .git 的处理一致，保留人工检查现场的入口。
 
-被否方案：冲突时拒绝启动（用户失去排查能力）；只在启动恢复、写入前不复查（启动后出现的遗留事务会被直接写入）；对 list_directory 也隐藏状态目录（与既有目录处理不一致，用户看不到现场）。
+被否方案：冲突时拒绝启动（用户失去排查能力）；只在启动恢复、写入前不复查（启动后出现的遗留事务会被直接写入）；对 list_directory
+也隐藏状态目录（与既有目录处理不一致，用户看不到现场）。
 
 ## 2026-11-26 apply_patch 新增与移动目标自动创建父目录
 
 背景：真实压测中模型按任务新增 tests/test_price.py，被"父目录不存在"整批拒绝；新增文件伴随新目录是真实开发常态，模型只能降级把文件放到别处，任务字面要求无法达成。
 
-决定：Add File 与 Move to 目标允许父目录缺失，预检只拒绝父路径含符号链接或存在非目录祖先；应用阶段逐层创建缺失父目录并记录在案，活动失败回滚时逆序 rmdir 清理（只删空目录，非空即保留）。预检保持无副作用。崩溃恢复只按 Journal 文件记录回滚，新建的空目录可能残留，作为已披露边界接受。
+决定：Add File 与 Move to 目标允许父目录缺失，预检只拒绝父路径含符号链接或存在非目录祖先；应用阶段逐层创建缺失父目录并记录在案，活动失败回滚时逆序
+rmdir 清理（只删空目录，非空即保留）。预检保持无副作用。崩溃恢复只按 Journal 文件记录回滚，新建的空目录可能残留，作为已披露边界接受。
 
-理由：预检阶段建目录会让"整批预检失败不产生副作用"的承诺失效；应用阶段创建并记录，回滚才能精确清理自己创建的目录。rmdir 只删空目录，外部进程放入的内容不会被误删，与 Journal 冲突保留的保守取向一致。符号链接祖先拒绝，防止借道符号链接把写入引向工作区其他位置。
+理由：预检阶段建目录会让"整批预检失败不产生副作用"的承诺失效；应用阶段创建并记录，回滚才能精确清理自己创建的目录。rmdir
+只删空目录，外部进程放入的内容不会被误删，与 Journal 冲突保留的保守取向一致。符号链接祖先拒绝，防止借道符号链接把写入引向工作区其他位置。
 
-被否方案：预检阶段创建目录（预检失败留下副作用）；把目录写进 Journal manifest（扩大事务schema，空目录残留无数据风险，收益不抵复杂度）；维持拒绝并要求模型先建目录（没有建目录工具，等于把缺口推给提示词）。
+被否方案：预检阶段创建目录（预检失败留下副作用）；把目录写进 Journal
+manifest（扩大事务schema，空目录残留无数据风险，收益不抵复杂度）；维持拒绝并要求模型先建目录（没有建目录工具，等于把缺口推给提示词）。
 
 ## 2026-11-26 冻结评测集与探索压测分工，通过率趋势作为 Agent 能力度量
 
-背景：此前每轮压测题目与判分器临时设计，只能回答"这次改动有没有 bug"，无法回答"Agent 是否变强"；功能验证与能力度量混在一起，代码持续改进缺少不动的参照系。
+背景：此前每轮压测题目与判分器临时设计，只能回答"这次改动有没有 bug"，无法回答"Agent
+是否变强"；功能验证与能力度量混在一起，代码持续改进缺少不动的参照系。
 
-决定：建 evals/ 冻结评测集：8 题来自已验证场景，题面、初始文件（SHA-256 锁定）、判分器固定，版本标识 2026-11-26。主指标只有终态正确性（每题 0/1，重复 3 次报通过率），有测试的题做 p2p 判定并防改松（基线断言数与关键数值不减）；过程指标单独记录不混入总分。执行器每次运行把代码 commit、题集版本、模型、每题通过率追加进 ledger.jsonl。改题面、fixture 或判分器必须升级版本；探索压测继续自由变题，发现修复后沉淀为下一版题目。
+决定：建 evals/ 冻结评测集：8 题来自已验证场景，题面、初始文件（SHA-256 锁定）、判分器固定，版本标识 2026-11-26。主指标只有终态正确性（每题
+0/1，重复 3 次报通过率），有测试的题做 p2p 判定并防改松（基线断言数与关键数值不减）；过程指标单独记录不混入总分。执行器每次运行把代码
+commit、题集版本、模型、每题通过率追加进 ledger.jsonl。改题面、fixture 或判分器必须升级版本；探索压测继续自由变题，发现修复后沉淀为下一版题目。
 
-理由：度量能力变化需要固定尺子，题目随代码改动会让通过率失去可比性；模型输出随机，单次通过/失败噪声大，重复执行报通过率才能区分波动与退化；模型自述不可信，判分必须独立执行并防止删断言过测试；账本记录 commit 与题集版本，趋势才能归因到具体改动。
+理由：度量能力变化需要固定尺子，题目随代码改动会让通过率失去可比性；模型输出随机，单次通过/失败噪声大，重复执行报通过率才能区分波动与退化；模型自述不可信，判分必须独立执行并防止删断言过测试；账本记录
+commit 与题集版本，趋势才能归因到具体改动。
 
-被否方案：每轮压测兼任评测（标准漂移，无法纵向比较）；过程指标计入总分（把模型波动误读为能力变化）；首版建 L3 自动归因与 LLM-as-Judge（确定性判分器已够用，不提前建设）；token 指标首版纳入（缺请求边界日志，估算不可信，如实不做）。
+被否方案：每轮压测兼任评测（标准漂移，无法纵向比较）；过程指标计入总分（把模型波动误读为能力变化）；首版建 L3 自动归因与
+LLM-as-Judge（确定性判分器已够用，不提前建设）；token 指标首版纳入（缺请求边界日志，估算不可信，如实不做）。
 
 ## 2026-11-26 平台口径定为全平台兼容，输出收集走单一跨平台代码路径
 
-背景：审查发现 run_tests 用 selectors 监听子进程输出管道，而 Windows 的 DefaultSelector 只支持 socket，run_tests 在 Windows 必然失败；journal 与 test_runner 里的 msvcrt、taskkill 等 Windows 分支从未经任何测试执行。用户明确有其他设备要运行本项目，否决了收敛 POSIX 的提议，口径定为 macOS/Linux/Windows 全兼容。
+背景：审查发现 run_tests 用 selectors 监听子进程输出管道，而 Windows 的 DefaultSelector 只支持 socket，run_tests 在 Windows
+必然失败；journal 与 test_runner 里的 msvcrt、taskkill 等 Windows 分支从未经任何测试执行。用户明确有其他设备要运行本项目，否决了收敛
+POSIX 的提议，口径定为 macOS/Linux/Windows 全兼容。
 
-决定：输出收集改为读取线程加队列的单一代码路径，三平台行为一致，删除 selectors 与 os.set_blocking 平台条件；终止与恢复路径不再用 communicate 读管道，避免与读取线程争抢同一管道。OS API 确实不同的分支保留（fcntl/msvcrt 锁、killpg/taskkill 终止、Windows 跳过目录 fsync），用 monkeypatch 平台名加桩模块的路由测试保证接线正确，真实行为由用户在 Windows 设备按验收清单闭环。权限断言平台条件化：Windows 的 os.chmod 只切换只读位，测试在 Windows 断言可写位语义而非完整权限位。
+决定：输出收集改为读取线程加队列的单一代码路径，三平台行为一致，删除 selectors 与 os.set_blocking 平台条件；终止与恢复路径不再用
+communicate 读管道，避免与读取线程争抢同一管道。OS API 确实不同的分支保留（fcntl/msvcrt 锁、killpg/taskkill 终止、Windows
+跳过目录 fsync），用 monkeypatch 平台名加桩模块的路由测试保证接线正确，真实行为由用户在 Windows 设备按验收清单闭环。权限断言平台条件化：Windows
+的 os.chmod 只切换只读位，测试在 Windows 断言可写位语义而非完整权限位。
 
-理由：双分支方案会让一半代码永远没被执行过，正是本次缺陷的成因；单一代码路径在 macOS 上就能被全部超时、截断、多块重组测试真实验证，Windows 不再有未验证的特殊路径。路由测试本机可跑，保证平台分支至少接线正确；没有 Windows CI 之前，设备验收是唯一诚实的真实验证手段。
+理由：双分支方案会让一半代码永远没被执行过，正是本次缺陷的成因；单一代码路径在 macOS 上就能被全部超时、截断、多块重组测试真实验证，Windows
+不再有未验证的特殊路径。路由测试本机可跑，保证平台分支至少接线正确；没有 Windows CI 之前，设备验收是唯一诚实的真实验证手段。
 
-被否方案：收敛为 POSIX 并删除 Windows 分支（用户有真实跨设备需求，被用户否决）；Windows 单独写一套输出读取分支（重蹈未验证代码覆辙）；声称支持 Windows 但不补验证手段（纸面适配，与本次缺陷同构）。
+被否方案：收敛为 POSIX 并删除 Windows 分支（用户有真实跨设备需求，被用户否决）；Windows 单独写一套输出读取分支（重蹈未验证代码覆辙）；声称支持
+Windows 但不补验证手段（纸面适配，与本次缺陷同构）。
 
 ## 2026-11-28 Journal 损坏输入显式校验，状态路径与备份禁止越界
 
-背景：审查发现 manifest 中的非对象条目、不可哈希状态或 kind、过深 JSON 会在恢复前触发运行时异常；backup_name 若被改成绝对路径、相对路径或符号链接，可能读到事务目录之外；Journal 状态目录自身若为符号链接，也会使写入逃逸工作区。原子写入还需要区分文件同步与目录同步的失败语义。
+背景：审查发现 manifest 中的非对象条目、不可哈希状态或 kind、过深 JSON 会在恢复前触发运行时异常；backup_name
+若被改成绝对路径、相对路径或符号链接，可能读到事务目录之外；Journal 状态目录自身若为符号链接，也会使写入逃逸工作区。原子写入还需要区分文件同步与目录同步的失败语义。
 
-决定：读取 manifest 时校验版本、状态、entries，以及每条记录的 path、kind、backup_name、new_sha256、mode、new_mode 类型和取值，backup_name 只接受数字加 .bak。所有 Journal 入口先解析并校验状态目录，拒绝符号链接路径组件和越界结果；备份目录与备份文件必须解析到事务 backups 目录下的直属普通文件。非法输入统一转换为 journal_corrupt，由恢复报告记录并阻断写入，保留现场，不自动修复。原子写入在 POSIX 先设置临时文件权限再同步和替换，Windows 只表达可写位语义；文件 fsync 失败保留旧文件并报错，目录 fsync 失败仅告警，临时文件清理和事务目录清理不遮蔽原始异常。
+决定：读取 manifest 时校验版本、状态、entries，以及每条记录的 path、kind、backup_name、new_sha256、mode、new_mode
+类型和取值，backup_name 只接受数字加 .bak。所有 Journal 入口先解析并校验状态目录，拒绝符号链接路径组件和越界结果；备份目录与备份文件必须解析到事务
+backups 目录下的直属普通文件。非法输入统一转换为 journal_corrupt，由恢复报告记录并阻断写入，保留现场，不自动修复。原子写入在
+POSIX 先设置临时文件权限再同步和替换，Windows 只表达可写位语义；文件 fsync 失败保留旧文件并报错，目录 fsync
+失败仅告警，临时文件清理和事务目录清理不遮蔽原始异常。
 
-理由：日志是外部可篡改或损坏的输入，必须在进入恢复逻辑前完成形状校验，不能依赖后续字典和集合操作恰好安全。路径与备份的解析结果必须落在预期边界内，符号链接和相对穿越不能因为 manifest 可写就被信任。文件内容是否持久化决定写入结果，目录元数据同步失败则只降低持久化保证，不应把已经完成的文件替换误报为失败；保留原始异常才能让调用方获得真实故障原因。
+理由：日志是外部可篡改或损坏的输入，必须在进入恢复逻辑前完成形状校验，不能依赖后续字典和集合操作恰好安全。路径与备份的解析结果必须落在预期边界内，符号链接和相对穿越不能因为
+manifest 可写就被信任。文件内容是否持久化决定写入结果，目录元数据同步失败则只降低持久化保证，不应把已经完成的文件替换误报为失败；保留原始异常才能让调用方获得真实故障原因。
 
-被否方案：用宽泛异常捕获掩盖所有损坏（丢失故障分类且可能继续写入）；信任 manifest 中的备份路径（允许越界读取和符号链接绕过）；把所有 fsync 失败都当作写入失败（目录同步能力差异会制造假失败）；自动删除或修复损坏日志（破坏现场证据，也可能覆盖用户外部修改）。
+被否方案：用宽泛异常捕获掩盖所有损坏（丢失故障分类且可能继续写入）；信任 manifest 中的备份路径（允许越界读取和符号链接绕过）；把所有
+fsync 失败都当作写入失败（目录同步能力差异会制造假失败）；自动删除或修复损坏日志（破坏现场证据，也可能覆盖用户外部修改）。
 
 ## 2026-12-06 移除 apply_patch 的 Journal 事务机制，改为全批预检加失败即停（反转 11-26 与 11-28 的 Journal 条款）
 
-背景：apply_patch 为崩溃恢复建了完整事务系统：旧值备份与 manifest 状态机落盘、工作区文件锁、写入前恢复扫描、失败自动回滚、崩溃后由下一个进程回滚、冲突时标记 needs_attention 并阻断写入。真实使用中崩溃恢复从未被触发，成本却按写入次数付：备份与清单落盘、写入前的恢复扫描、锁占用与日志损坏分支，以及一整套需要单独测试的状态机。多文件原子可见性与跨进程并发安全本来就不承诺，这套机制只服务"进程中途被 kill"这一条边界，而单文件原子替换已经把该边界收窄到单个文件内部。
+背景：apply_patch 为崩溃恢复建了完整事务系统：旧值备份与 manifest 状态机落盘、工作区文件锁、写入前恢复扫描、失败自动回滚、崩溃后由下一个进程回滚、冲突时标记
+needs_attention
+并阻断写入。真实使用中崩溃恢复从未被触发，成本却按写入次数付：备份与清单落盘、写入前的恢复扫描、锁占用与日志损坏分支，以及一整套需要单独测试的状态机。多文件原子可见性与跨进程并发安全本来就不承诺，这套机制只服务"进程中途被
+kill"这一条边界，而单文件原子替换已经把该边界收窄到单个文件内部。
 
-决定：删除 journal.py、启动恢复接线、写入前恢复与工作区事务锁，fcntl/msvcrt 锁分支随之删除；不创建任何状态目录、事务目录或锁文件。原子写入提取为独立的 atomic_write.py：同目录临时文件、独占创建、文件 fsync 后 os.replace、目录同步尽力而为，失败时用 target_untouched 区分「目标确认未改动」与「状态不确定」，不提供 O_TRUNC 原地写入兜底。apply_patch 保留全批预检，改为顺序提交、失败即停，PatchError 携带 applied / failed / uncertain / pending 四分类，工具层据此失效已改动路径的读取账本并渲染回执。Move 语义为先原子写入目标再删除源，源删除失败时报告部分完成，不自动恢复目标。edit_file 的写后校验回滚保留，它服务单文件原地写入，与跨文件事务无关。冻结评测删除 crash_recovery 题、判分器的 journal_clean 改为 no_state_directory，suite_version 升到 2026-12-06，回归口径由 24 次变为 7 题 × 3 = 21 次。
+决定：删除 journal.py、启动恢复接线、写入前恢复与工作区事务锁，fcntl/msvcrt 锁分支随之删除；不创建任何状态目录、事务目录或锁文件。原子写入提取为独立的
+atomic_write.py：同目录临时文件、独占创建、文件 fsync 后 os.replace、目录同步尽力而为，失败时用 target_untouched
+区分「目标确认未改动」与「状态不确定」，不提供 O_TRUNC 原地写入兜底。apply_patch 保留全批预检，改为顺序提交、失败即停，PatchError
+携带 applied / failed / uncertain / pending 四分类，工具层据此失效已改动路径的读取账本并渲染回执。Move
+语义为先原子写入目标再删除源，源删除失败时报告部分完成，不自动恢复目标。edit_file 的写后校验回滚保留，它服务单文件原地写入，与跨文件事务无关。冻结评测删除
+crash_recovery 题、判分器的 journal_clean 改为 no_state_directory，suite_version 升到 2026-12-06，回归口径由 24 次变为 7
+题 × 3 = 21 次。
 
-理由：机制成本按写入次数付，收益只在进程崩溃这一条边界上兑现，而该边界在单会话串行执行的假设下极罕见。把「失败后能收拾残局」换成「失败后精确报告谁改了什么」，模型与用户都能立刻决定下一步；代价是承认部分提交这一真实状态，而不是假装它不存在。四分类回执把状态不确定与尚未尝试分开，既不把写坏的文件谎报成成功，也不把没碰过的文件算进受影响范围。账本按 applied 与 uncertain 失效，保证模型不会基于过时内容继续编辑。已创建的新增父目录不再随失败清理，空目录残留作为已披露边界接受。
+理由：机制成本按写入次数付，收益只在进程崩溃这一条边界上兑现，而该边界在单会话串行执行的假设下极罕见。把「失败后能收拾残局」换成「失败后精确报告谁改了什么」，模型与用户都能立刻决定下一步；代价是承认部分提交这一真实状态，而不是假装它不存在。四分类回执把状态不确定与尚未尝试分开，既不把写坏的文件谎报成成功，也不把没碰过的文件算进受影响范围。账本按
+applied 与 uncertain 失效，保证模型不会基于过时内容继续编辑。已创建的新增父目录不再随失败清理，空目录残留作为已披露边界接受。
 
-被否方案：保留 Journal 只做崩溃恢复（成本按写入次数付，收益不兑现）；保留自动回滚但不落盘（进程活着才能回滚，等于回到内存 try/except，却仍要维护状态机）；失败后自动修复部分提交（修复依据与外部修改无法区分，可能覆盖用户手工编辑）；恢复完整 Journal 以支持多进程并发写入（并发需求出现时单独设计轻量锁，不恢复事务系统）；冻结评测保留 crash_recovery 题（该题验证的能力已被删除，保留会让评测与实现永久不一致）。
+被否方案：保留 Journal 只做崩溃恢复（成本按写入次数付，收益不兑现）；保留自动回滚但不落盘（进程活着才能回滚，等于回到内存
+try/except，却仍要维护状态机）；失败后自动修复部分提交（修复依据与外部修改无法区分，可能覆盖用户手工编辑）；恢复完整 Journal
+以支持多进程并发写入（并发需求出现时单独设计轻量锁，不恢复事务系统）；冻结评测保留 crash_recovery
+题（该题验证的能力已被删除，保留会让评测与实现永久不一致）。
 
 ## 2026-12-13 界面活动反馈由对话区活动行承担，阶段与耗时用界面时钟本地推进
 
-背景：真实模型端到端测量（openlux 中转、deepseek-v4.1-flash、终端 pty 里跑真实界面）显示，一轮 12.3 秒的 turn 有 9.5 秒（77%）屏幕零变化，用户观感为"一段一段间隔输出"。空白由两类时段构成：模型请求在飞 2.85 秒与 3.14 秒，工具执行 0.06 秒到 2 秒以上。直接迭代真实 SSE 单独测得首轮首片到达延迟在 2.2 到 29.1 秒之间，这段是中转排队与预填充，期间端点不产出任何 data 分片。渲染链路本身排除在外：同一 pty 探测里 25 毫秒到达节奏对应 29 毫秒帧间隔（p50），一片一帧，长回复压测（1600 片）队列积压峰值为 0，片段到界面处理滞后 p50 0.9 毫秒。
+背景：真实模型端到端测量（openlux 中转、deepseek-v4.1-flash、终端 pty 里跑真实界面）显示，一轮 12.3 秒的 turn 有 9.5
+秒（77%）屏幕零变化，用户观感为"一段一段间隔输出"。空白由两类时段构成：模型请求在飞 2.85 秒与 3.14 秒，工具执行 0.06 秒到 2
+秒以上。直接迭代真实 SSE 单独测得首轮首片到达延迟在 2.2 到 29.1 秒之间，这段是中转排队与预填充，期间端点不产出任何 data
+分片。渲染链路本身排除在外：同一 pty 探测里 25 毫秒到达节奏对应 29 毫秒帧间隔（p50），一片一帧，长回复压测（1600 片）队列积压峰值为
+0，片段到界面处理滞后 p50 0.9 毫秒。
 
-决定：在对话区末尾维护一条可覆写的活动行。阶段名由工作线程经现有消息投递机制发出：进入 run_loop 之前置"请求中"，executor 调用之前置"执行 <工具名>"，executor 返回后置回"请求中"。行尾的已持续秒数由 Transcript 自身的 0.25 秒定时器推进，不依赖任何模型输出。任何新条目落库即摘除活动行并取消定时器，首个正文片经由 begin_assistant 走同一入口因此无需单独判断；本轮结束与失败路径显式清除作为兜底。Provider Protocol、stream_complete、run_loop 均不改动，不新增配置项。
+决定：在对话区末尾维护一条可覆写的活动行。阶段名由工作线程经现有消息投递机制发出：进入 run_loop 之前置"请求中"，executor
+调用之前置"执行 <工具名>"，executor 返回后置回"请求中"。行尾的已持续秒数由 Transcript 自身的 0.25
+秒定时器推进，不依赖任何模型输出。任何新条目落库即摘除活动行并取消定时器，首个正文片经由 begin_assistant
+走同一入口因此无需单独判断；本轮结束与失败路径显式清除作为兜底。Provider Protocol、stream_complete、run_loop 均不改动，不新增配置项。
 
-理由：最长的那段空白在现有回调缝上是一个确定可推导的事实——工作线程进入 run_loop 即意味着正在等模型，executor 返回后主循环必然再发请求，因此不需要 provider 新增事件就能表达，而秒数必须来自界面时钟，因为 29.1 秒内端点一个字节都没发送，任何依赖模型输出的信号都无法填充这段。撤除点复用 _add 这个条目唯一入口，使顺序与生命周期只有一处收口，避免活动行残留在历史条目之间，也保证退出路径不会留下继续触碰已卸载组件的定时器。
+理由：最长的那段空白在现有回调缝上是一个确定可推导的事实——工作线程进入 run_loop 即意味着正在等模型，executor
+返回后主循环必然再发请求，因此不需要 provider 新增事件就能表达，而秒数必须来自界面时钟，因为 29.1
+秒内端点一个字节都没发送，任何依赖模型输出的信号都无法填充这段。撤除点复用 _add
+这个条目唯一入口，使顺序与生命周期只有一处收口，避免活动行残留在历史条目之间，也保证退出路径不会留下继续触碰已卸载组件的定时器。
 
-被否方案：状态栏承载活动信息（100 列宽度下已被模型、默认厂商、工作目录、状态四项占满，且状态栏语义是会话事实而非执行进度）；每轮预先插入占位条目再覆写（与已修复的条目顺序语义冲突，且轮数未知需要猜测上界）；把节奏信号推迟到透传思考增量之后一起做（透传填不了首片到达前的空白，且需要反转既有条款，与本批风险无关）；把正文显示节流合进本批（节流会人为让屏幕落后于模型，代价需单独评审）。挂起待评审三项，由用户在落地前拍板：活动行摘除时是否留下一条耗时记录、定时器节奏取值、阶段名是否细化到轮次。
+被否方案：状态栏承载活动信息（100
+列宽度下已被模型、默认厂商、工作目录、状态四项占满，且状态栏语义是会话事实而非执行进度）；每轮预先插入占位条目再覆写（与已修复的条目顺序语义冲突，且轮数未知需要猜测上界）；把节奏信号推迟到透传思考增量之后一起做（透传填不了首片到达前的空白，且需要反转既有条款，与本批风险无关）；把正文显示节流合进本批（节流会人为让屏幕落后于模型，代价需单独评审）。挂起待评审三项，由用户在落地前拍板：活动行摘除时是否留下一条耗时记录、定时器节奏取值、阶段名是否细化到轮次。
 
 ## 2026-12-13 流式分片实测形状修正 11-23 与 11-20 条款的前提，思考与工具参数增量的界面消费挂起待评审
 
-背景：2026-11-23 条目把中转的 reasoning_content 记为"适配器只输出 content 天然忽略，无需改动"，2026-11-20 条目把 tool_calls 定为"按 index 静默拼装"并否掉 yield 事件流方案。这两条判断当时的依据是协议正确性，未考察分片的到达形状。本轮用同一端点做长参数样本复测：一轮 35.93 秒，reasoning_content 306 片、1467 字，跨 6.84 秒到达，平均 22 毫秒一片、约 4.8 字一片，整段落在按现有实现屏幕完全空白的时间窗内；另一轮 14.54 秒，tool_calls 616 片、28927 字，跨 4.90 秒增量到达，约 47 字一片；另有三个短参数样本的 tool_calls 为单片 155 到 164 字、落在整轮最后一刻。同时正文一旦开始即以约 620 字每秒到达（1743 字、228 片、2.82 秒），远超人眼跟读速度，界面逐片刷新但观感等同整段输出。
+背景：2026-11-23 条目把中转的 reasoning_content 记为"适配器只输出 content 天然忽略，无需改动"，2026-11-20 条目把 tool_calls
+定为"按 index 静默拼装"并否掉 yield 事件流方案。这两条判断当时的依据是协议正确性，未考察分片的到达形状。本轮用同一端点做长参数样本复测：一轮
+35.93 秒，reasoning_content 306 片、1467 字，跨 6.84 秒到达，平均 22 毫秒一片、约 4.8 字一片，整段落在按现有实现屏幕完全空白的时间窗内；另一轮
+14.54 秒，tool_calls 616 片、28927 字，跨 4.90 秒增量到达，约 47 字一片；另有三个短参数样本的 tool_calls 为单片 155 到 164
+字、落在整轮最后一刻。同时正文一旦开始即以约 620 字每秒到达（1743 字、228 片、2.82 秒），远超人眼跟读速度，界面逐片刷新但观感等同整段输出。
 
-决定：本条只记录证据与结论方向，不改动 provider 代码。结论是"只有 content 存在实时消费方"这一前提不再成立：思考增量与工具参数首片是界面阶段反馈的有效信号源，透传它们在协议上是可以确定的改动，但接口形态未定。因此本轮界面实现按上一条的本地节奏方案落地，不依赖这两类增量；界面消费思考内容与工具参数增量作为独立批次评审，评审通过时以反转条款的形式点名本条与 11-23、11-20 的相关裁定。
+决定：本条只记录证据与结论方向，不改动 provider 代码。结论是"只有 content
+存在实时消费方"这一前提不再成立：思考增量与工具参数首片是界面阶段反馈的有效信号源，透传它们在协议上是可以确定的改动，但接口形态未定。因此本轮界面实现按上一条的本地节奏方案落地，不依赖这两类增量；界面消费思考内容与工具参数增量作为独立批次评审，评审通过时以反转条款的形式点名本条与
+11-23、11-20 的相关裁定。
 
-理由：这两类数据已经在链路上到达，丢弃发生在 openai_provider.py 的 stream_complete 里只判 delta.content 的分支，不在网络或 SDK 层，因此不存在"无法获得"的约束，只有"是否显示"的取舍。显示属于界面层消费，不回喂模型、不进历史，与 Codex 和 Claude Code 的做法一致，因此不会触动既有历史结构与判停逻辑；但把 on_text 单一回调扩展为多类信号，是对 11-20 已否决过的接口形态重新开门，需要单独论证而不是并入界面批次顺带完成。工具参数两种到达形态都存在，所以任何基于增量的界面设计必须对"逐片到达"与"末刻整块"同时成立，不能假定一定是增量。
+理由：这两类数据已经在链路上到达，丢弃发生在 openai_provider.py 的 stream_complete 里只判 delta.content 的分支，不在网络或
+SDK 层，因此不存在"无法获得"的约束，只有"是否显示"的取舍。显示属于界面层消费，不回喂模型、不进历史，与 Codex 和 Claude Code
+的做法一致，因此不会触动既有历史结构与判停逻辑；但把 on_text 单一回调扩展为多类信号，是对 11-20
+已否决过的接口形态重新开门，需要单独论证而不是并入界面批次顺带完成。工具参数两种到达形态都存在，所以任何基于增量的界面设计必须对"逐片到达"与"末刻整块"同时成立，不能假定一定是增量。
 
-被否方案：本批顺带透传 reasoning_content（收益被三个短样本误判为 0.4 秒量级，实测长样本达 6.84 秒，但接口形态未经评审，先改代码会把形态提前锁定）；以"参数逐字显示"为设计前提（单片整块样本已证伪该前提的普适性）；沿用 11-20 对 yield 事件流的否决直接关闭讨论（该否决的依据是回调缝让 Provider Protocol 不动、测试替身零改动，如今出现第二类和第三类消费方，依据需重新检验）；把正文按到达速度原样显示视为已满足流式要求（实测到达速度下无逐字可读性，需单独评审显示节流）。
+被否方案：本批顺带透传 reasoning_content（收益被三个短样本误判为 0.4 秒量级，实测长样本达 6.84
+秒，但接口形态未经评审，先改代码会把形态提前锁定）；以"参数逐字显示"为设计前提（单片整块样本已证伪该前提的普适性）；沿用 11-20
+对 yield 事件流的否决直接关闭讨论（该否决的依据是回调缝让 Provider Protocol
+不动、测试替身零改动，如今出现第二类和第三类消费方，依据需重新检验）；把正文按到达速度原样显示视为已满足流式要求（实测到达速度下无逐字可读性，需单独评审显示节流）。
+
+## 2026-12-14 适配器发出思考增量与工具名信号，界面按阶段消费（反转 11-23 的 reasoning_content 条款与 11-20 的静默拼装裁定）
+
+背景：11-23 条目把中转的 reasoning_content 记为"适配器只输出 content 天然忽略，无需改动"，11-20 条目把 tool_calls 定为按
+index 静默拼装。本轮用同一端点复测分片到达形状，长思考样本得 521 片、9064 字、跨 15.24 秒到达，全部落在屏幕零变化的时间窗内；短样本为
+3 片（集中在同一时刻）与 11 片（跨 0.28 秒），量级相差两个数量级。工具参数两种形态并存：长参数样本工具名比参数拼装完成早 7.90
+秒，三个短参数样本为单片整块、名字仅比参数早 0.15 到 0.26 秒。据此，"只有 content
+存在实时消费方"的前提不再成立：思考增量与工具名首片是界面阶段反馈的有效信号源，丢弃发生在 openai_provider.py 中只判
+delta.content 的分支，不在网络或 SDK 层。
+
+决定：在 messages.py 新增 ReasoningDelta 与 ToolCallNamed 两个模型及 StreamProgress 联合类型，openai_provider.stream_complete
+新增可选回调参数 on_progress，在拿到非空 reasoning_content 时发出思考增量、在某个 index
+首次取得函数名时发出一次工具名信号；工具参数继续静默拼装，不发出增量。类型定义放在 messages.py 而非 provider.py，因为
+provider.py 导入 openai_provider.py，反向导入构成环。run_loop 新增 on_progress 参数并原样转发给 stream_complete，无条件传入（即使为
+None），不写"为 None 就不传"的分支。这两类信号只用于界面显示，不写入历史、不回喂模型、不参与停止判定，Provider Protocol 与
+MockProvider 签名同步扩展，7 个测试替身随之跟进。界面侧的消费在下一条记录。
+
+理由：显示类信号与历史类数据走同一条回调会迫使界面理解消息结构，而现有 on_text
+已经承担正文实时输出，另开一条窄缝即可表达差异，代价是测试替身的签名同步，这个代价正是拆成两批交付的原因。思考内容不进历史符合端点语义：reasoning_content
+不属于 assistant
+消息正文，回喂会污染上下文且部分中转会拒绝。工具名首片而非参数增量作为信号，因为两种到达形态都已被实测证实，任何依赖"参数逐片到达"的界面设计在单片整块样本上会退化，而工具名在两种形态下都早于参数完成。实测（同一
+prompt、同一端点、改动前后对照）：界面首个可见信号从 11.33 秒提前到 3.24 秒，大于 1.0 秒的零变化窗口总时长从 12.57 秒降到
+4.87 秒；短思考样本收益接近零，总时长差异主要来自端点延迟波动，不计入本批收益。
+
+被否方案：改用异步生成器或 yield 事件流（11-20 的否决理由部分仍然成立——回调缝让 Provider Protocol
+的返回类型不变、判停与历史构建无需重写，此时出现三类消费方不足以推翻）；把思考全文直接显示进对话区（需要折叠与全文回看机制，与工具结果展示是同一套，独立批次）；把
+reasoning 增量写进 assistant 消息（端点不回喂，且改变历史结构）；在 run_loop
+内按关键词或模型名分流是否转发（属于用模型弱点补偿，违反"模型失败先作为观测事实记录"）。
+
+## 2026-12-14 活动行尾窗显示推理最新片段，秒表与尾窗共用节拍、以拍数分频独立控速
+
+背景：上一条透传的思考增量在界面侧仍被丢弃，tui 的 on_progress 只把事件译成阶段名，event.text
+未使用，用户观感是"看不到推理内容"。同时暴露一个耦合：D1a 的活动行定时器（0.25
+秒）原本只为已持续秒数而存在，尾窗若搭同一趟车可做到零额外帧，代价是尾窗刷新速率被秒表速率绑死。把 interval 调到 0.6
+秒实测：终端帧从 93 降到 60、尾窗速率从 120 字每秒降到 50，但秒表读数步进恒为 0.6（显示序列 0.0 0.6 1.2 1.8 2.4
+3.0），一位小数的计时读数变成跳号，两个观感目标互相牺牲。
+
+决定：set_activity 增加 detail 参数，同阶段重复调用只更新字段并立即返回，不触发重绘；tui 侧把 ReasoningDelta 累积为最近 30
+个字符的尾窗（按空白归一后取尾），把 ToolCallNamed 译成"准备 <工具名>"，均经现有消息投递发往界面。尾窗与秒表共用同一个 0.25
+秒定时器，但用拍数分频独立控速：新增 _shown_detail（本帧要画的文本）与 _activity_ticks，每 3 拍（0.75 秒）才把最新值取到 _
+shown_detail，秒表仍每拍刷新；进入新阶段时拍数与已显示尾窗同时清零，第一拍直接显示当前尾窗，避免新阶段出现空窗。30
+字的取值来自显示宽度核算：前缀"思考中 · 8.2s｜"占 15 列，30 个中文字符占 60 列，合计 75 列，在 80 列终端下不折行。11-13
+挂起三项中的定时器节奏取值就此定为 0.25 秒；活动行摘除时是否留下一条耗时记录、阶段名是否细化到轮次仍未拍板，继续挂起。
+
+理由：重绘次数由定时器个数决定，不由刷新哪个字段决定，因此把两个速率不同的显示目标拆成两个定时器会把帧数加回去（活动行每秒 4
+帧加 10 帧），且两个字段互不可见、无法保证同一帧内一致；保留单一节拍、在渲染函数内部用拍数决定是否推进，实测终端帧数改动前后同为
+92 次、同为 60.9 KB，尾窗在屏变化次数从 56 降到 19（4.0 次每秒降到 1.4 次每秒），秒表读数步进仍为 0.2 与 0.3
+交替。同阶段早退是零额外帧的前提：固定工作量 600 片的对照里，无早退直转让终端帧增加 567 次、字节增加 89.7 KB（3.2 KB 每秒升到
+7.9），加早退后同一负载只增加 1 帧、0.2 KB。尾窗长度上限用字符数而非列数，因为中文列宽恒为 2 已被该场景接受，混合内容的列宽核算留给折叠批次统一处理。
+
+被否方案：调大共用 interval
+换取尾窗可读性（实测让秒表跳号，用一个观感换另一个）；为尾窗单开一个定时器（帧数加回去，且与秒表不在同一帧取值）；把尾窗做成阶段名后固定不变的静态提示（丢失推理在推进这一核心信息）；正文式逐段追加思考全文（对话区条目会持续增长，需要折叠与回看机制，与工具结果属同一问题，独立批次）。已知未解三项一并留给折叠批次：尾窗只能看到最新
+30 字、截断可能落在词中、窄终端下折行。
+
+## 2026-12-14 正文重绘设帧率上限，明确帧率上限与文本速率是两件事
+
+背景：11-13 把"正文按到达速度原样显示"记为需单独评审。本轮实测固定负载（600 片 × 5 字）：终端帧数与片数几乎一比一（片率 20 至
+40 每秒时分别为 695 与 668 帧），按正文字长分桶的每帧成本从 0.86 KB 上升到 1500 字后的 5.8 KB
+并趋于平台，即每帧成本随字长线性增长直到被视口高度封颈。总写入等于帧数乘以帧成本，真实端点下一轮 2472 字正文产生 1550 KB
+终端写入（627 KB 每千字）。另据框架核查，所依赖的 Textual 版本全包无 refresh_per_second，refresh 只置脏标记并在下个空闲事件合并，同一
+tick 内的多次更新合为一帧，但跨 tick 的到达不提供帧率上限，因此控帧只能在调用侧做。
+
+决定：Transcript 的 append_assistant 不再在到达时重绘，改为只把片段追加到 _
+assistant_pending；该条目的第一段仍然立即上屏，避免条目挂载后出现空窗；其余片段由独立的 0.1
+秒定时器一次性冲刷到屏幕，冲刷时把已上屏文本与剩余片段合并后整体更新一次。_assistant_text
+的语义由"累计文本"改为"已上屏文本"，唯一写入点是冲刷函数。end_assistant
+先停表再冲刷剩余片段，因此新条目挂载、本轮结束与中断三条路径都不会吞掉尾巴。每拍配额取"当前全部积压"而非固定字数，唯一的旋钮是帧率上限，正文显示速率仍然等于端点到达速率。tui、loop、REPL
+与 ApprovalBridge 均不改动。
+
+理由：帧成本已被视口高度封颈，无法在不改变条目结构的前提下继续下降，可动的只有帧数，把 10
+次每秒设为上限即把重绘次数从跟随片率改为跟随节拍，实测每千字终端写入从 627 KB 降到 285 KB，正文重绘速率从 60.4 次每秒稳定到
+9.6，固定负载下终端帧从 481 降到 172、总写入从 2059 KB 降到 780
+KB。配额取全部积压是为了不引入画面落后：帧率上限决定"多久画一次"，不决定"一次出多少字"，后者是文本速率，属于独立的产品取舍。实测该设计下流式期间积压峰值
+188 字（即最多落后一个节拍）、收尾滞后 0 毫秒，观感代价是单帧出字从 5 字变为最多 40 至 188 字，即由逐字爬动变成小块出现。
+
+被否方案：每拍固定字数（这是文本速率控制，画面会落后于模型，本轮结束时需要继续打字或集中冲刷，作为独立批次评审，正是当前挂起的逐字打印诉求）；定稿前只显示尾部若干行的窗口化条目（每帧成本已封颈，收益有限，且与已修复的条目顺序与定稿语义冲突）；与活动行共用
+0.25 秒定时器（正文每秒 4
+次刷新观感断裂，两个速率确有不同消费方，与上一条的共用原则不矛盾：上一条是同一目标内部的两个字段共用节拍、分频控速，本条是两个目标的帧率本身不同）；请求框架提供帧率上限（当前依赖版本无该能力，且把控制权交给框架会让正文与活动行的速率无法分别设定）。挂起：正文逐字打印的目标速率与积压追赶策略待用户拍板，作为下一批次。

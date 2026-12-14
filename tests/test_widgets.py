@@ -97,6 +97,45 @@ async def test_transcript_append_without_begin_starts_entry():
 
 
 @pytest.mark.asyncio
+async def test_assistant_first_fragment_paints_at_once_then_batches():
+    """第一段立刻上屏，后续片段攒到节拍再画，不是一片一帧。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_assistant("开头")
+        assert _entries(transcript) == ["助手：开头"]
+
+        transcript.append_assistant("第二段")
+        assert transcript._assistant_pending == "第二段"
+        assert transcript._assistant_timer is not None
+        assert _entries(transcript) == ["助手：开头"]
+
+        await pilot.pause(0.15)
+        assert _entries(transcript) == ["助手：开头第二段"]
+        assert transcript._assistant_pending == ""
+
+
+@pytest.mark.asyncio
+async def test_end_assistant_flushes_pending_and_stops_timer():
+    """收尾必须把剩余片段冲上屏幕并停表，新条目不会截断正文。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_assistant("开头")
+        transcript.append_assistant("中间")
+        transcript.end_assistant()
+
+        assert transcript._assistant_timer is None
+        assert transcript._assistant_pending == ""
+        assert _entries(transcript) == ["助手：开头中间"]
+
+        transcript.add_tool_call("read_file", "{}")
+        await pilot.pause(0.3)
+        assert _entries(transcript) == [
+            "助手：开头中间",
+            "[tool] read_file {}",
+        ]
+
+
+@pytest.mark.asyncio
 async def test_transcript_drops_empty_assistant_entry():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
@@ -326,6 +365,7 @@ async def test_set_activity_same_phase_does_not_restart_clock():
         assert transcript._activity is widget
         assert transcript._activity_timer is timer
         assert len(transcript.query(".activity")) == 1
+
 
 @pytest.mark.asyncio
 async def test_activity_detail_refreshes_by_timer_without_resetting_clock():
