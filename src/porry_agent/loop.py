@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from porry_agent.messages import Message, ToolCall
+from porry_agent.messages import Message, StreamProgress, ToolCall
 from porry_agent.provider import Provider
 
 CANCELLED_TOOL_RESULT = "[未执行 cancelled] 收到停止请求，该工具调用未执行。"
@@ -44,11 +44,13 @@ def run_loop(
     execute_tool: Callable[[ToolCall], str] | None = None,
     history: list[Message] | None = None,
     on_text: Callable[[str], None] | None = None,
+    on_progress: Callable[[StreamProgress], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> LoopResult:
     """跑 think→act→observe 循环，模型不再请求工具即完成，max_turns 兜底。
 
     on_text 非空走流式，文本碎片实时回调；否则走 complete。
+    on_progress 原样转给 stream_complete，只承载显示信号，不影响历史与停止判定。
     两条路径产出的历史结构一致。
     should_stop 非空时在每次模型请求前和每个工具调用前询问，返回 True 即停止：
     未执行的工具调用各补一条 CANCELLED_TOOL_RESULT，保持调用与结果成对，
@@ -69,7 +71,9 @@ def run_loop(
                 messages=messages, turns=turn - 1, stop_reason="cancelled"
             )
         if on_text is not None:
-            reply = provider.stream_complete(messages, on_text=on_text)
+            reply = provider.stream_complete(
+                messages, on_text=on_text, on_progress=on_progress
+            )
         else:
             reply = provider.complete(messages)
         _validate_tool_calls(reply.tool_calls)

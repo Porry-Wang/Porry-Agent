@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from porry_agent.messages import Message, ToolCall
+from porry_agent.messages import Message, ReasoningDelta, ToolCall, ToolCallNamed
 from porry_agent.provider import MockProvider
 from porry_agent.loop import CANCELLED_TOOL_RESULT, LoopError, run_loop
 from porry_agent.tools import build_default_tools, make_executor, render_system_prompt
@@ -27,14 +27,33 @@ class ScriptedProvider:
     def complete(self, messages: list[Message]) -> Message:
         self.step += 1
         if self.step == 1:
-            return Message(role="assistant", tool_calls=[ToolCall(
-                id="c1", name="read_file",
-                arguments=json.dumps({"path": "a.txt"}))])
+            return Message(
+                role="assistant",
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="read_file",
+                        arguments=json.dumps({"path": "a.txt"}),
+                    )
+                ],
+            )
         if self.step == 2:
-            return Message(role="assistant", tool_calls=[ToolCall(
-                id="c2", name="edit_file",
-                arguments=json.dumps({
-                    "path": "a.txt", "old_string": "world", "new_string": "there"}))])
+            return Message(
+                role="assistant",
+                tool_calls=[
+                    ToolCall(
+                        id="c2",
+                        name="edit_file",
+                        arguments=json.dumps(
+                            {
+                                "path": "a.txt",
+                                "old_string": "world",
+                                "new_string": "there",
+                            }
+                        ),
+                    )
+                ],
+            )
         return Message(role="assistant", content="done")
 
 
@@ -47,8 +66,11 @@ def test_single_turn_completes():
 
 def test_max_turns_stops_and_pairs_results():
     result = run_loop(
-        LoopingProvider(), "go", max_turns=3,
-        execute_tool=lambda call: f"done:{call.name}")
+        LoopingProvider(),
+        "go",
+        max_turns=3,
+        execute_tool=lambda call: f"done:{call.name}",
+    )
     assert result.stop_reason == "max_turns"
     assert result.turns == 3
     assert len(result.messages) == 7  # 1 user + 3 assistant + 3 tool
@@ -94,7 +116,7 @@ def test_invalid_tool_call_batch_rejected_before_execution(calls, message):
 
 def test_stream_invalid_tool_call_batch_rejected_before_execution():
     class InvalidStreamingProvider:
-        def stream_complete(self, messages, *, on_text):
+        def stream_complete(self, messages, *, on_text, on_progress=None):
             return Message(
                 role="assistant",
                 tool_calls=[ToolCall(id="", name="noop")],
@@ -156,9 +178,12 @@ def test_end_to_end_file_edit(tmp_path):
     tools = build_default_tools(tmp_path)
 
     result = run_loop(
-        ScriptedProvider(), "把 world 改成 there", max_turns=5,
+        ScriptedProvider(),
+        "把 world 改成 there",
+        max_turns=5,
         system=render_system_prompt(tools),
-        execute_tool=make_executor(tools))
+        execute_tool=make_executor(tools),
+    )
 
     assert result.stop_reason == "completed"
     assert result.turns == 3
@@ -172,8 +197,9 @@ def test_end_to_end_file_edit(tmp_path):
 
 def test_history_continues_across_calls():
     first = run_loop(MockProvider(), "第一问", max_turns=5, system="s")
-    second = run_loop(MockProvider(), "第二问", max_turns=5,
-                      system="s", history=first.messages)
+    second = run_loop(
+        MockProvider(), "第二问", max_turns=5, system="s", history=first.messages
+    )
     contents = [m.content for m in second.messages]
     assert "第一问" in contents and "mock: 第一问" in contents
     assert second.messages[-1].content == "mock: 第二问"
@@ -182,8 +208,9 @@ def test_history_continues_across_calls():
 
 def test_history_ignores_system_param():
     first = run_loop(MockProvider(), "一", max_turns=5, system="原系统")
-    second = run_loop(MockProvider(), "二", max_turns=5,
-                      system="新系统", history=first.messages)
+    second = run_loop(
+        MockProvider(), "二", max_turns=5, system="新系统", history=first.messages
+    )
     assert second.messages[0].content == "原系统"
     assert "新系统" not in [m.content for m in second.messages]
 
@@ -198,7 +225,7 @@ def test_history_not_mutated():
 class StreamingProvider:
     """流式剧本：把「你好」拆两片回调；complete 置毒，走了就炸。"""
 
-    def stream_complete(self, messages, *, on_text):
+    def stream_complete(self, messages, *, on_text, on_progress=None):
         on_text("你")
         on_text("好")
         return Message(role="assistant", content="你好")
@@ -213,14 +240,13 @@ class DualProvider:
     def complete(self, messages):
         return Message(role="assistant", content="走 complete")
 
-    def stream_complete(self, messages, *, on_text):
+    def stream_complete(self, messages, *, on_text, on_progress=None):
         raise AssertionError("不应走流式路径")
 
 
 def test_on_text_uses_stream():
     fragments = []
-    result = run_loop(StreamingProvider(), "hi", max_turns=5,
-                      on_text=fragments.append)
+    result = run_loop(StreamingProvider(), "hi", max_turns=5, on_text=fragments.append)
     assert fragments == ["你", "好"]
     assert result.stop_reason == "completed"
     assert result.messages[-1].content == "你好"
@@ -228,8 +254,7 @@ def test_on_text_uses_stream():
 
 def test_mock_streams_single_fragment():
     fragments = []
-    result = run_loop(MockProvider(), "hi", max_turns=5,
-                      on_text=fragments.append)
+    result = run_loop(MockProvider(), "hi", max_turns=5, on_text=fragments.append)
     assert fragments == ["mock: hi"]
     assert result.messages[-1].content == "mock: hi"
 
@@ -261,12 +286,10 @@ def test_stop_before_first_request_skips_model_call():
         def complete(self, messages):
             raise AssertionError("不应请求模型")
 
-        def stream_complete(self, messages, *, on_text):
+        def stream_complete(self, messages, *, on_text, on_progress=None):
             raise AssertionError("不应请求模型")
 
-    result = run_loop(
-        ExplodingProvider(), "go", max_turns=3, should_stop=lambda: True
-    )
+    result = run_loop(ExplodingProvider(), "go", max_turns=3, should_stop=lambda: True)
 
     assert result.stop_reason == "cancelled"
     assert result.turns == 0
@@ -392,10 +415,37 @@ def test_cancelled_history_continues_next_turn():
         execute_tool=execute,
         should_stop=lambda: stop["value"],
     )
-    second = run_loop(
-        MockProvider(), "下一问", max_turns=3, history=cancelled.messages
-    )
+    second = run_loop(MockProvider(), "下一问", max_turns=3, history=cancelled.messages)
 
     assert cancelled.stop_reason == "cancelled"
     assert second.stop_reason == "completed"
     assert second.messages[-1].content == "mock: 下一问"
+
+
+def test_on_progress_forwarded_and_kept_out_of_history():
+    """显示信号原样转给 provider，不进历史。"""
+    seen = []
+
+    class ProgressProvider:
+        def complete(self, messages):
+            raise AssertionError("不应走非流式路径")
+
+        def stream_complete(self, messages, *, on_text, on_progress=None):
+            on_progress(ReasoningDelta(text="先想"))
+            on_progress(ToolCallNamed(index=0, name="read_file"))
+            on_text("好")
+            return Message(role="assistant", content="好")
+
+    result = run_loop(
+        ProgressProvider(),
+        "hi",
+        max_turns=3,
+        on_text=lambda text: None,
+        on_progress=seen.append,
+    )
+
+    assert seen == [
+        ReasoningDelta(text="先想"),
+        ToolCallNamed(index=0, name="read_file"),
+    ]
+    assert [m.content for m in result.messages if m.role == "assistant"] == ["好"]

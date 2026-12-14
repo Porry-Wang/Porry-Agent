@@ -17,7 +17,7 @@ class RecordingProvider:
             raise reply
         return reply
 
-    def stream_complete(self, messages, *, on_text):
+    def stream_complete(self, messages, *, on_text, on_progress=None):
         reply = self.complete(messages)
         on_text(reply.content)
         return reply
@@ -91,7 +91,7 @@ class StreamingProvider:
     def __init__(self, turns: list[list]) -> None:
         self._turns = list(turns)
 
-    def stream_complete(self, messages, *, on_text):
+    def stream_complete(self, messages, *, on_text, on_progress=None):
         events = self._turns.pop(0)
         for event in events:
             if isinstance(event, Exception):
@@ -109,7 +109,7 @@ class ToolThenStreamProvider:
     def __init__(self) -> None:
         self.turn = 0
 
-    def stream_complete(self, messages, *, on_text):
+    def stream_complete(self, messages, *, on_text, on_progress=None):
         self.turn += 1
         if self.turn == 1:
             on_text("我先读文件。")
