@@ -89,6 +89,41 @@ _TOKEN_PREFIX_RE = re.compile(
 
 ASCII_WORD_CHARS = frozenset(ascii_letters + digits + "_-")
 LINE_BREAK_TABLE = str.maketrans("\n\r\t\v\f", "     ")
+_ENTRY_PREFIXES = {
+    "user": ("你：",),
+    "assistant": ("助手：", "助手（未完成）："),
+    "error": ("[错误]",),
+    "notice": ("[提示]",),
+}
+_TOOL_STATE_CLASSES = ("tool-success", "tool-error", "tool-timeout")
+_STATUS_CLASSES = (
+    "state-idle",
+    "state-running",
+    "state-awaiting-approval",
+    "state-cancelling",
+    "state-exiting",
+)
+
+
+def _entry_text(content: str, entry_kind: str) -> Text:
+    """只强调条目前缀，正文继续按普通文本渲染。"""
+    text = Text(content)
+    for prefix in _ENTRY_PREFIXES.get(entry_kind, ()):
+        if content.startswith(prefix):
+            text.stylize("bold", 0, len(prefix))
+            break
+    return text
+
+
+def _tool_state_class(result: ToolResult | None) -> str:
+    """把结构化工具回执映射到展示状态类。"""
+    if result is None:
+        return ""
+    if result.ok:
+        return "tool-success"
+    if result.error_type == "command_timeout":
+        return "tool-timeout"
+    return "tool-error"
 
 
 def redact_text(text: str) -> str:
@@ -199,18 +234,32 @@ class StatusBar(Static):
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
+    StatusBar.state-running {
+        color: $accent;
+    }
+    StatusBar.state-awaiting-approval {
+        color: $warning;
+    }
+    StatusBar.state-cancelling,
+    StatusBar.state-exiting {
+        color: $error;
+    }
     """
 
     def __init__(self, *, model: str, vendor: str | None, workspace: Path) -> None:
-        super().__init__(Text(""))
+        super().__init__(Text(""), classes="state-idle")
         self._model = model
         self._vendor = vendor or "未设置"
         self._workspace = str(workspace)
         self._state = "空闲"
         self._refresh_status()
 
-    def set_state_label(self, label: str) -> None:
+    def set_state(self, state: str, label: str) -> None:
+        """更新状态文案与语义样式类。"""
         self._state = label
+        for class_name in _STATUS_CLASSES:
+            self.remove_class(class_name)
+        self.add_class(f"state-{state.replace('_', '-')}")
         self._refresh_status()
 
     def on_mount(self) -> None:
@@ -241,6 +290,36 @@ class Transcript(VerticalScroll):
     Transcript .entry {
         height: auto;
     }
+    Transcript .user {
+        background: $surface;
+        padding: 0 1;
+        margin: 1 0;
+    }
+    Transcript .assistant {
+        border-left: solid $accent;
+        padding-left: 1;
+        margin: 1 0;
+    }
+    Transcript .error {
+        color: $error;
+        margin-top: 1;
+    }
+    Transcript .notice,
+    Transcript .reasoning {
+        color: $text-muted;
+    }
+    Transcript .tool-success {
+        color: $success;
+    }
+    Transcript .tool-error {
+        color: $error;
+    }
+    Transcript .tool-timeout {
+        color: $warning;
+    }
+    Transcript .tool .entry-body {
+        color: $text-primary;
+    }
     Transcript Collapsible {
         padding-bottom: 0;
         padding-left: 0;
@@ -255,7 +334,8 @@ class Transcript(VerticalScroll):
         text-overflow: ellipsis;
     }
     Transcript .assistant.incomplete {
-        color: $text-muted;
+        color: $warning;
+        border-left: solid $warning;
     }
     Transcript .tool-entry-body {
         height: auto;
@@ -300,7 +380,7 @@ class Transcript(VerticalScroll):
         self._assistant: Static | None = None
         self._assistant_fragments: list[str] = []
         self._assistant_length = 0
-        self._assistant_rendered = Text("助手：")
+        self._assistant_rendered = _entry_text("助手：", "assistant")
         self._assistant_pending = ""
         self._assistant_timer: Timer | None = None
         self._assistant_closed = False
@@ -363,7 +443,7 @@ class Transcript(VerticalScroll):
         self._assistant = None
         self._assistant_fragments = []
         self._assistant_length = 0
-        self._assistant_rendered = Text("助手：")
+        self._assistant_rendered = _entry_text("助手：", "assistant")
         self._assistant_pending = ""
         self._assistant_closed = False
         self._reasoning_text = ""
@@ -490,7 +570,6 @@ class Transcript(VerticalScroll):
     def _finish_assistant_message(self, *, incomplete: bool = False) -> None:
         """定稿当前条目：剩余片段一次性上屏、停表、空条目移除。"""
         self._stop_assistant_timer()
-        prefix = "助手（未完成）：" if incomplete else "助手："
         if self._assistant is not None:
             if self._assistant_pending:
                 fragment = self._assistant_pending
@@ -500,7 +579,11 @@ class Transcript(VerticalScroll):
                 self._assistant_rendered.append(fragment)
             if self._assistant_length:
                 if incomplete:
-                    self._assistant.update(Text(f"{prefix}{self._assistant_text}"))
+                    self._assistant.update(
+                        _entry_text(
+                            f"助手（未完成）：{self._assistant_text}", "assistant"
+                        )
+                    )
                     self._assistant.add_class("incomplete")
                 else:
                     self._assistant.update(self._assistant_rendered)
@@ -510,7 +593,7 @@ class Transcript(VerticalScroll):
         self._assistant = None
         self._assistant_fragments = []
         self._assistant_length = 0
-        self._assistant_rendered = Text("助手：")
+        self._assistant_rendered = _entry_text("助手：", "assistant")
         self._assistant_pending = ""
         self._assistant_closed = False
 
@@ -641,22 +724,28 @@ class Transcript(VerticalScroll):
         self._pending_tool_arguments = ""
         if result is not None:
             tag = f"{tag} {_tool_status(result)}"
+        state_class = _tool_state_class(result)
         if entry is None or body is None:
             container, _, _ = self._make_tool_body(
                 content, output_path=result.output_path if result else None
             )
-            self._mount_record(
-                Collapsible(
-                    container,
-                    title=_collapsed_title(
-                        f"[result] {_tool_status(result)}" if result else "[result]",
-                        content,
-                    ),
-                    collapsed=True,
-                    classes="entry tool-result",
-                )
+            standalone = Collapsible(
+                container,
+                title=_collapsed_title(
+                    f"[result] {_tool_status(result)}" if result else "[result]",
+                    content,
+                ),
+                collapsed=True,
+                classes="entry tool-result",
             )
+            if state_class:
+                standalone.add_class(state_class)
+            self._mount_record(standalone)
             return
+        for class_name in _TOOL_STATE_CLASSES:
+            entry.remove_class(class_name)
+        if state_class:
+            entry.add_class(state_class)
         entry.title = _collapsed_title(tag, content)
         body.update(Text(f"参数：{arguments}\n\n结果：\n{content}"))
         if result is not None and result.output_path and open_button is not None:
@@ -682,7 +771,9 @@ class Transcript(VerticalScroll):
         self._add_entry(f"[提示] {redact_text(text)}", "notice")
 
     def _add_entry(self, content: str, entry_kind: str) -> Static:
-        return self._mount_entry(Static(Text(content), classes=f"entry {entry_kind}"))
+        return self._mount_entry(
+            Static(_entry_text(content, entry_kind), classes=f"entry {entry_kind}")
+        )
 
     def _mount_entry(self, entry: EntryWidget) -> EntryWidget:
         """终结当前阶段的条目：定稿助手条目、摘除活动行，再挂载保证活动行只在末尾。"""

@@ -440,6 +440,7 @@ async def test_startup_shows_model_and_idle_state(make_app):
         assert "模型：mock" in bar
         assert "状态：空闲" in bar
         assert app.state == "idle"
+        assert app.query_one(StatusBar).has_class("state-idle")
         assert "Enter 发送" in app.query_one("#shortcuts").content.plain
         assert "Ctrl+J 换行" in app.query_one("#shortcuts").content.plain
         assert "/clear 清空" in app.query_one("#shortcuts").content.plain
@@ -498,6 +499,7 @@ async def test_running_turn_keeps_editable_draft_and_ignores_enter(make_app):
         await pilot.pause()
 
         assert app.state == "running"
+        assert app.query_one(StatusBar).has_class("state-running")
         assert composer.text == "下一条草稿"
         assert len(provider.requests) == 1
 
@@ -1137,6 +1139,7 @@ async def test_approval_allow_runs_tool(make_app):
         await pilot.pause()
 
         assert isinstance(app.screen, ApprovalScreen)
+        assert app.query_one(StatusBar).has_class("state-awaiting-approval")
         composer = app.query_one(Composer)
         assert composer.query_one("#composer-input", TextArea).disabled is False
         assert composer.query_one("#composer-send").disabled is True

@@ -108,8 +108,31 @@ async def test_status_bar_shows_model_vendor_workspace_and_state():
         assert "状态：空闲" in text
         assert text.index("状态：") < text.index("模型：") < text.index("工作目录：")
 
-        bar.set_state_label("运行中")
+        bar.set_state("running", "运行中")
         assert "状态：运行中" in bar.content.plain
+
+
+@pytest.mark.asyncio
+async def test_status_bar_tracks_semantic_state_classes():
+    async with _WidgetsHost().run_test() as pilot:
+        bar = pilot.app.query_one(StatusBar)
+        idle_color = bar.rich_style.color
+        assert bar.has_class("state-idle")
+
+        for state, label in (
+            ("running", "运行中"),
+            ("awaiting_approval", "等待审批"),
+            ("cancelling", "正在取消"),
+            ("exiting", "正在退出"),
+            ("idle", "空闲"),
+        ):
+            bar.set_state(state, label)
+            await pilot.pause()
+            assert bar.has_class(f"state-{state.replace('_', '-')}")
+            assert f"状态：{label}" in bar.content.plain
+            assert len([name for name in bar.classes if name.startswith("state-")]) == 1
+
+        assert bar.rich_style.color == idle_color
 
 
 @pytest.mark.asyncio
@@ -118,7 +141,7 @@ async def test_status_bar_single_line_when_narrow():
     workspace = "/Users/porry/VibeCoding/AgentDevelop/PorryAgent"
     async with _WidgetsHost(workspace=workspace).run_test(size=(40, 24)) as pilot:
         bar = pilot.app.query_one(StatusBar)
-        bar.set_state_label("运行中")
+        bar.set_state("running", "运行中")
         await pilot.pause()
 
         assert bar.content.plain == "状态：运行中｜模型：mock"
@@ -159,6 +182,70 @@ async def test_transcript_keeps_markup_like_text_literal():
         await pilot.pause(0.5)
 
         assert _entries(transcript) == ["助手：[bold]你好[/bold]"]
+
+
+@pytest.mark.asyncio
+async def test_entry_prefixes_are_bold_without_changing_body_text():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_user_message("[bold]用户原文[/bold]")
+        transcript.begin_assistant_message()
+        transcript.append_assistant_text("助手正文")
+        transcript.end_assistant_message()
+        transcript.add_error("错误正文")
+        transcript.add_notice("提示正文")
+        await pilot.pause()
+
+        expected = {
+            "user": ("你：", "[bold]用户原文[/bold]"),
+            "assistant": ("助手：", "助手正文"),
+            "error": ("[错误]", " 错误正文"),
+            "notice": ("[提示]", " 提示正文"),
+        }
+        for kind, (prefix, body) in expected.items():
+            content = transcript.query_one(f".{kind}", Static).content
+            assert content.plain == f"{prefix}{body}"
+            assert content.get_style_at_offset(pilot.app.console, 0).bold is True
+            assert (
+                content.get_style_at_offset(pilot.app.console, len(prefix)).bold
+                is not True
+            )
+
+
+@pytest.mark.asyncio
+async def test_semantic_entry_styles_do_not_rely_on_color_alone():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_user_message("用户消息")
+        transcript.begin_assistant_message()
+        transcript.append_assistant_text("助手消息")
+        transcript.end_assistant_message()
+        transcript.add_error("错误消息")
+        transcript.add_notice("提示消息")
+        transcript.add_tool_result("成功", result=ToolResult(ok=True, content="成功"))
+        transcript.add_tool_result(
+            "失败", result=ToolResult(ok=False, content="失败", error_type="io_error")
+        )
+        await pilot.pause()
+
+        user = transcript.query_one(".user", Static)
+        assistant = transcript.query_one(".assistant", Static)
+        error = transcript.query_one(".error", Static)
+        notice = transcript.query_one(".notice", Static)
+        success = transcript.query_one(".tool-success")
+        failure = transcript.query_one(".tool-error")
+
+        assert user.styles.background != notice.styles.background
+        assert user.styles.margin.top == 1
+        assert assistant.styles.border_left[0] == "solid"
+        assert error.rich_style.color != notice.rich_style.color
+        assert success.rich_style.color != failure.rich_style.color
+        assert _entries(transcript)[:4] == [
+            "你：用户消息",
+            "助手：助手消息",
+            "[错误] 错误消息",
+            "[提示] 提示消息",
+        ]
 
 
 @pytest.mark.asyncio
@@ -346,6 +433,13 @@ async def test_failed_assistant_marks_partial_output_incomplete():
 
         entry = transcript.query_one(".assistant", Static)
         assert entry.content.plain == f"助手（未完成）：{partial}"
+        assert entry.content.get_style_at_offset(pilot.app.console, 0).bold is True
+        assert (
+            entry.content.get_style_at_offset(
+                pilot.app.console, len("助手（未完成）：")
+            ).bold
+            is not True
+        )
         assert "incomplete" in entry.classes
         assert transcript._assistant_timer is None
         assert transcript._assistant_pending == ""
@@ -497,6 +591,35 @@ async def test_structured_tool_result_shows_status_and_actions(monkeypatch):
 
         assert copied == [body]
         assert opened == ["file:///tmp/command-output.txt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ok", "error_type", "expected_class"),
+    [
+        (True, None, "tool-success"),
+        (False, "io_error", "tool-error"),
+        (False, "command_timeout", "tool-timeout"),
+    ],
+)
+async def test_tool_result_sets_semantic_state_class(ok, error_type, expected_class):
+    result = ToolResult(ok=ok, content="结果", error_type=error_type)
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_tool_call("probe", "{}")
+        transcript.add_tool_result(result.content, result=result)
+        transcript.add_tool_result("单独结果", result=result)
+        await pilot.pause()
+
+        entries = list(transcript.query(Collapsible))
+        assert len(entries) == 2
+        for entry in entries:
+            state_classes = {
+                name
+                for name in entry.classes
+                if name in {"tool-success", "tool-error", "tool-timeout"}
+            }
+            assert state_classes == {expected_class}
 
 
 @pytest.mark.asyncio
