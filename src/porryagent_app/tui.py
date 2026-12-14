@@ -15,12 +15,18 @@ from textual.message import Message as TextualMessage
 from porry_agent.command_runner import CommandRequest
 from porry_agent.config import Settings
 from porry_agent.loop import LoopError, LoopResult, run_loop
-from porry_agent.messages import Message, ToolCall
+from porry_agent.messages import Message, ReasoningDelta, StreamProgress, ToolCall
 from porry_agent.openai_provider import ProviderError
 from porry_agent.runtime import Runtime, build_runtime
 from porry_agent.tools import make_executor
 from porryagent_app.approval import ApprovalBridge
-from porryagent_app.widgets import ApprovalScreen, Composer, StatusBar, Transcript
+from porryagent_app.widgets import (
+    MAX_ACTIVITY_DETAIL,
+    ApprovalScreen,
+    Composer,
+    StatusBar,
+    Transcript,
+)
 
 TuiState = Literal["idle", "running", "awaiting_approval", "exiting"]
 
@@ -68,13 +74,16 @@ class UiToolResult(TextualMessage):
         self.content = content
         self.transcript = transcript
 
+
 class UiActivity(TextualMessage):
     """工作线程投递的当前阶段，用于对话区活动行。"""
 
-    def __init__(self, phase: str, transcript: Transcript) -> None:
+    def __init__(self, phase: str, transcript: Transcript, detail: str = "") -> None:
         super().__init__()
         self.phase = phase
+        self.detail = detail
         self.transcript = transcript
+
 
 class UiTurnFinished(TextualMessage):
     """工作线程投递的本轮正常结束。"""
@@ -242,6 +251,18 @@ class PorryTui(App[None]):
         def on_assistant_text(fragment: str) -> None:
             self._on_assistant_text(fragment, transcript)
 
+        reasoning_tail = ""
+
+        def on_progress(event: StreamProgress) -> None:
+            nonlocal reasoning_tail
+            if isinstance(event, ReasoningDelta):
+                reasoning_tail = (reasoning_tail + " ".join(event.text.split()))[
+                    -MAX_ACTIVITY_DETAIL:
+                ]
+                self.post_message(UiActivity("思考中", transcript, reasoning_tail))
+            else:
+                self.post_message(UiActivity(f"准备 {event.name}", transcript))
+
         self.post_message(UiActivity("请求中", transcript))
         try:
             result = run_loop(
@@ -252,6 +273,7 @@ class PorryTui(App[None]):
                 execute_tool=execute_tool_with_trace,
                 history=self._history,
                 on_text=on_assistant_text,
+                on_progress=on_progress,
                 should_stop=self._stop.is_set,
             )
         except ProviderError as exc:
@@ -312,7 +334,7 @@ class PorryTui(App[None]):
     def on_ui_activity(self, message: UiActivity) -> None:
         if self._resources_closed:
             return
-        message.transcript.set_activity(message.phase)
+        message.transcript.set_activity(message.phase, message.detail)
 
     def on_ui_turn_finished(self, message: UiTurnFinished) -> None:
         if self._resources_closed:

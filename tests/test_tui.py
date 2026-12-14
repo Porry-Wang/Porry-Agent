@@ -7,7 +7,7 @@ from textual.widgets import TextArea
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.config import Settings
-from porry_agent.messages import Message, ToolCall
+from porry_agent.messages import Message, ReasoningDelta, ToolCall, ToolCallNamed
 from porry_agent.openai_provider import ProviderError
 from porry_agent.runtime import build_runtime
 from porry_agent.tools import ToolResult, ToolSpec
@@ -34,7 +34,9 @@ class _ScriptedProvider:
     def complete(self, messages: list[Message]) -> Message:
         return self._next(messages)
 
-    def stream_complete(self, messages: list[Message], *, on_text) -> Message:
+    def stream_complete(
+        self, messages: list[Message], *, on_text, on_progress=None
+    ) -> Message:
         reply = self._next(messages)
         if reply.content:
             cut = max(1, len(reply.content) // 2)
@@ -57,7 +59,9 @@ class _ScriptedProvider:
 class _FailingProvider(_ScriptedProvider):
     """每个请求都抛 ProviderError 的测试 Provider。"""
 
-    def stream_complete(self, messages: list[Message], *, on_text) -> Message:
+    def stream_complete(
+        self, messages: list[Message], *, on_text, on_progress=None
+    ) -> Message:
         self.requests.append(list(messages))
         raise ProviderError("连接失败")
 
@@ -669,4 +673,105 @@ async def test_activity_line_cleared_on_turn_failure(make_app):
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert any(e.startswith("[错误]") for e in _entries(app))
+        assert len(app.query_one(Transcript).query(".activity")) == 0
+
+
+@pytest.mark.asyncio
+async def test_activity_line_shows_thinking_and_tool_name(make_app):
+    """思考期显示「思考中」，拿到工具名后显示「准备 <工具名>」。"""
+    named = threading.Event()
+    assembling = threading.Event()
+
+    class ProgressProvider:
+        def __init__(self) -> None:
+            self.turn = 0
+
+        def complete(self, messages):
+            raise AssertionError("不应走非流式路径")
+
+        def stream_complete(self, messages, *, on_text, on_progress=None):
+            self.turn += 1
+            if self.turn == 1:
+                on_progress(ReasoningDelta(text="先想"))
+                named.wait(timeout=5)
+                on_progress(ToolCallNamed(index=0, name="probe"))
+                assembling.wait(timeout=5)
+                return Message(
+                    role="assistant",
+                    content="",
+                    tool_calls=[ToolCall(id="c1", name="probe", arguments="{}")],
+                )
+            on_text("完成")
+            return Message(role="assistant", content="完成")
+
+        def close(self) -> None:
+            pass
+
+    app, runtime = make_app(ProgressProvider())
+    runtime.tools["probe"] = ToolSpec(
+        name="probe",
+        description="测试用：立即返回",
+        parameters={"type": "object", "properties": {}},
+        handler=lambda args: ToolResult(ok=True, content="已处理"),
+    )
+    async with app.run_test() as pilot:
+        _type(app, "想一下")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: any(e.startswith("思考中 · ") for e in _entries(app))
+        )
+
+        named.set()
+        await _wait_until(
+            pilot, lambda: any(e.startswith("准备 probe · ") for e in _entries(app))
+        )
+
+        assembling.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+        assert _entries(app)[-1] == "助手：完成"
+        assert len(app.query_one(Transcript).query(".activity")) == 0
+
+
+@pytest.mark.asyncio
+async def test_activity_line_shows_clipped_reasoning_tail(make_app):
+    """思考尾窗按上限截断，并随新片段刷新。"""
+    first = threading.Event()
+    second = threading.Event()
+
+    class ThinkingProvider:
+        def complete(self, messages):
+            raise AssertionError("不应走非流式路径")
+
+        def stream_complete(self, messages, *, on_text, on_progress=None):
+            on_progress(ReasoningDelta(text="这段开头会被截掉" + "尾" * 30))
+            first.wait(timeout=5)
+            on_progress(ReasoningDelta(text="新"))
+            second.wait(timeout=5)
+            on_text("结论")
+            return Message(role="assistant", content="结论")
+
+        def close(self) -> None:
+            pass
+
+    app, _ = make_app(ThinkingProvider())
+    async with app.run_test() as pilot:
+        _type(app, "想一下")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot,
+            lambda: any("思考中 · " in e and "尾" * 30 in e for e in _entries(app)),
+        )
+        line = next(e for e in _entries(app) if "思考中 · " in e)
+        assert "这段开头会被截掉" not in line
+
+        first.set()
+        await pilot.pause(0.3)
+        await _wait_until(
+            pilot,
+            lambda: any("尾" * 29 + "新" in e for e in _entries(app)),
+        )
+
+        second.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+        assert _entries(app)[-1] == "助手：结论"
         assert len(app.query_one(Transcript).query(".activity")) == 0

@@ -251,6 +251,7 @@ async def test_approval_screen_allow_button_approves():
 
     assert app.result is True
 
+
 @pytest.mark.asyncio
 async def test_activity_line_overwrites_in_place_and_ticks():
     async with _WidgetsHost().run_test() as pilot:
@@ -304,3 +305,65 @@ async def test_clear_activity_releases_widget_and_timer():
         await pilot.pause()
         assert len(transcript.query(".activity")) == 0
         assert transcript._activity_timer is None
+
+
+@pytest.mark.asyncio
+async def test_set_activity_same_phase_does_not_restart_clock():
+    """同阶段重复调用不重置计时、不重挂组件，刷新交给定时器。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.set_activity("思考中")
+        await pilot.pause()
+        started = transcript._activity_started
+        widget = transcript._activity
+        timer = transcript._activity_timer
+
+        for _ in range(50):
+            transcript.set_activity("思考中")
+        await pilot.pause()
+
+        assert transcript._activity_started == started
+        assert transcript._activity is widget
+        assert transcript._activity_timer is timer
+        assert len(transcript.query(".activity")) == 1
+
+@pytest.mark.asyncio
+async def test_activity_detail_refreshes_by_timer_without_resetting_clock():
+    """尾窗文本变化只存字段，由定时器刷新，不重置计时、不重挂组件。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.set_activity("思考中", "第一段")
+        await pilot.pause()
+        assert _entries(transcript)[0] == "思考中 · 0.0s｜第一段"
+        started = transcript._activity_started
+        widget = transcript._activity
+
+        for _ in range(30):
+            transcript.set_activity("思考中", "第二段")
+        assert transcript._activity_started == started
+        assert transcript._activity is widget
+
+        await pilot.pause(0.9)
+        assert _entries(transcript)[0].endswith("｜第二段")
+
+
+@pytest.mark.asyncio
+async def test_activity_detail_cleared_on_phase_change_and_clear():
+    """换阶段与摘除活动行都不残留上一阶段的尾窗。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.set_activity("思考中", "尾巴")
+        await pilot.pause()
+
+        transcript.set_activity("请求中")
+        await pilot.pause()
+        assert "尾巴" not in _entries(transcript)[0]
+        assert "｜" not in _entries(transcript)[0]
+
+        transcript.set_activity("思考中", "尾巴")
+        await pilot.pause()
+        transcript.clear_activity()
+        await pilot.pause()
+        transcript.set_activity("思考中")
+        await pilot.pause()
+        assert "尾巴" not in _entries(transcript)[0]

@@ -18,6 +18,8 @@ from porry_agent.command_runner import CommandRequest
 MAX_TOOL_ARGUMENT_PREVIEW = 500
 MAX_TOOL_RESULT_PREVIEW = 2000
 TRUNCATION_MARK = "…（已截断）"
+MAX_ACTIVITY_DETAIL = 30
+ACTIVITY_DETAIL_TICKS = 3
 
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 
@@ -82,6 +84,9 @@ class Transcript(VerticalScroll):
         self._assistant_text = ""
         self._activity: Static | None = None
         self._activity_phase = ""
+        self._activity_detail = ""
+        self._shown_detail = ""
+        self._activity_ticks = 0
         self._activity_started = 0.0
         self._activity_timer: Timer | None = None
 
@@ -108,11 +113,15 @@ class Transcript(VerticalScroll):
         self._assistant = None
         self._assistant_text = ""
 
-    def set_activity(self, phase: str) -> None:
-        """显示当前阶段与已持续时长；同阶段重复调用只刷新，不重置计时。"""
-        if phase != self._activity_phase:
-            self._activity_phase = phase
-            self._activity_started = time.monotonic()
+    def set_activity(self, phase: str, detail: str = "") -> None:
+        """显示当前阶段与已持续时长；detail 是尾窗文本，由定时器按拍取最新值。"""
+        self._activity_detail = detail
+        if phase == self._activity_phase:
+            return
+        self._activity_phase = phase
+        self._activity_started = time.monotonic()
+        self._activity_ticks = 0
+        self._shown_detail = ""
         if self._activity is None:
             self._activity = Static(Text(""), classes="entry activity")
             self.mount(self._activity)
@@ -129,12 +138,22 @@ class Transcript(VerticalScroll):
             self._activity.remove()
             self._activity = None
         self._activity_phase = ""
+        self._activity_detail = ""
+        self._shown_detail = ""
 
     def _tick_activity(self) -> None:
         if self._activity is None:
             return
+        self._activity_ticks += 1
         elapsed = time.monotonic() - self._activity_started
-        self._activity.update(Text(f"{self._activity_phase} · {elapsed:.1f}s"))
+        line = f"{self._activity_phase} · {elapsed:.1f}s"
+        if self._activity_detail and (
+            self._activity_ticks % ACTIVITY_DETAIL_TICKS == 0 or not self._shown_detail
+        ):
+            self._shown_detail = self._activity_detail
+        if self._shown_detail:
+            line = f"{line}｜{self._shown_detail}"
+        self._activity.update(Text(line))
 
     def add_tool_call(self, name: str, arguments: str) -> None:
         preview = _clip(arguments, MAX_TOOL_ARGUMENT_PREVIEW)
