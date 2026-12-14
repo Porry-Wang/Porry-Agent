@@ -9,6 +9,7 @@ from porryagent_app.widgets import (
     MAX_ENTRY_BODY,
     MAX_ENTRY_TITLE,
     MAX_TOOL_ARGUMENT_PREVIEW,
+    REASONING_PHASE,
     SANDBOX_WARNING,
     TRUNCATION_MARK,
     ApprovalScreen,
@@ -377,7 +378,7 @@ async def test_reasoning_tail_keeps_words_intact():
 
 @pytest.mark.asyncio
 async def test_reasoning_full_text_collapses_when_phase_ends():
-    """思考全文不留尾窗：阶段收尾时折成一条，展开能读到拼接后的原文。"""
+    """思考全文不留尾窗：挂进度条目或切阶段时折成一条，展开能读到拼接后的原文。"""
     fragments = ["先看目录结构，", "再决定", "改哪个文件。\n最后一行的结论"]
     full_text = "".join(fragments)
     tail = "先看目录结构，再决定改哪个文件。 最后一行的结论"
@@ -399,17 +400,42 @@ async def test_reasoning_full_text_collapses_when_phase_ends():
             f"[思考] 共 2 行 {len(full_text)} 字｜先看目录结构，再决定改哪个文件。"
         )
         assert thinking.title == expected_title
-        assert _entries(transcript) == [
+        assert _entries(transcript)[:2] == [
             thinking.title,
             "[tool] read_file {}",
         ]
+        assert _entries(transcript)[-1].startswith(REASONING_PHASE + " · ")
+        assert transcript.query(".entry")[-1] is transcript._activity
+
+        transcript.set_activity("执行 read_file")
+        await pilot.pause()
+        assert list(transcript.query(Collapsible)) == [thinking]
+        assert transcript.query(".entry")[-1] is transcript._activity
 
         thinking.collapsed = False
         await pilot.pause()
-        assert _entries(transcript) == [
+        assert _entries(transcript)[:2] == [
             f"{thinking.title}\n{full_text}",
             "[tool] read_file {}",
         ]
+
+
+@pytest.mark.asyncio
+async def test_reasoning_folds_on_phase_change_without_entry():
+    """没有新条目也要折：阶段直接切走时思考全文同样定稿上屏。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_reasoning("先想清楚要改哪一处，再动手。")
+        await pilot.pause()
+        assert list(transcript.query(Collapsible)) == []
+
+        transcript.set_activity("请求中")
+        await pilot.pause()
+
+        thinking = transcript.query_one(Collapsible)
+        assert thinking.title.startswith("[思考] 先想清楚要改哪一处，再动手。")
+        assert transcript.query(".entry")[-1] is transcript._activity
+        assert _entries(transcript)[-1].startswith("请求中 · ")
 
 
 @pytest.mark.asyncio
@@ -529,27 +555,56 @@ async def test_activity_line_overwrites_in_place_and_ticks():
 
 
 @pytest.mark.asyncio
-async def test_new_entry_drops_activity_line_and_keeps_it_last():
+async def test_progress_entry_keeps_activity_line_and_clock():
+    """进度条目只把活动行挪到末尾：实例、定时器与计时都不该被重建。"""
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.set_activity("执行 read_file")
+        await pilot.pause()
+        widget = transcript._activity
+        timer = transcript._activity_timer
+        started = transcript._activity_started
+
+        transcript.add_tool_call("read_file", '{"path": "a.py"}')
+        transcript.add_tool_result("共 12 行命中")
+        await pilot.pause()
+
+        assert transcript._activity is widget
+        assert transcript._activity_timer is timer
+        assert transcript._activity_started == started
+        assert transcript.query(".entry")[-1] is widget
+        assert _entries(transcript)[:2] == [
+            '[tool] read_file {"path": "a.py"}',
+            "[result] 共 12 行命中",
+        ]
+        assert _entries(transcript)[2].startswith("执行 read_file · ")
+
+        transcript.set_activity("请求中")
+        await pilot.pause()
+        assert transcript._activity is widget
+        assert transcript.query(".entry")[-1] is widget
+
+
+@pytest.mark.asyncio
+async def test_terminal_entry_drops_activity_line_and_keeps_it_last():
+    """终结条目代表当前阶段结束：活动行摘除，后续条目才接在它原来的位置下面。"""
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
         transcript.set_activity("请求中")
         await pilot.pause()
+        assert len(transcript.query(".activity")) == 1
 
-        transcript.add_tool_call("read_file", '{"path": "a.py"}')
-        await pilot.pause()
-        assert len(transcript.query(".activity")) == 0
-        assert _entries(transcript) == ['[tool] read_file {"path": "a.py"}']
-
-        transcript.set_activity("执行 read_file")
-        await pilot.pause()
-        assert _entries(transcript)[-1].startswith("执行 read_file · ")
-
+        transcript.begin_assistant_message()
         transcript.append_assistant_text("你好")
+        transcript.end_assistant_message()
+        await pilot.pause(0.5)
+
+        assert len(transcript.query(".activity")) == 0
+        assert _entries(transcript) == ["助手：你好"]
+
+        transcript.add_notice("已达最大轮数")
         await pilot.pause()
-        assert _entries(transcript) == [
-            '[tool] read_file {"path": "a.py"}',
-            "助手：你好",
-        ]
+        assert _entries(transcript) == ["助手：你好", "[提示] 已达最大轮数"]
 
 
 @pytest.mark.asyncio

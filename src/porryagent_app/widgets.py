@@ -26,6 +26,7 @@ MAX_ENTRY_BODY = 32_000
 TRUNCATION_MARK = "…（已截断）"
 MAX_ACTIVITY_DETAIL = 30
 ACTIVITY_DETAIL_TICKS = 3
+REASONING_PHASE = "思考中"
 ASSISTANT_FLUSH_INTERVAL = 0.05
 ASSISTANT_CHARS_PER_TICK = 3
 ASSISTANT_MAX_CHARS_PER_TICK = 12
@@ -111,7 +112,6 @@ class StatusBar(Static):
 
 class Transcript(VerticalScroll):
     """对话区：按条目追加，内容按纯文本渲染，不解析 Markup。"""
-
 
     DEFAULT_CSS = """
     Transcript {
@@ -226,13 +226,18 @@ class Transcript(VerticalScroll):
         self._reasoning_tail = _tail_window(
             self._reasoning_tail + _single_line(fragment), MAX_ACTIVITY_DETAIL
         )
-        self.set_activity("思考中", self._reasoning_tail)
+        self.set_activity(REASONING_PHASE, self._reasoning_tail)
 
     def set_activity(self, phase: str, detail: str = "") -> None:
-        """显示当前阶段与已持续时长；detail 是尾窗文本，由定时器按拍取最新值。"""
+        """显示当前阶段与已持续时长；detail 是尾窗文本，由定时器按拍取最新值。
+
+        阶段切换即上一阶段文本定稿：思考全文在这里折成条目，活动行本身继续复用。
+        """
         self._activity_detail = detail
         if phase == self._activity_phase:
             return
+        if phase != REASONING_PHASE:
+            self._commit_reasoning()
         self._activity_phase = phase
         self._activity_started = time.monotonic()
         self._activity_ticks = 0
@@ -247,7 +252,7 @@ class Transcript(VerticalScroll):
     def clear_activity(self) -> None:
         """摘除活动行并停表；定时器挂在 Transcript 上，移除子组件不会停它。
 
-        活动行是思考文本唯一的可见处，它消失即代表该阶段文本定稿，顺手把全文折成条目。
+        活动行是思考文本唯一的可见处，它消失或阶段切换都代表该阶段文本定稿。
         """
         if self._activity_timer is not None:
             self._activity_timer.stop()
@@ -267,9 +272,9 @@ class Transcript(VerticalScroll):
         self._reasoning_tail = ""
         if not text.strip():
             return
-        entry = self._collapsed_entry(_collapsed_title("[思考]", text), text, "reasoning")
-        self.mount(entry)
-        self.scroll_end(animate=False)
+        self._mount_last(
+            self._collapsed_entry(_collapsed_title("[思考]", text), text, "reasoning")
+        )
 
     def _refresh_activity_line(self) -> None:
         if self._activity is None:
@@ -287,12 +292,12 @@ class Transcript(VerticalScroll):
 
     def add_tool_call(self, name: str, arguments: str) -> None:
         preview = _truncate_text(arguments, MAX_TOOL_ARGUMENT_PREVIEW)
-        self._add_entry(f"[tool] {name} {preview}", "tool")
+        self._add_record(f"[tool] {name} {preview}", "tool")
 
     def add_tool_result(self, content: str) -> None:
         """工具结果折成一行，展开才渲染完整回执。"""
         title = _collapsed_title("[result]", content)
-        self._mount_entry(self._collapsed_entry(title, content, "tool-result"))
+        self._mount_record(self._collapsed_entry(title, content, "tool-result"))
 
     def _collapsed_entry(self, title: str, body: str, kind: str) -> Collapsible:
         """收起态条目：只占标题一行，正文留到展开才参与布局。"""
@@ -315,13 +320,30 @@ class Transcript(VerticalScroll):
     def _add_entry(self, content: str, entry_kind: str) -> Static:
         return self._mount_entry(Static(Text(content), classes=f"entry {entry_kind}"))
 
+    def _add_record(self, content: str, entry_kind: str) -> Static:
+        return self._mount_record(Static(Text(content), classes=f"entry {entry_kind}"))
+
     def _mount_entry(self, entry: EntryWidget) -> EntryWidget:
-        """挂载新条目前定稿助手条目并摘除活动行，保证活动行只出现在末尾。"""
+        """终结当前阶段的条目：定稿助手条目、摘除活动行，再挂载保证活动行只在末尾。"""
         self.clear_activity()
         self._finish_assistant_message()
         self.mount(entry)
         self.scroll_end(animate=False)
         return entry
+
+    def _mount_record(self, entry: EntryWidget) -> EntryWidget:
+        """阶段内的进度条目：先折好思考全文，活动行只挪到末尾，实例与计时都保住。"""
+        self._commit_reasoning()
+        self._finish_assistant_message()
+        self._mount_last(entry)
+        self.scroll_end(animate=False)
+        return entry
+
+    def _mount_last(self, entry: EntryWidget) -> None:
+        """挂在对话区末尾，活动行紧跟其后，保证活动行始终是最后一行。"""
+        self.mount(entry)
+        if self._activity is not None:
+            self.move_child(self._activity, after=entry)
 
 
 class ComposerInput(TextArea):
