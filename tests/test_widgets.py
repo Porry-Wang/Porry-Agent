@@ -568,7 +568,8 @@ async def test_approval_screen_shows_request_and_warning():
         text = " ".join(_plain(widget) for widget in dialog.query(Static))
 
         assert "工作目录：." in text
-        assert "命令：('git', 'status')" in text
+        assert "命令（引用已还原）： git status" in text
+        assert "('git', 'status')" not in text
         assert SANDBOX_WARNING in text
 
 

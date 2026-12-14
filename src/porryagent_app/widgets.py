@@ -1,7 +1,12 @@
 """终端界面组件：状态区、对话区、输入区与命令审批窗口。"""
 
 from __future__ import annotations
+
+import os
+import shlex
+import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from string import ascii_letters, digits
 from typing import TypeVar
@@ -17,6 +22,7 @@ from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Label, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
+from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS
 
 EntryWidget = TypeVar("EntryWidget", bound=Widget)
 
@@ -64,6 +70,21 @@ def _tail_window(text: str, max_chars: int) -> str:
 def _single_line(text: str) -> str:
     """换行与制表符换成空格，其余原样：活动行是单行，但不能吞掉分词的空白。"""
     return text.translate(LINE_BREAK_TABLE)
+
+
+def _format_command(argv: tuple[str, ...]) -> str:
+    """按当前平台的引用规则还原命令，避免直接展示 Python 元组。"""
+    if os.name == "nt":
+        return subprocess.list2cmdline(argv)
+    return shlex.join(argv)
+
+
+def _approval_risk_summary(request: CommandRequest) -> str:
+    """生成不猜测命令语义的保守风险摘要。"""
+    return (
+        f"风险摘要：{len(request.argv)} 个参数；命令副作用尚未验证，"
+        "请确认命令、参数与工作目录。"
+    )
 
 
 def _collapsed_title(tag: str, content: str) -> str:
@@ -447,7 +468,7 @@ class Composer(Vertical):
 
 
 class ApprovalScreen(ModalScreen[bool]):
-    """命令审批窗口：默认拒绝，Esc 等同拒绝。"""
+    """命令审批窗口：默认拒绝，Esc 等同拒绝，超时自动关闭。"""
 
     BINDINGS = [Binding("escape", "deny", "拒绝")]
 
@@ -456,12 +477,28 @@ class ApprovalScreen(ModalScreen[bool]):
         align: center middle;
     }
     ApprovalScreen #approval-dialog {
-        width: 70%;
-        max-width: 80;
-        height: auto;
+        width: 80%;
+        max-width: 100;
+        height: 80%;
+        max-height: 90%;
         padding: 1 2;
         background: $surface;
         border: thick $background 80%;
+    }
+    ApprovalScreen #approval-preview {
+        height: 1fr;
+        min-height: 3;
+        max-height: 14;
+        overflow-y: auto;
+        border: solid $background 60%;
+        padding: 0 1;
+    }
+    ApprovalScreen #approval-command {
+        height: auto;
+        text-wrap: wrap;
+    }
+    ApprovalScreen #approval-countdown {
+        color: $text-muted;
     }
     ApprovalScreen #approval-buttons {
         height: auto;
@@ -469,25 +506,84 @@ class ApprovalScreen(ModalScreen[bool]):
     }
     """
 
-    def __init__(self, request: CommandRequest) -> None:
+    def __init__(
+        self,
+        request: CommandRequest,
+        *,
+        request_id: str = "",
+        deadline: float | None = None,
+        on_confirmed: Callable[[str], bool] | None = None,
+    ) -> None:
         super().__init__()
         self._request = request
+        self._request_id = request_id
+        self._deadline = (
+            time.monotonic() + DEFAULT_APPROVAL_TIMEOUT_SECONDS
+            if deadline is None
+            else deadline
+        )
+        self._on_confirmed = on_confirmed
+        self._timer: Timer | None = None
+        self._finished = False
+        self.timed_out = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="approval-dialog"):
             yield Label("允许执行该命令？")
             yield Static(Text(f"工作目录：{self._request.cwd}"))
-            yield Static(Text(f"命令：{self._request.argv!r}"))
+            with VerticalScroll(id="approval-preview"):
+                yield Static(Text("命令（引用已还原）："))
+                yield Static(
+                    Text(_format_command(self._request.argv)), id="approval-command"
+                )
+                yield Static(
+                    Text(_approval_risk_summary(self._request)), id="approval-risk"
+                )
+            yield Static(Text(""), id="approval-countdown")
             yield Static(Text(SANDBOX_WARNING))
             with Horizontal(id="approval-buttons"):
                 yield Button("拒绝", id="approval-deny", variant="error")
                 yield Button("允许", id="approval-allow", variant="success")
 
     def on_mount(self) -> None:
+        self._timer = self.set_interval(0.25, self._refresh_countdown)
+        self._refresh_countdown()
+        if self._finished:
+            return
         self.query_one("#approval-deny", Button).focus()
+        if self._on_confirmed is not None and self._request_id:
+            if not self._on_confirmed(self._request_id):
+                self.timed_out = True
+                self.call_after_refresh(self._finish, False)
+
+    def on_unmount(self) -> None:
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+
+    def _refresh_countdown(self) -> None:
+        if self._finished:
+            return
+        remaining = max(0.0, self._deadline - time.monotonic())
+        request_label = self._request_id[:8] or "未知"
+        self.query_one("#approval-countdown", Static).update(
+            Text(f"请求 {request_label}｜剩余 {remaining:.0f} 秒")
+        )
+        if remaining <= 0:
+            self.timed_out = True
+            self._finish(False)
+
+    def _finish(self, approved: bool) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+        self.dismiss(approved)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(event.button.id == "approval-allow")
+        self._finish(event.button.id == "approval-allow")
 
     def action_deny(self) -> None:
-        self.dismiss(False)
+        self._finish(False)

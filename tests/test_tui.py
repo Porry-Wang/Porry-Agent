@@ -1,10 +1,13 @@
 import asyncio
 import json
+import shlex
+import subprocess
 import sys
 import threading
 import time
 
 import pytest
+from textual.containers import VerticalScroll
 from textual.widgets import Collapsible, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
@@ -13,7 +16,14 @@ from porry_agent.messages import Message, ReasoningDelta, ToolCall, ToolCallName
 from porry_agent.openai_provider import ProviderError
 from porry_agent.runtime import build_runtime
 from porry_agent.tools import ToolResult, ToolSpec
-from porryagent_app.tui import CANCEL_NOTICE, EXIT_NOTICE, PorryTui, run_tui
+from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS, ApprovalBridge
+from porryagent_app.tui import (
+    APPROVAL_TIMEOUT_NOTICE,
+    CANCEL_NOTICE,
+    EXIT_NOTICE,
+    PorryTui,
+    run_tui,
+)
 from porryagent_app.widgets import (
     ApprovalScreen,
     Composer,
@@ -82,7 +92,12 @@ class _FailingProvider(_ScriptedProvider):
 def make_app(monkeypatch, tmp_path):
     """组装一个已接好运行时、Provider 被替换成剧本的界面应用。"""
 
-    def factory(provider, *, max_turns: int = 5):
+    def factory(
+        provider,
+        *,
+        max_turns: int = 5,
+        approval_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+    ):
         monkeypatch.setattr(
             "porry_agent.runtime.build_provider", lambda settings, specs: provider
         )
@@ -92,7 +107,7 @@ def make_app(monkeypatch, tmp_path):
             max_turns=max_turns,
             workspace_root=tmp_path,
         )
-        app = PorryTui(settings)
+        app = PorryTui(settings, approval_timeout_seconds=approval_timeout_seconds)
         runtime = build_runtime(
             settings,
             confirm_command=app.command_approval_callback,
@@ -136,11 +151,13 @@ async def _wait_typing_drained(app, pilot) -> None:
     await _wait_until(pilot, lambda: not transcript._assistant_pending)
 
 
-def _approval_tool(app: PorryTui, decisions: list[bool]) -> ToolSpec:
+def _approval_tool(
+    app: PorryTui, decisions: list[bool], request: CommandRequest = REQUEST
+) -> ToolSpec:
     """走一次界面审批的测试工具，把决定记进 decisions。"""
 
     def handler(args: dict) -> ToolResult:
-        decisions.append(app.command_approval_callback(REQUEST))
+        decisions.append(app.command_approval_callback(request))
         return ToolResult(ok=True, content="已处理")
 
     return ToolSpec(
@@ -160,6 +177,88 @@ def _two_tool_reply() -> Message:
             ToolCall(id="c2", name="probe", arguments='{"name": "second"}'),
         ],
     )
+
+
+def _start_bridge_request(bridge: ApprovalBridge):
+    outcome: list[bool] = []
+
+    def run() -> None:
+        outcome.append(bridge.request(REQUEST))
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, outcome
+
+
+def test_approval_bridge_times_out_without_ui_confirmation():
+    bridge = ApprovalBridge(timeout_seconds=0.05)
+    thread, outcome = _start_bridge_request(bridge)
+    thread.join(1)
+
+    assert not thread.is_alive()
+    assert outcome == [False]
+    assert bridge.pending_ticket is None
+
+
+def test_approval_bridge_requires_confirmation_and_matching_request_id():
+    notified = threading.Event()
+    bridge = ApprovalBridge(on_request=lambda _: notified.set())
+    thread, outcome = _start_bridge_request(bridge)
+
+    assert notified.wait(5)
+    ticket = bridge.pending_ticket
+    assert ticket is not None
+    assert ticket.request_id
+    assert bridge.resolve(True, request_id="stale-request") is False
+    assert bridge.resolve(True, request_id=ticket.request_id) is False
+    assert bridge.confirm(ticket.request_id) is True
+    assert bridge.resolve(True, request_id=ticket.request_id) is True
+    thread.join(5)
+
+    assert not thread.is_alive()
+    assert outcome == [True]
+
+
+def test_approval_bridge_deny_can_resolve_before_confirmation():
+    notified = threading.Event()
+    bridge = ApprovalBridge(on_request=lambda _: notified.set())
+    thread, outcome = _start_bridge_request(bridge)
+
+    assert notified.wait(5)
+    ticket = bridge.pending_ticket
+    assert ticket is not None
+    assert bridge.resolve(False, request_id=ticket.request_id) is True
+    thread.join(5)
+
+    assert not thread.is_alive()
+    assert outcome == [False]
+
+
+def test_approval_bridge_stale_id_cannot_deny_next_request():
+    notified = threading.Event()
+    bridge = ApprovalBridge(on_request=lambda _: notified.set())
+    first, first_outcome = _start_bridge_request(bridge)
+    assert notified.wait(5)
+    first_ticket = bridge.pending_ticket
+    assert first_ticket is not None
+    assert bridge.confirm(first_ticket.request_id) is True
+    assert bridge.resolve(True, request_id=first_ticket.request_id) is True
+    first.join(5)
+    assert first_outcome == [True]
+
+    notified.clear()
+    second, second_outcome = _start_bridge_request(bridge)
+    assert notified.wait(5)
+    second_ticket = bridge.pending_ticket
+    assert second_ticket is not None
+    assert bridge.resolve(False, request_id=first_ticket.request_id) is False
+    second.join(0.1)
+    assert second.is_alive()
+    assert bridge.resolve(False, request_id=second_ticket.request_id) is True
+    second.join(5)
+
+    assert not second.is_alive()
+    assert second_outcome == [False]
 
 
 @pytest.mark.asyncio
@@ -467,6 +566,92 @@ async def test_approval_escape_denies(make_app):
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert decisions == [False]
+
+
+@pytest.mark.asyncio
+async def test_long_command_approval_is_quoted_scrollable_and_counted_down(make_app):
+    long_request = CommandRequest(
+        argv=(
+            "python",
+            "-c",
+            "print('" + "x" * 600 + "')",
+            "a b",
+            'quote"value',
+        ),
+        cwd=".",
+    )
+    decisions: list[bool] = []
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
+            ),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.tools["needs_approval"] = _approval_tool(app, decisions, long_request)
+    async with app.run_test() as pilot:
+        _type(app, "执行长参数命令")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+
+        screen = app.screen
+        assert isinstance(screen, ApprovalScreen)
+        assert isinstance(screen.query_one("#approval-preview"), VerticalScroll)
+        command = screen.query_one("#approval-command", Static).content.plain
+        expected = (
+            subprocess.list2cmdline(long_request.argv)
+            if sys.platform == "win32"
+            else shlex.join(long_request.argv)
+        )
+        assert command == expected
+        assert len(command) > 600
+        assert "风险摘要" in screen.query_one("#approval-risk", Static).content.plain
+        assert "剩余" in screen.query_one("#approval-countdown", Static).content.plain
+        assert screen.query_one("#approval-preview").styles.max_height is not None
+
+        await pilot.click("#approval-deny")
+        await _wait_until(pilot, lambda: app.state == "idle")
+        assert decisions == [False]
+
+
+@pytest.mark.asyncio
+async def test_approval_timeout_denies_and_returns_idle(make_app):
+    decisions: list[bool] = []
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
+            ),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, runtime = make_app(provider, approval_timeout_seconds=0.5)
+    runtime.tools["needs_approval"] = _approval_tool(app, decisions)
+    async with app.run_test() as pilot:
+        _type(app, "等待审批超时")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+        started_at = time.monotonic()
+
+        await _wait_until(
+            pilot,
+            lambda: f"[提示] {APPROVAL_TIMEOUT_NOTICE}" in _entries(app),
+            timeout=3,
+        )
+        await _wait_until(
+            pilot,
+            lambda: app.state == "idle" and not isinstance(app.screen, ApprovalScreen),
+        )
+
+        assert time.monotonic() - started_at < 2
+        assert decisions == [False]
+        assert provider.close_count == 0
 
 
 @pytest.mark.asyncio

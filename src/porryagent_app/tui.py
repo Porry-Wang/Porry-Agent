@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from typing import Literal
 
@@ -19,7 +20,11 @@ from porry_agent.messages import Message, ReasoningDelta, StreamProgress, ToolCa
 from porry_agent.openai_provider import ProviderError
 from porry_agent.runtime import Runtime, build_runtime
 from porry_agent.tools import make_executor
-from porryagent_app.approval import ApprovalBridge
+from porryagent_app.approval import (
+    DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+    ApprovalBridge,
+    ApprovalTicket,
+)
 from porryagent_app.widgets import (
     ApprovalScreen,
     Composer,
@@ -47,6 +52,8 @@ SHORTCUT_HINTS: dict[TuiState, str] = {
 
 EXIT_NOTICE = "已请求退出，正在取消当前操作。"
 CANCEL_NOTICE = "已取消当前轮次。"
+APPROVAL_TIMEOUT_NOTICE = "审批超时，命令已自动拒绝。"
+APPROVAL_OPEN_FAILED_NOTICE = "审批窗口打开失败，命令已拒绝。"
 
 
 class UiAssistantText(TextualMessage):
@@ -115,9 +122,9 @@ class UiTurnFailed(TextualMessage):
 class UiApprovalRequested(TextualMessage):
     """工作线程投递的命令审批请求。"""
 
-    def __init__(self, request: CommandRequest) -> None:
+    def __init__(self, ticket: ApprovalTicket) -> None:
         super().__init__()
-        self.request = request
+        self.ticket = ticket
 
 
 class PorryTui(App[None]):
@@ -128,15 +135,24 @@ class PorryTui(App[None]):
         Binding("ctrl+q", "request_exit", "退出", priority=True),
     ]
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        approval_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+    ) -> None:
         super().__init__()
         self._settings = settings
         self._runtime: Runtime | None = None
-        self._bridge = ApprovalBridge(on_request=self._handle_approval_request)
+        self._bridge = ApprovalBridge(
+            on_request=self._handle_approval_request,
+            timeout_seconds=approval_timeout_seconds,
+        )
         self._stop = threading.Event()
         self._state: TuiState = "idle"
         self._history: list[Message] = []
         self._agent_thread: threading.Thread | None = None
+        self._turn_active = False
         self._exit_started = False
         self._resources_closed = False
 
@@ -249,6 +265,7 @@ class PorryTui(App[None]):
 
     def _start_agent_turn(self, text: str) -> None:
         self._stop.clear()
+        self._turn_active = True
         self._apply_state("running")
         self._transcript.add_user_message(text)
         transcript = self._transcript
@@ -338,9 +355,12 @@ class PorryTui(App[None]):
         self.post_message(UiAssistantText(fragment, transcript))
 
     def _handle_approval_request(self, request: CommandRequest) -> None:
-        if not self.post_message(UiApprovalRequested(request)):
+        ticket = self._bridge.pending_ticket
+        if ticket is None or ticket.command != request:
+            return
+        if not self.post_message(UiApprovalRequested(ticket)):
             # 界面已收尾，请求无处可去；立刻拒绝，避免工作线程永久等待。
-            self._bridge.resolve(False)
+            self._bridge.resolve(False, request_id=ticket.request_id)
 
     def on_ui_assistant_text(self, message: UiAssistantText) -> None:
         if self._resources_closed:
@@ -379,23 +399,45 @@ class PorryTui(App[None]):
 
     def on_ui_approval_requested(self, message: UiApprovalRequested) -> None:
         if self._resources_closed:
-            self._bridge.resolve(False)
+            self._bridge.resolve(False, request_id=message.ticket.request_id)
             return
-        self._open_approval_screen(message.request)
+        self._open_approval_screen(message.ticket)
 
-    def _open_approval_screen(self, request: CommandRequest) -> None:
-        if self._state == "exiting":
-            self._bridge.resolve(False)
+    def _open_approval_screen(self, ticket: ApprovalTicket) -> None:
+        if self._state in {"exiting", "cancelling"}:
+            self._bridge.resolve(False, request_id=ticket.request_id)
             return
+        screen = ApprovalScreen(
+            ticket.command,
+            request_id=ticket.request_id,
+            deadline=ticket.deadline,
+            on_confirmed=self._bridge.confirm,
+        )
+
+        def handle_result(approved: bool | None) -> None:
+            if screen.timed_out or (
+                approved is True and time.monotonic() >= ticket.deadline
+            ):
+                approved = False
+                self._transcript.add_notice(APPROVAL_TIMEOUT_NOTICE)
+            self._handle_approval_result(ticket.request_id, approved)
+
         self._apply_state("awaiting_approval")
-        self.push_screen(ApprovalScreen(request), self._handle_approval_result)
+        try:
+            self.push_screen(screen, handle_result)
+        except Exception:
+            self._bridge.resolve(False, request_id=ticket.request_id)
+            self._transcript.add_notice(APPROVAL_OPEN_FAILED_NOTICE)
+            if self._state != "exiting":
+                self._apply_state("running")
 
-    def _handle_approval_result(self, approved: bool | None) -> None:
-        self._bridge.resolve(approved is True)
+    def _handle_approval_result(self, request_id: str, approved: bool | None) -> None:
+        self._bridge.resolve(approved is True, request_id=request_id)
         if self._state != "exiting":
-            self._apply_state("running")
+            self._apply_state("running" if self._turn_active else "idle")
 
     def _handle_turn_failure(self, message: str) -> None:
+        self._turn_active = False
         self._transcript.end_assistant_message()
         self._transcript.clear_activity()
         self._transcript.add_error(message)
@@ -405,6 +447,7 @@ class PorryTui(App[None]):
         self._apply_state("idle")
 
     def _handle_turn_completion(self, result: LoopResult) -> None:
+        self._turn_active = False
         self._history = result.messages
         self._transcript.end_assistant_message()
         self._transcript.clear_activity()
