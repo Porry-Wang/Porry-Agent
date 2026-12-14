@@ -1,8 +1,11 @@
+import os
+import subprocess
 import sys
 import time
 
 import pytest
 
+from porry_agent import command_runner
 from porry_agent.command_runner import (
     MAX_COMMAND_INPUT_BYTES,
     CommandError,
@@ -291,3 +294,28 @@ def test_close_stops_active_process_and_rejects_new_sessions(sessions):
     with pytest.raises(CommandError) as raised:
         start_sleep(sessions)
     assert raised.value.error_type == "session_closed"
+
+
+def test_terminate_process_tree_tolerates_exited_process_group(tmp_path):
+    """子进程退出未回收时 macOS 的进程组信号返回 EPERM，终止路径应静默完成并回收。"""
+    if os.name != "posix":
+        pytest.skip("进程组信号仅存在于 POSIX 路径")
+    marker = tmp_path / "exited"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            f"import os; from pathlib import Path; "
+            f"Path({str(marker)!r}).write_text('x'); os._exit(0)",
+        ],
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 5
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert marker.exists()
+    time.sleep(0.2)
+
+    command_runner._terminate_process_tree(process)
+
+    assert process.returncode is not None

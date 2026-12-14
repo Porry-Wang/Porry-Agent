@@ -207,7 +207,9 @@ def _signal_process_tree(process: subprocess.Popen[bytes], *, force: bool) -> No
     if os.name == "posix":
         try:
             os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # 已退出的子进程在回收前是僵尸态，macOS 此时发信号返回 EPERM；pid 被复用后
+            # 进程组也可能属于别人。两种情况都不该由本进程继续发信号。
             pass
         return
     if process.poll() is not None:
