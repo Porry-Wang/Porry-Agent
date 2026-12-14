@@ -143,6 +143,62 @@ async def test_transcript_keeps_markup_like_text_literal():
 
 
 @pytest.mark.asyncio
+async def test_transcript_preserves_reading_position_and_offers_follow_button():
+    async with _WidgetsHost().run_test(size=(80, 16)) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        for index in range(60):
+            transcript.add_notice(f"历史消息 {index}")
+        await pilot.pause()
+        transcript.scroll_end(animate=False, immediate=True)
+        await pilot.pause()
+        assert transcript.scroll_y > 0
+
+        transcript.focus()
+        await pilot.press("up")
+        await pilot.pause(0.3)
+        button = transcript.query_one("#transcript-follow", Button)
+        assert transcript._follow_output is False
+        assert button.display is True
+        paused_y = transcript.scroll_y
+        assert paused_y < transcript.max_scroll_y
+
+        transcript.add_notice("用户上滚时收到的新消息")
+        await pilot.pause()
+        assert transcript.scroll_y == paused_y
+        assert transcript._follow_output is False
+
+        await pilot.click("#transcript-follow")
+        await pilot.pause()
+        assert transcript._follow_output is True
+        assert button.display is False
+        assert transcript.scroll_y == transcript.max_scroll_y
+
+        transcript.add_notice("恢复跟随后收到的新消息")
+        await pilot.pause()
+        assert transcript.scroll_y == transcript.max_scroll_y
+
+
+@pytest.mark.asyncio
+async def test_transcript_streaming_does_not_move_paused_reader():
+    async with _WidgetsHost().run_test(size=(80, 16)) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        for index in range(60):
+            transcript.add_notice(f"历史消息 {index}")
+        await pilot.pause()
+        transcript.scroll_end(animate=False, immediate=True)
+        await pilot.pause()
+        transcript.scroll_to(y=0, animate=False, immediate=True)
+        await pilot.pause()
+        paused_y = transcript.scroll_y
+
+        transcript.append_assistant_text("继续输出" * 80)
+        await pilot.pause(0.2)
+
+        assert transcript.scroll_y == paused_y
+        assert transcript._follow_output is False
+
+
+@pytest.mark.asyncio
 async def test_transcript_streams_fragments_into_one_entry():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
@@ -527,6 +583,17 @@ async def test_composer_consume_input_text_returns_and_clears():
 
         assert composer.text == "第一行\n第二行"
         assert composer.consume_input_text() == "第一行\n第二行"
+        assert composer.text == ""
+
+
+@pytest.mark.asyncio
+async def test_composer_set_and_clear_input_text():
+    async with _WidgetsHost().run_test() as pilot:
+        composer = pilot.app.query_one(Composer)
+        composer.set_input_text("第一行\n第二行")
+        assert composer.text == "第一行\n第二行"
+
+        composer.clear_input()
         assert composer.text == ""
 
 

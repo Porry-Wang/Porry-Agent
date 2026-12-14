@@ -210,10 +210,7 @@ class PorryTui(App[None]):
     def action_submit(self) -> None:
         if self._state != "idle":
             return
-        text = self._composer.consume_input_text().strip()
-        if not text:
-            return
-        self._start_agent_turn(text)
+        self._start_agent_turn(self._composer.text)
 
     def action_cancel_turn(self) -> None:
         if self._state not in {"running", "awaiting_approval"}:
@@ -263,19 +260,31 @@ class PorryTui(App[None]):
             self._composer.focus_input()
         self._shortcut_hint.update(Text(SHORTCUT_HINTS[state]))
 
-    def _start_agent_turn(self, text: str) -> None:
+    def _start_agent_turn(self, original_text: str) -> None:
+        text = original_text.strip()
+        if not text:
+            return
         self._stop.clear()
         self._turn_active = True
         self._apply_state("running")
-        self._transcript.add_user_message(text)
         transcript = self._transcript
-        self._agent_thread = threading.Thread(
-            target=self._run_agent_turn_in_worker,
-            args=(text, transcript),
-            name="porry-agent-turn",
-            daemon=True,
-        )
-        self._agent_thread.start()
+        try:
+            self._agent_thread = threading.Thread(
+                target=self._run_agent_turn_in_worker,
+                args=(text, transcript),
+                name="porry-agent-turn",
+                daemon=True,
+            )
+            self._agent_thread.start()
+        except Exception as exc:
+            self._turn_active = False
+            self._agent_thread = None
+            self._composer.set_input_text(original_text)
+            self._apply_state("idle")
+            self._transcript.add_error(f"工作线程启动失败：{exc}")
+            return
+        self._composer.clear_input()
+        self._transcript.add_user_message(text)
 
     def _run_agent_turn_in_worker(self, text: str, transcript: Transcript) -> None:
         """工作线程：跑一轮主循环，只通过 Textual 消息更新界面。
@@ -286,28 +295,28 @@ class PorryTui(App[None]):
           _execute_tool_with_transcript_updates / _post_assistant_text 承担；
         - 不在这里做状态迁移，状态迁移由 _handle_turn_completion / _handle_turn_failure 负责。
         """
-        runtime = self._runtime
-        if runtime is None:
-            self.post_message(UiTurnFailed("运行时尚未装配。"))
-            return
-        executor = make_executor(runtime.tools, should_stop=self._stop.is_set)
-
-        def execute_tool_with_transcript_updates(call: ToolCall) -> str:
-            return self._execute_tool_with_transcript_updates(
-                call, executor, transcript
-            )
-
-        def on_assistant_text(fragment: str) -> None:
-            self._post_assistant_text(fragment, transcript)
-
-        def on_progress(event: StreamProgress) -> None:
-            if isinstance(event, ReasoningDelta):
-                self.post_message(UiReasoningDelta(event.text, transcript))
-            else:
-                self.post_message(UiActivity(f"准备 {event.name}", transcript))
-
-        self.post_message(UiActivity("请求中", transcript))
         try:
+            runtime = self._runtime
+            if runtime is None:
+                self.post_message(UiTurnFailed("运行时尚未装配。"))
+                return
+            executor = make_executor(runtime.tools, should_stop=self._stop.is_set)
+
+            def execute_tool_with_transcript_updates(call: ToolCall) -> str:
+                return self._execute_tool_with_transcript_updates(
+                    call, executor, transcript
+                )
+
+            def on_assistant_text(fragment: str) -> None:
+                self._post_assistant_text(fragment, transcript)
+
+            def on_progress(event: StreamProgress) -> None:
+                if isinstance(event, ReasoningDelta):
+                    self.post_message(UiReasoningDelta(event.text, transcript))
+                else:
+                    self.post_message(UiActivity(f"准备 {event.name}", transcript))
+
+            self.post_message(UiActivity("请求中", transcript))
             result = run_loop(
                 runtime.provider,
                 text,

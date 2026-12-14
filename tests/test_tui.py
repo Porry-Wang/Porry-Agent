@@ -340,6 +340,55 @@ async def test_input_regains_focus_after_turn(make_app):
 
 
 @pytest.mark.asyncio
+async def test_thread_start_failure_restores_idle_and_original_input(
+    make_app, monkeypatch
+):
+    class FailingThread:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("模拟线程启动失败")
+
+    monkeypatch.setattr("porryagent_app.tui.threading.Thread", FailingThread)
+    provider = _ScriptedProvider([])
+    app, _ = make_app(provider)
+    original = "  保留原文\n第二行  "
+    async with app.run_test() as pilot:
+        _type(app, original)
+
+        app.action_submit()
+        await pilot.pause()
+
+        assert app.state == "idle"
+        assert app.query_one(Composer).text == original
+        assert app._turn_active is False
+        assert app._agent_thread is None
+        assert provider.requests == []
+        assert _entries(app) == ["[错误] 工作线程启动失败：模拟线程启动失败"]
+        assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
+
+
+@pytest.mark.asyncio
+async def test_executor_assembly_failure_returns_to_idle(make_app, monkeypatch):
+    def fail_executor(*args, **kwargs):
+        raise RuntimeError("执行器组装失败")
+
+    monkeypatch.setattr("porryagent_app.tui.make_executor", fail_executor)
+    provider = _ScriptedProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "测试任务")
+
+        app.action_submit()
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+        assert app.query_one(Composer).text == ""
+        assert provider.requests == []
+        assert _entries(app)[-1] == "[错误] 未预期的错误：执行器组装失败"
+
+
+@pytest.mark.asyncio
 async def test_send_streams_reply_into_single_entry(make_app):
     provider = _ScriptedProvider([Message(role="assistant", content="你好世界")])
     app, _ = make_app(provider)

@@ -39,6 +39,7 @@ ASSISTANT_FLUSH_INTERVAL = 0.05
 ASSISTANT_CHARS_PER_TICK = 3
 ASSISTANT_MAX_CHARS_PER_TICK = 12
 ASSISTANT_CATCHUP_DIVISOR = 8
+FOLLOW_BOTTOM_TOLERANCE = 2
 
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 WRITE_WARNING = "文件变更会直接修改工作区；请确认路径、摘要与差异。"
@@ -211,10 +212,20 @@ class Transcript(VerticalScroll):
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
+    Transcript #transcript-follow {
+        dock: bottom;
+        align-horizontal: right;
+        width: auto;
+        min-width: 12;
+        height: 1;
+        padding: 0 1;
+    }
     """
 
     def __init__(self) -> None:
         super().__init__()
+        self._follow_output = True
+        self._follow_button: Button | None = None
         self._assistant: Static | None = None
         self._assistant_text = ""
         self._assistant_pending = ""
@@ -233,6 +244,47 @@ class Transcript(VerticalScroll):
         self._pending_tool_body: Static | None = None
         self._pending_tool_tag = ""
         self._pending_tool_arguments = ""
+
+    def compose(self) -> ComposeResult:
+        yield Button("回到底部", id="transcript-follow", compact=True, flat=True)
+
+    def on_mount(self) -> None:
+        self._follow_button = self.query_one("#transcript-follow", Button)
+        self._follow_button.display = False
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        """用户主动上滚时暂停跟随，滚回底部后恢复跟随。"""
+        super().watch_scroll_y(old_value, new_value)
+        if new_value < old_value and new_value >= self.scroll_target_y - 0.5:
+            self._set_follow_output(False)
+        elif (
+            not self._follow_output
+            and self.max_scroll_y - new_value <= FOLLOW_BOTTOM_TOLERANCE
+        ):
+            self._set_follow_output(True)
+
+    def follow_output(self) -> None:
+        """恢复跟随输出并立即滚到底部。"""
+        self._set_follow_output(True)
+        self._scroll_to_end_if_following()
+
+    def _set_follow_output(self, follow: bool) -> None:
+        self._follow_output = follow
+        if self._follow_button is not None:
+            self._follow_button.display = not follow
+
+    def _scroll_to_end_if_following(self) -> None:
+        if not self._follow_output:
+            return
+        self.call_after_refresh(self._scroll_to_end)
+
+    def _scroll_to_end(self) -> None:
+        if self._follow_output and self.is_mounted:
+            self.scroll_end(animate=False, immediate=True, x_axis=False)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "transcript-follow":
+            self.follow_output()
 
     def add_user_message(self, text: str) -> None:
         self._add_entry(f"你：{text}", "user")
@@ -275,7 +327,7 @@ class Transcript(VerticalScroll):
         self._assistant_text += self._assistant_pending[:take]
         self._assistant_pending = self._assistant_pending[take:]
         self._assistant.update(Text(f"助手：{self._assistant_text}"))
-        self.scroll_end(animate=False)
+        self._scroll_to_end_if_following()
 
     def end_assistant_message(self) -> None:
         """本轮正文结束：不再接收片段，已积压的内容由节拍继续打完。"""
@@ -328,7 +380,7 @@ class Transcript(VerticalScroll):
             self.mount(self._activity)
             self._activity_timer = self.set_interval(0.25, self._refresh_activity_line)
         self._refresh_activity_line()
-        self.scroll_end(animate=False)
+        self._scroll_to_end_if_following()
 
     def clear_activity(self) -> None:
         """摘除活动行并停表；定时器挂在 Transcript 上，移除子组件不会停它。
@@ -440,7 +492,7 @@ class Transcript(VerticalScroll):
         self.clear_activity()
         self._finish_assistant_message()
         self.mount(entry)
-        self.scroll_end(animate=False)
+        self._scroll_to_end_if_following()
         return entry
 
     def _mount_record(self, entry: EntryWidget) -> EntryWidget:
@@ -448,7 +500,7 @@ class Transcript(VerticalScroll):
         self._commit_reasoning()
         self._finish_assistant_message()
         self._mount_last(entry)
-        self.scroll_end(animate=False)
+        self._scroll_to_end_if_following()
         return entry
 
     def _mount_last(self, entry: EntryWidget) -> None:
@@ -504,11 +556,18 @@ class Composer(Vertical):
     def text(self) -> str:
         return self.query_one("#composer-input", TextArea).text
 
+    def clear_input(self) -> None:
+        """清空当前输入。"""
+        self.query_one("#composer-input", TextArea).clear()
+
+    def set_input_text(self, text: str) -> None:
+        """恢复指定输入，并把光标放到末尾。"""
+        self.query_one("#composer-input", TextArea).load_text(text)
+
     def consume_input_text(self) -> str:
         """取出当前输入并清空。"""
-        area = self.query_one("#composer-input", TextArea)
-        text = area.text
-        area.clear()
+        text = self.text
+        self.clear_input()
         return text
 
     def set_enabled(self, enabled: bool) -> None:
