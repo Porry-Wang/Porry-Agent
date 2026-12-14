@@ -3,6 +3,7 @@
 from __future__ import annotations
 import time
 from pathlib import Path
+from typing import TypeVar
 
 from rich.text import Text
 from textual.app import ComposeResult
@@ -11,12 +12,16 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.timer import Timer
-from textual.widgets import Button, Label, Static, TextArea
+from textual.widget import Widget
+from textual.widgets import Button, Collapsible, Label, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
 
+EntryWidget = TypeVar("EntryWidget", bound=Widget)
+
 MAX_TOOL_ARGUMENT_PREVIEW = 500
-MAX_TOOL_RESULT_PREVIEW = 2000
+MAX_TOOL_RESULT_TITLE = 80
+MAX_TOOL_RESULT_BODY = 32_000
 TRUNCATION_MARK = "…（已截断）"
 MAX_ACTIVITY_DETAIL = 30
 ACTIVITY_DETAIL_TICKS = 3
@@ -76,6 +81,14 @@ class Transcript(VerticalScroll):
     }
     Transcript .entry {
         height: auto;
+    }
+    Transcript Collapsible {
+        padding-bottom: 0;
+        padding-left: 0;
+        border-top: none;
+    }
+    Transcript Collapsible > Contents {
+        padding: 0 0 0 2;
     }
     Transcript .activity {
         color: $text-muted;
@@ -211,9 +224,22 @@ class Transcript(VerticalScroll):
         self._add_entry(f"[tool] {name} {preview}", "tool")
 
     def add_tool_result(self, content: str) -> None:
-        self._add_entry(
-            f"[result] {_truncate_text(content, MAX_TOOL_RESULT_PREVIEW)}", "tool"
+        """工具结果收成一行：标题给规模与首行摘要，展开才渲染完整回执。"""
+        lines = content.splitlines()
+        summary = next((line.strip() for line in lines if line.strip()), "")
+        head = "[result] "
+        if summary and (len(lines) > 1 or len(content) > MAX_TOOL_RESULT_TITLE):
+            head = f"{head}共 {len(lines)} 行 {len(content)} 字｜"
+        entry = Collapsible(
+            Static(
+                Text(_truncate_text(content, MAX_TOOL_RESULT_BODY)),
+                classes="tool-result-body",
+            ),
+            title=f"{head}{_truncate_text(summary or '（空结果）', MAX_TOOL_RESULT_TITLE)}",
+            collapsed=True,
+            classes="entry tool",
         )
+        self._mount_entry(entry)
 
     def add_error(self, text: str) -> None:
         self._add_entry(f"[错误] {text}", "error")
@@ -222,10 +248,12 @@ class Transcript(VerticalScroll):
         self._add_entry(f"[提示] {text}", "notice")
 
     def _add_entry(self, content: str, entry_kind: str) -> Static:
+        return self._mount_entry(Static(Text(content), classes=f"entry {entry_kind}"))
+
+    def _mount_entry(self, entry: EntryWidget) -> EntryWidget:
         """挂载新条目前定稿助手条目并摘除活动行，保证活动行只出现在末尾。"""
         self.clear_activity()
         self._finish_assistant_message()
-        entry = Static(Text(content), classes=f"entry {entry_kind}")
         self.mount(entry)
         self.scroll_end(animate=False)
         return entry

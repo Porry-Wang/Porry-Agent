@@ -3,7 +3,7 @@ import threading
 import time
 
 import pytest
-from textual.widgets import TextArea
+from textual.widgets import Collapsible, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.config import Settings
@@ -89,7 +89,14 @@ def make_app(monkeypatch, tmp_path):
 
 
 def _entries(app: PorryTui) -> list[str]:
-    return [entry.content.plain for entry in app.query_one(Transcript).query(".entry")]
+    """对话区可见文本：折叠的工具结果在收起时只占标题这一行。"""
+    rendered: list[str] = []
+    for entry in app.query_one(Transcript).query(".entry"):
+        if isinstance(entry, Collapsible):
+            rendered.append(entry.title)
+        else:
+            rendered.append(entry.content.plain)
+    return rendered
 
 
 def _type(app: PorryTui, text: str) -> None:
@@ -240,6 +247,52 @@ async def test_tool_call_and_result_shown_without_empty_assistant_entry(make_app
         assert entries[2].startswith("[result] ")
         assert entries[3] == "助手：目录已列出"
         assert len(entries) == 4
+
+
+@pytest.mark.asyncio
+async def test_long_tool_result_stays_collapsed_until_expanded(make_app, tmp_path):
+    """真实工具回执过界面层后仍整段可回看：默认占一行，展开才铺全文。"""
+    file_text = "\n".join(f"第 {index} 行内容" for index in range(200))
+    (tmp_path / "notes.txt").write_text(file_text, encoding="utf-8")
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c1", name="read_file", arguments='{"path": "notes.txt"}'
+                    )
+                ],
+            ),
+            Message(role="assistant", content="读完了"),
+        ]
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "读文件")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+
+        result = app.query_one(Transcript).query_one(Collapsible)
+        assert result.collapsed is True
+        assert result.title.startswith("[result] 共 ")
+        assert "｜第 0 行内容" in result.title
+        assert _entries(app) == [
+            "你：读文件",
+            '[tool] read_file {"path": "notes.txt"}',
+            result.title,
+            "助手：读完了",
+        ]
+
+        result.collapsed = False
+        await pilot.pause()
+
+        body = result.query_one(".tool-result-body", Static).content.plain
+        assert body.splitlines()[0] == "第 0 行内容"
+        assert len(body.splitlines()) >= 100
 
 
 @pytest.mark.asyncio

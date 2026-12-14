@@ -1,12 +1,13 @@
 import pytest
 from textual.app import App, ComposeResult
-from textual.widgets import Button, Static, TextArea
+from textual.widgets import Button, Collapsible, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
 from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
     MAX_TOOL_ARGUMENT_PREVIEW,
-    MAX_TOOL_RESULT_PREVIEW,
+    MAX_TOOL_RESULT_BODY,
+    MAX_TOOL_RESULT_TITLE,
     SANDBOX_WARNING,
     TRUNCATION_MARK,
     ApprovalScreen,
@@ -41,7 +42,22 @@ class _ApprovalHost(App):
 
 
 def _entries(transcript: Transcript) -> list[str]:
-    return [entry.content.plain for entry in transcript.query(".entry")]
+    """条目可见文本：折叠条目收起时只有标题，展开后正文跟在标题行下面。"""
+    rendered: list[str] = []
+    for entry in transcript.query(".entry"):
+        if isinstance(entry, Collapsible):
+            if entry.collapsed:
+                rendered.append(entry.title)
+            else:
+                body = entry.query_one(".tool-result-body", Static)
+                rendered.append(f"{entry.title}\n{_plain(body)}")
+        else:
+            rendered.append(entry.content.plain)
+    return rendered
+
+
+def _tool_result(transcript: Transcript) -> Collapsible:
+    return transcript.query_one(Collapsible)
 
 
 def _plain(widget: Static) -> str:
@@ -225,15 +241,17 @@ async def test_transcript_clips_tool_previews():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
         transcript.add_tool_call("apply_patch", "x" * (MAX_TOOL_ARGUMENT_PREVIEW + 100))
-        transcript.add_tool_result("y" * (MAX_TOOL_RESULT_PREVIEW + 100))
+        transcript.add_tool_result("y" * (MAX_TOOL_RESULT_BODY + 100))
 
         call_text, result_text = _entries(transcript)
         assert call_text.startswith("[tool] apply_patch ")
         assert call_text.endswith(TRUNCATION_MARK)
         assert len(call_text) < MAX_TOOL_ARGUMENT_PREVIEW + 200
-        assert result_text.startswith("[result] ")
-        assert result_text.endswith(TRUNCATION_MARK)
-        assert len(result_text) < MAX_TOOL_RESULT_PREVIEW + 200
+        summary = result_text.removeprefix(
+            f"[result] 共 1 行 {MAX_TOOL_RESULT_BODY + 100} 字｜"
+        )
+        assert summary.endswith(TRUNCATION_MARK)
+        assert len(summary) == MAX_TOOL_RESULT_TITLE + len(TRUNCATION_MARK)
 
 
 @pytest.mark.asyncio
@@ -247,6 +265,41 @@ async def test_transcript_keeps_short_tool_output_intact():
             '[tool] read_file {"path": "a.txt"}',
             "[result] hello",
         ]
+        assert _tool_result(transcript).collapsed is True
+
+
+@pytest.mark.asyncio
+async def test_tool_result_collapses_full_output_behind_size_title():
+    """多行回执默认只占一行，展开后能读到未裁剪的全文。"""
+    full_output = "\n".join(f"第 {index} 行内容" for index in range(200))
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_tool_result(full_output)
+        await pilot.pause()
+
+        result = _tool_result(transcript)
+        assert result.collapsed is True
+        assert result.title == f"[result] 共 200 行 {len(full_output)} 字｜第 0 行内容"
+        assert _entries(transcript) == [result.title]
+
+        result.collapsed = False
+        await pilot.pause()
+
+        assert _entries(transcript) == [f"{result.title}\n{full_output}"]
+
+
+@pytest.mark.asyncio
+async def test_tool_result_empty_output_title_and_expandable():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_tool_result("   \n  ")
+        await pilot.pause()
+
+        result = _tool_result(transcript)
+        assert result.title == "[result] （空结果）"
+        result.collapsed = False
+        await pilot.pause()
+        assert _entries(transcript) == ["[result] （空结果）\n   \n  "]
 
 
 @pytest.mark.asyncio
