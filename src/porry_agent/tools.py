@@ -1006,7 +1006,7 @@ def build_default_tools(
     def stop_command(args: dict) -> ToolResult:
         """停止一个仍在运行的后台命令会话。"""
         try:
-            result = sessions.stop(session_id=args.get("session_id"))
+            result = sessions.stop_session(session_id=args.get("session_id"))
         except CommandError as exc:
             raise ToolError(exc.error_type, str(exc)) from exc
         return render_command_tool_result(result)

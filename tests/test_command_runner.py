@@ -19,7 +19,7 @@ def sessions(tmp_path):
 
 
 def start_sleep(sessions, *, timeout_seconds=5):
-    return sessions.start(
+    return sessions.start_session(
         command=[
             sys.executable,
             "-u",
@@ -73,7 +73,7 @@ def test_command_rejects_symlinked_output_directory(
 
     with pytest.raises(CommandError, match="符号链接") as raised:
         if background:
-            sessions.start(command=command, approve=lambda request: True)
+            sessions.start_session(command=command, approve=lambda request: True)
         else:
             run_workspace_command(
                 tmp_path, command=command, approve=lambda request: True
@@ -102,7 +102,7 @@ def test_command_rejects_dangling_output_directory_symlink(
 
     with pytest.raises(CommandError, match="符号链接") as raised:
         if background:
-            sessions.start(
+            sessions.start_session(
                 command=[sys.executable, "-c", "print('unexpected')"],
                 approve=lambda request: True,
             )
@@ -119,7 +119,7 @@ def test_command_rejects_dangling_output_directory_symlink(
 
 
 def test_background_stdin_round_trip(sessions):
-    started = sessions.start(
+    started = sessions.start_session(
         command=[
             sys.executable,
             "-u",
@@ -150,8 +150,8 @@ def test_background_stop_is_idempotent(sessions):
     assert started.session_id is not None
     process = sessions._sessions[started.session_id].process
 
-    stopped = sessions.stop(session_id=started.session_id)
-    repeated = sessions.stop(session_id=started.session_id)
+    stopped = sessions.stop_session(session_id=started.session_id)
+    repeated = sessions.stop_session(session_id=started.session_id)
 
     assert stopped.stop_reason == "stopped"
     assert repeated.stop_reason == "stopped"
@@ -160,7 +160,7 @@ def test_background_stop_is_idempotent(sessions):
 
 
 def test_background_timeout_returns_partial_output(sessions):
-    started = sessions.start(
+    started = sessions.start_session(
         command=[
             sys.executable,
             "-u",
@@ -179,7 +179,7 @@ def test_background_timeout_returns_partial_output(sessions):
 
 
 def test_monitor_enforces_timeout_without_polling(sessions):
-    started = sessions.start(
+    started = sessions.start_session(
         command=[
             sys.executable,
             "-u",
@@ -203,7 +203,7 @@ def test_monitor_enforces_timeout_without_polling(sessions):
 
 def test_background_output_limit_truncates_artifact(sessions, monkeypatch):
     monkeypatch.setattr("porry_agent.command_runner.MAX_COMMAND_OUTPUT_BYTES", 1024)
-    started = sessions.start(
+    started = sessions.start_session(
         command=[
             sys.executable,
             "-u",
@@ -224,7 +224,7 @@ def test_background_output_limit_truncates_artifact(sessions, monkeypatch):
 
 def test_completed_background_output_limit_is_reported(sessions, monkeypatch):
     monkeypatch.setattr("porry_agent.command_runner.MAX_COMMAND_OUTPUT_BYTES", 1024)
-    started = sessions.start(
+    started = sessions.start_session(
         command=[sys.executable, "-c", "print('x' * 10000)"],
         approve=lambda request: True,
     )
@@ -240,14 +240,14 @@ def test_unknown_session_is_rejected(sessions):
     with pytest.raises(CommandError) as polled:
         sessions.write_stdin(session_id="missing")
     with pytest.raises(CommandError) as stopped:
-        sessions.stop(session_id="missing")
+        sessions.stop_session(session_id="missing")
 
     assert polled.value.error_type == "not_found"
     assert stopped.value.error_type == "not_found"
 
 
 def test_finished_session_rejects_nonempty_stdin(sessions):
-    started = sessions.start(
+    started = sessions.start_session(
         command=[sys.executable, "-c", "print('done')"],
         approve=lambda request: True,
     )

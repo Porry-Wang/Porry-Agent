@@ -143,7 +143,7 @@ def _resolve_cwd(root: Path, raw_cwd: object) -> tuple[Path, str]:
     return path, path.relative_to(root).as_posix()
 
 
-def _validate_timeout(raw_timeout: object) -> float:
+def _validate_timeout_seconds(raw_timeout: object) -> float:
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
         raise CommandError("invalid_args", "timeout_seconds 必须是数字。")
     timeout = float(raw_timeout)
@@ -155,7 +155,7 @@ def _validate_timeout(raw_timeout: object) -> float:
     return timeout
 
 
-def _validate_yield(raw_yield: object) -> float:
+def _validate_yield_time_seconds(raw_yield: object) -> float:
     if isinstance(raw_yield, bool) or not isinstance(raw_yield, (int, float)):
         raise CommandError("invalid_args", "yield_time_seconds 必须是数字。")
     value = float(raw_yield)
@@ -167,13 +167,13 @@ def _validate_yield(raw_yield: object) -> float:
     return value
 
 
-def _validate_background(raw_background: object) -> bool:
+def _validate_background_flag(raw_background: object) -> bool:
     if not isinstance(raw_background, bool):
         raise CommandError("invalid_args", "background 必须是布尔值。")
     return raw_background
 
 
-def _prepare_command(
+def _validate_and_approve_command(
     root: Path,
     *,
     command: object,
@@ -183,19 +183,19 @@ def _prepare_command(
 ) -> tuple[tuple[str, ...], Path, float]:
     argv = _validate_argv(command)
     working_directory, relative_cwd = _resolve_cwd(root, cwd)
-    timeout = _validate_timeout(timeout_seconds)
+    timeout = _validate_timeout_seconds(timeout_seconds)
     request = CommandRequest(argv=argv, cwd=relative_cwd)
     if approve is None or not approve(request):
         raise CommandError("permission_denied", "命令未获批准，未执行。")
     return argv, working_directory, timeout
 
 
-def _command_environment() -> dict[str, str]:
+def _build_command_environment() -> dict[str, str]:
     current = {key.upper(): value for key, value in os.environ.items()}
     return {key: current[key] for key in sorted(ENV_ALLOWLIST) if key in current}
 
 
-def _popen_options() -> dict[str, object]:
+def _build_popen_options() -> dict[str, object]:
     if os.name == "posix":
         return {"start_new_session": True}
     if os.name == "nt":
@@ -203,7 +203,7 @@ def _popen_options() -> dict[str, object]:
     return {}
 
 
-def _signal_process_group(process: subprocess.Popen[bytes], *, force: bool) -> None:
+def _signal_process_tree(process: subprocess.Popen[bytes], *, force: bool) -> None:
     if os.name == "posix":
         try:
             os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
@@ -234,12 +234,12 @@ def _signal_process_group(process: subprocess.Popen[bytes], *, force: bool) -> N
         process.terminate()
 
 
-def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
-    _signal_process_group(process, force=False)
+def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
+    _signal_process_tree(process, force=False)
     try:
         process.wait(timeout=TERMINATION_GRACE_SECONDS)
     except subprocess.TimeoutExpired:
-        _signal_process_group(process, force=True)
+        _signal_process_tree(process, force=True)
         try:
             process.wait(timeout=TERMINATION_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
@@ -288,26 +288,26 @@ def _spawn_command(
             return subprocess.Popen(
                 argv,
                 cwd=working_directory,
-                env=_command_environment(),
+                env=_build_command_environment(),
                 stdin=stdin,
                 stdout=stream,
                 stderr=subprocess.STDOUT,
                 bufsize=0,
                 shell=False,
-                **_popen_options(),
+                **_build_popen_options(),
             )
     except OSError as exc:
         raise CommandError("io_error", f"无法启动命令：{exc}") from exc
 
 
-def _output_size(path: Path) -> int:
+def _get_output_file_size(path: Path) -> int:
     try:
         return path.stat().st_size
     except OSError as exc:
         raise CommandError("io_error", f"无法检查命令输出文件：{exc}") from exc
 
 
-def _truncate_output(path: Path) -> int:
+def _truncate_output_file(path: Path) -> int:
     try:
         size = path.stat().st_size
         if size <= MAX_COMMAND_OUTPUT_BYTES:
@@ -319,7 +319,7 @@ def _truncate_output(path: Path) -> int:
         raise CommandError("io_error", f"无法整理命令输出文件：{exc}") from exc
 
 
-def _read_preview(path: Path, output_bytes: int) -> str:
+def _read_output_preview(path: Path, output_bytes: int) -> str:
     if output_bytes <= 0:
         return ""
     start = max(0, output_bytes - COMMAND_PREVIEW_BYTES)
@@ -351,7 +351,7 @@ class CommandSessions:
         self._monitor: threading.Thread | None = None
         self._closed = False
 
-    def start(
+    def start_session(
         self,
         *,
         command: object,
@@ -362,7 +362,7 @@ class CommandSessions:
         with self._lock:
             if self._closed:
                 raise CommandError("session_closed", "命令会话管理器已关闭。")
-        argv, working_directory, timeout = _prepare_command(
+        argv, working_directory, timeout = _validate_and_approve_command(
             self._root,
             command=command,
             cwd=cwd,
@@ -395,7 +395,7 @@ class CommandSessions:
                     daemon=True,
                 )
                 self._monitor.start()
-        return self._snapshot(session)
+        return self._build_command_result(session)
 
     def write_stdin(
         self,
@@ -412,9 +412,9 @@ class CommandSessions:
             raise CommandError(
                 "invalid_args", f"chars 最多 {MAX_COMMAND_INPUT_BYTES} 字节。"
             )
-        yield_seconds = _validate_yield(yield_time_seconds)
+        yield_seconds = _validate_yield_time_seconds(yield_time_seconds)
         session = self._get_session(session_id)
-        self._refresh(session)
+        self._refresh_session_state(session)
         with self._lock:
             state = session.state
             terminating = session.terminating
@@ -423,14 +423,14 @@ class CommandSessions:
                 raise CommandError(
                     "session_closed", "命令会话正在结束或已结束，不能写入 stdin。"
                 )
-            return self._snapshot(session)
+            return self._build_command_result(session)
         if chars:
             assert session.process.stdin is not None
             try:
                 session.process.stdin.write(chars.encode("utf-8"))
                 session.process.stdin.flush()
             except (BrokenPipeError, OSError, ValueError) as exc:
-                self._refresh(session)
+                self._refresh_session_state(session)
                 with self._lock:
                     current_state = session.state
                 if current_state != "running":
@@ -440,23 +440,23 @@ class CommandSessions:
                 raise CommandError("io_error", f"无法写入命令 stdin：{exc}") from exc
         if yield_seconds:
             time.sleep(yield_seconds)
-        return self._snapshot(session)
+        return self._build_command_result(session)
 
-    def stop(self, *, session_id: object) -> CommandResult:
+    def stop_session(self, *, session_id: object) -> CommandResult:
         if not isinstance(session_id, str) or not session_id:
             raise CommandError("invalid_args", "session_id 必须是非空字符串。")
         session = self._get_session(session_id)
-        self._refresh(session)
+        self._refresh_session_state(session)
         with self._lock:
             should_stop = session.state == "running"
             if should_stop:
                 session.state = "stopped"
         if should_stop:
-            _terminate_process_group(session.process)
+            _terminate_process_tree(session.process)
             _close_stdin(session)
             with self._lock:
                 session.finished_at = time.monotonic()
-        return self._snapshot(session)
+        return self._build_command_result(session)
 
     def close(self) -> None:
         """停止所有活动会话并退出监控线程；供 CLI 退出时调用。"""
@@ -471,7 +471,7 @@ class CommandSessions:
                 if should_stop:
                     session.state = "stopped"
             if should_stop:
-                _terminate_process_group(session.process)
+                _terminate_process_tree(session.process)
             _close_stdin(session)
             if should_stop:
                 with self._lock:
@@ -494,17 +494,17 @@ class CommandSessions:
                 sessions = list(self._sessions.values())
             for session in sessions:
                 try:
-                    self._refresh(session)
+                    self._refresh_session_state(session)
                 except Exception as exc:  # 监控线程不能把异常直接丢到调用方
                     with self._lock:
                         session.error = str(exc)
 
-    def _refresh(self, session: _CommandSession) -> None:
+    def _refresh_session_state(self, session: _CommandSession) -> None:
         with self._lock:
             if session.state != "running" or session.terminating:
                 return
         exit_code = session.process.poll()
-        output_bytes = _output_size(session.output_path)
+        output_bytes = _get_output_file_size(session.output_path)
         # 进程已结束
         if exit_code is not None:
             with self._lock:
@@ -514,8 +514,8 @@ class CommandSessions:
                 if over_limit:
                     session.terminating = True
             if over_limit:
-                _terminate_process_group(session.process)
-                _truncate_output(session.output_path)
+                _terminate_process_tree(session.process)
+                _truncate_output_file(session.output_path)
             with self._lock:
                 if session.state != "running":
                     return
@@ -537,33 +537,33 @@ class CommandSessions:
             if session.state != "running" or session.terminating:
                 return
             session.terminating = True
-        _terminate_process_group(session.process)
+        _terminate_process_tree(session.process)
         with self._lock:
             if session.state == "running":
                 session.state = reason
                 session.finished_at = time.monotonic()
         if reason == "output_limit":
-            _truncate_output(session.output_path)
+            _truncate_output_file(session.output_path)
         _close_stdin(session)
 
-    def _snapshot(self, session: _CommandSession) -> CommandResult:
-        self._refresh(session)
+    def _build_command_result(self, session: _CommandSession) -> CommandResult:
+        self._refresh_session_state(session)
         with self._lock:
             if session.error is not None:
                 raise CommandError("io_error", session.error)
             state = session.state
             finished_at = session.finished_at
-        size = _output_size(session.output_path)
+        size = _get_output_file_size(session.output_path)
         output_bytes = min(size, MAX_COMMAND_OUTPUT_BYTES)
         if state == "output_limit" and size > MAX_COMMAND_OUTPUT_BYTES:
-            output_bytes = _truncate_output(session.output_path)
+            output_bytes = _truncate_output_file(session.output_path)
         return CommandResult(
             exit_code=session.process.returncode,
             duration_seconds=(finished_at or time.monotonic()) - session.started,
             stop_reason=state,
             output_path=session.output_path,
             output_bytes=output_bytes,
-            preview=_read_preview(session.output_path, output_bytes),
+            preview=_read_output_preview(session.output_path, output_bytes),
             session_id=session.session_id,
         )
 
@@ -579,11 +579,11 @@ def run_workspace_command(
     sessions: CommandSessions | None = None,
 ) -> CommandResult:
     """在工作区内执行 argv 命令；后台模式由 sessions 管理生命周期。"""
-    is_background = _validate_background(background)
+    is_background = _validate_background_flag(background)
     if is_background:
         if sessions is None:
             raise CommandError("invalid_args", "后台命令需要命令会话管理器。")
-        return sessions.start(
+        return sessions.start_session(
             command=command,
             cwd=cwd,
             timeout_seconds=timeout_seconds,
@@ -591,7 +591,7 @@ def run_workspace_command(
         )
 
     resolved_root = root.resolve()
-    argv, working_directory, timeout = _prepare_command(
+    argv, working_directory, timeout = _validate_and_approve_command(
         resolved_root,
         command=command,
         cwd=cwd,
@@ -610,14 +610,14 @@ def run_workspace_command(
     stop_reason: CommandStopReason = "completed"
     try:
         while process.poll() is None:
-            if _output_size(output_path) > MAX_COMMAND_OUTPUT_BYTES:
+            if _get_output_file_size(output_path) > MAX_COMMAND_OUTPUT_BYTES:
                 stop_reason = "output_limit"
-                _terminate_process_group(process)
+                _terminate_process_tree(process)
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 stop_reason = "timeout"
-                _terminate_process_group(process)
+                _terminate_process_tree(process)
                 break
             time.sleep(min(POLL_INTERVAL_SECONDS, remaining))
         if stop_reason == "completed":
@@ -625,29 +625,29 @@ def run_workspace_command(
                 process.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 stop_reason = "timeout"
-                _terminate_process_group(process)
+                _terminate_process_tree(process)
         if (
             stop_reason == "completed"
-            and _output_size(output_path) > MAX_COMMAND_OUTPUT_BYTES
+            and _get_output_file_size(output_path) > MAX_COMMAND_OUTPUT_BYTES
         ):
             stop_reason = "output_limit"
-            _terminate_process_group(process)
+            _terminate_process_tree(process)
     except BaseException:
-        _terminate_process_group(process)
+        _terminate_process_tree(process)
         raise
     finally:
         if process.poll() is None:
-            _terminate_process_group(process)
+            _terminate_process_tree(process)
 
     duration = time.monotonic() - started
-    output_bytes = _truncate_output(output_path)
+    output_bytes = _truncate_output_file(output_path)
     return CommandResult(
         exit_code=process.returncode,
         duration_seconds=duration,
         stop_reason=stop_reason,
         output_path=output_path,
         output_bytes=output_bytes,
-        preview=_read_preview(output_path, output_bytes),
+        preview=_read_output_preview(output_path, output_bytes),
     )
 
 
