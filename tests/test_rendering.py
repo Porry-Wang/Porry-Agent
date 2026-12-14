@@ -27,6 +27,30 @@ def test_markdown_styles_preserve_original_text():
     assert _style_at(text, source.rindex("```")).bold is True
 
 
+def test_markdown_visible_styles_include_colors_and_backgrounds():
+    source = "# 标题\n- 列表项\n> 引用\n`代码` 和 **重点**\n---\n```text\n代码块\n```\n"
+    text = Text(source)
+
+    style_markdown(text)
+
+    heading = _style_at(text, source.index("# 标题"))
+    assert heading.bold is True
+    assert heading.color.name == "cyan"
+    assert _style_at(text, source.index("- 列表")).color.name == "bright_blue"
+    assert _style_at(text, source.index("> 引用")).color.name == "yellow"
+    inline_code = _style_at(text, source.index("`代码`"))
+    assert inline_code.bold is True
+    assert inline_code.color.name == "black"
+    assert inline_code.bgcolor.name == "grey70"
+    assert _style_at(text, source.index("**重点**")).color.name == "bright_white"
+    assert _style_at(text, source.index("---")).color.name == "bright_black"
+    assert _style_at(text, source.index("```text")).color.name == "bright_black"
+    code_block = _style_at(text, source.index("代码块"))
+    assert code_block.color.name == "grey93"
+    assert code_block.bgcolor.name == "grey15"
+    assert text.plain == source
+
+
 def test_markdown_keeps_markup_links_and_html_literal():
     source = "[bold]原文[/bold] [链接](https://example.com) <tag>\n"
     text = Text(source)
@@ -72,6 +96,20 @@ def test_diff_styles_only_when_hunk_header_exists():
     assert _style_at(text, source.index("@@ -1")).bold is True
     assert _style_at(text, source.index("-old")).color.name == "red"
     assert _style_at(text, source.index("+new")).color.name == "green"
+
+
+def test_diff_additions_and_deletions_use_bold_semantic_colors():
+    source = "@@ -1 +1 @@\n-old\n+new\n"
+    text = Text(source)
+
+    style_diff(text)
+
+    deleted = _style_at(text, source.index("-old"))
+    added = _style_at(text, source.index("+new"))
+    assert deleted.bold is True
+    assert deleted.color.name == "red"
+    assert added.bold is True
+    assert added.color.name == "green"
 
 
 def test_plain_plus_and_minus_lines_are_not_treated_as_diff():

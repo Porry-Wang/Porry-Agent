@@ -214,6 +214,16 @@ async def test_assistant_markdown_waits_until_turn_finishes(monkeypatch):
             content.get_style_at_offset(pilot.app.console, len("助手：")).bold is True
         )
         assert (
+            content.get_style_at_offset(pilot.app.console, len("助手：")).color.name
+            == "cyan"
+        )
+        inline_code = content.get_style_at_offset(
+            pilot.app.console, len("助手：# 标题\n")
+        )
+        assert inline_code.bold is True
+        assert inline_code.color.name == "black"
+        assert inline_code.bgcolor.name == "grey70"
+        assert (
             content.get_style_at_offset(pilot.app.console, len("助手：# 标题\n")).bold
             is True
         )
@@ -255,18 +265,16 @@ async def test_tool_result_renders_diff_without_changing_text():
         body = entry.query_one(".entry-body", Static).content
         prefix = f"参数：{arguments}\n\n结果：\n"
         assert body.plain == f"{prefix}{diff}"
-        assert (
-            body.get_style_at_offset(
-                pilot.app.console, len(prefix) + len("@@ -1 +1 @@\n")
-            ).color.name
-            == "red"
+        deleted = body.get_style_at_offset(
+            pilot.app.console, len(prefix) + len("@@ -1 +1 @@\n")
         )
-        assert (
-            body.get_style_at_offset(
-                pilot.app.console, len(prefix) + len("@@ -1 +1 @@\n-old\n")
-            ).color.name
-            == "green"
+        assert deleted.bold is True
+        assert deleted.color.name == "red"
+        added = body.get_style_at_offset(
+            pilot.app.console, len(prefix) + len("@@ -1 +1 @@\n-old\n")
         )
+        assert added.bold is True
+        assert added.color.name == "green"
 
 
 @pytest.mark.asyncio

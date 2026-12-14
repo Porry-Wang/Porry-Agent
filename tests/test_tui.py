@@ -782,7 +782,19 @@ async def test_markdown_rendering_preserves_model_history_and_plain_text(make_ap
         assert (
             content.get_style_at_offset(pilot.app.console, len("助手：")).bold is True
         )
-        assert any(span.style == "bold" for span in content.spans[1:])
+        assert (
+            content.get_style_at_offset(pilot.app.console, len("助手：")).color.name
+            == "cyan"
+        )
+        list_style = content.get_style_at_offset(
+            pilot.app.console, len("助手：") + markdown.index("- 第一项")
+        )
+        assert list_style.color.name == "bright_blue"
+        inline_code_style = content.get_style_at_offset(
+            pilot.app.console, len("助手：") + markdown.index("`代码`")
+        )
+        assert inline_code_style.color.name == "black"
+        assert inline_code_style.bgcolor.name == "grey70"
 
 
 @pytest.mark.asyncio

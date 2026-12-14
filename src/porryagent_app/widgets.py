@@ -300,7 +300,7 @@ class StatusBar(Static):
 
 
 class Transcript(VerticalScroll):
-    """对话区：按条目追加，内容按纯文本渲染，不解析 Markup。"""
+    """对话区：按纯文本保留条目，并追加有限显示样式。"""
 
     DEFAULT_CSS = """
     Transcript {

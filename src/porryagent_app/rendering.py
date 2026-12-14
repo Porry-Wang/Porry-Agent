@@ -36,9 +36,9 @@ def _line_content(line: str) -> str:
 def _style_inline(text: Text, start: int, end: int) -> None:
     """给单行内的行内代码与加粗标记添加样式。"""
     for match in _INLINE_CODE_RE.finditer(text.plain[start:end]):
-        text.stylize("bold", start + match.start(), start + match.end())
+        text.stylize("bold black on grey70", start + match.start(), start + match.end())
     for match in _BOLD_RE.finditer(text.plain[start:end]):
-        text.stylize("bold", start + match.start(), start + match.end())
+        text.stylize("bold bright_white", start + match.start(), start + match.end())
 
 
 def style_markdown(text: Text, *, start: int = 0) -> None:
@@ -49,14 +49,14 @@ def style_markdown(text: Text, *, start: int = 0) -> None:
         content = _line_content(line)
         end = offset + len(line)
         if fence_char is not None:
-            text.stylize("dim", offset, end)
+            text.stylize("dim grey93 on grey15", offset, end)
             stripped = content.strip()
             if (
                 stripped
                 and set(stripped) == {fence_char}
                 and len(stripped) >= fence_length
             ):
-                text.stylize("bold", offset, end)
+                text.stylize("bold bright_black", offset, end)
                 fence_char = None
                 fence_length = 0
             continue
@@ -66,19 +66,21 @@ def style_markdown(text: Text, *, start: int = 0) -> None:
             marker = fence.group("fence")
             fence_char = marker[0]
             fence_length = len(marker)
-            text.stylize("bold", offset, end)
+            text.stylize("bold bright_black", offset, end)
             continue
 
         heading = _HEADING_RE.match(content)
         if heading is not None or _RULE_RE.match(content):
-            text.stylize("bold" if heading is not None else "dim", offset, end)
+            text.stylize(
+                "bold cyan" if heading is not None else "dim bright_black", offset, end
+            )
         elif _QUOTE_RE.match(content):
-            text.stylize("dim", offset, end)
+            text.stylize("dim yellow", offset, end)
         else:
             marker = _LIST_RE.match(content)
             if marker is not None:
                 marker_text = marker.group(0).rstrip()
-                text.stylize("bold", offset, offset + len(marker_text))
+                text.stylize("bold bright_blue", offset, offset + len(marker_text))
         _style_inline(text, offset, offset + len(content))
 
 
@@ -98,6 +100,6 @@ def style_diff(text: Text, *, start: int = 0) -> None:
         elif content.startswith(("+++ ", "--- ")):
             text.stylize("bold", offset, end)
         elif content.startswith("+"):
-            text.stylize("green", offset, end)
+            text.stylize("bold green", offset, end)
         elif content.startswith("-"):
-            text.stylize("red", offset, end)
+            text.stylize("bold red", offset, end)
