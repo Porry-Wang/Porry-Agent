@@ -35,7 +35,12 @@ class _ScriptedProvider:
         return self._next(messages)
 
     def stream_complete(
-        self, messages: list[Message], *, on_text, on_progress=None
+        self,
+        messages: list[Message],
+        *,
+        on_text,
+        on_progress=None,
+        should_stop=None,
     ) -> Message:
         reply = self._next(messages)
         if reply.content:
@@ -60,7 +65,12 @@ class _FailingProvider(_ScriptedProvider):
     """每个请求都抛 ProviderError 的测试 Provider。"""
 
     def stream_complete(
-        self, messages: list[Message], *, on_text, on_progress=None
+        self,
+        messages: list[Message],
+        *,
+        on_text,
+        on_progress=None,
+        should_stop=None,
     ) -> Message:
         self.requests.append(list(messages))
         raise ProviderError("连接失败")
@@ -752,7 +762,9 @@ async def test_activity_line_shows_thinking_and_tool_name(make_app):
         def complete(self, messages):
             raise AssertionError("不应走非流式路径")
 
-        def stream_complete(self, messages, *, on_text, on_progress=None):
+        def stream_complete(
+            self, messages, *, on_text, on_progress=None, should_stop=None
+        ):
             self.turn += 1
             if self.turn == 1:
                 on_progress(ReasoningDelta(text="先想"))
@@ -805,7 +817,9 @@ async def test_activity_line_shows_clipped_reasoning_tail(make_app):
         def complete(self, messages):
             raise AssertionError("不应走非流式路径")
 
-        def stream_complete(self, messages, *, on_text, on_progress=None):
+        def stream_complete(
+            self, messages, *, on_text, on_progress=None, should_stop=None
+        ):
             on_progress(ReasoningDelta(text="这段开头会被截掉" + "尾" * 30))
             first.wait(timeout=5)
             on_progress(ReasoningDelta(text="新"))

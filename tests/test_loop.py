@@ -3,7 +3,7 @@ import json
 import pytest
 
 from porry_agent.messages import Message, ReasoningDelta, ToolCall, ToolCallNamed
-from porry_agent.provider import MockProvider
+from porry_agent.provider import MockProvider, ProviderCancelled
 from porry_agent.loop import CANCELLED_TOOL_RESULT, LoopError, run_loop
 from porry_agent.tools import build_default_tools, make_executor, render_system_prompt
 
@@ -449,3 +449,117 @@ def test_on_progress_forwarded_and_kept_out_of_history():
         ToolCallNamed(index=0, name="read_file"),
     ]
     assert [m.content for m in result.messages if m.role == "assistant"] == ["好"]
+
+
+def test_stream_cancellation_keeps_partial_content():
+    class CancellingProvider:
+        def complete(self, messages):
+            raise AssertionError("不应走非流式路径")
+
+        def stream_complete(
+            self,
+            messages,
+            *,
+            on_text,
+            on_progress=None,
+            should_stop=None,
+        ):
+            on_text("已输出部分")
+            raise ProviderCancelled("已输出部分")
+
+    result = run_loop(
+        CancellingProvider(),
+        "go",
+        max_turns=3,
+        on_text=lambda text: None,
+        should_stop=lambda: False,
+    )
+
+    assert result.stop_reason == "cancelled"
+    assert result.turns == 1
+    assert result.messages[-1].role == "assistant"
+    assert result.messages[-1].content == "已输出部分"
+    assert result.messages[-1].tool_calls == []
+
+
+def test_stream_cancellation_without_content_adds_no_empty_assistant():
+    class CancellingProvider:
+        def complete(self, messages):
+            raise AssertionError("不应走非流式路径")
+
+        def stream_complete(
+            self,
+            messages,
+            *,
+            on_text,
+            on_progress=None,
+            should_stop=None,
+        ):
+            raise ProviderCancelled()
+
+    result = run_loop(
+        CancellingProvider(),
+        "go",
+        max_turns=3,
+        on_text=lambda text: None,
+        should_stop=lambda: False,
+    )
+
+    assert result.stop_reason == "cancelled"
+    assert [message.role for message in result.messages] == ["user"]
+
+
+def test_stream_receives_stop_signal():
+    seen = {}
+
+    class StopAwareProvider:
+        def complete(self, messages):
+            raise AssertionError("不应走非流式路径")
+
+        def stream_complete(
+            self,
+            messages,
+            *,
+            on_text,
+            on_progress=None,
+            should_stop=None,
+        ):
+            seen["should_stop"] = should_stop
+            on_text("好")
+            return Message(role="assistant", content="好")
+
+    def stop() -> bool:
+        return False
+
+    run_loop(
+        StopAwareProvider(),
+        "hi",
+        max_turns=3,
+        on_text=lambda text: None,
+        should_stop=stop,
+    )
+
+    assert seen["should_stop"] is stop
+
+
+def test_stop_during_tool_with_max_turns_one_returns_cancelled():
+    stop = {"value": False}
+
+    def execute(call: ToolCall) -> str:
+        stop["value"] = True
+        return f"done:{call.id}"
+
+    result = run_loop(
+        TwoToolProvider(),
+        "go",
+        max_turns=1,
+        execute_tool=execute,
+        should_stop=lambda: stop["value"],
+    )
+
+    assert result.stop_reason == "cancelled"
+    assert result.turns == 1
+    tool_messages = [message for message in result.messages if message.role == "tool"]
+    assert [message.tool_call_id for message in tool_messages] == ["c1", "c2"]
+    assert tool_messages[0].content == "done:c1"
+    assert tool_messages[1].content == CANCELLED_TOOL_RESULT

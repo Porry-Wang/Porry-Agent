@@ -15,6 +15,7 @@ from porry_agent.messages import (
     ToolCall,
     ToolCallNamed,
 )
+from porry_agent.provider import ProviderCancelled, StopSignal
 from porry_agent.tools import ToolSpec
 
 REQUEST_TIMEOUT_SECONDS = 60.0
@@ -181,12 +182,15 @@ class OpenAIProvider:
         *,
         on_text: Callable[[str], None],
         on_progress: Callable[[StreamProgress], None] | None = None,
+        should_stop: StopSignal | None = None,
     ) -> Message:
         """流式拿一条回复：content 碎片实时交给 on_text，拼完返回完整 Message。
 
         on_progress 只承载显示信号（思考增量、工具名首现），不参与拼装与历史。
-        建立期错误由 SDK 重试；迭代期错误一律抛 ProviderError，不重试；迭代正常结束即完成。
+        建立期错误由 SDK 重试；迭代期错误一律抛 ProviderError，不重试；用户取消抛 ProviderCancelled。
         """
+        if should_stop is not None and should_stop():
+            raise ProviderCancelled()
         kwargs = self._request_kwargs(messages)
         kwargs["stream"] = True
         try:
@@ -205,6 +209,8 @@ class OpenAIProvider:
         finish_reason: str | None = None
         try:
             for chunk in stream:
+                if should_stop is not None and should_stop():
+                    raise ProviderCancelled("".join(content_parts))
                 if not chunk.choices:
                     continue
                 choice = chunk.choices[0]
@@ -246,7 +252,11 @@ class OpenAIProvider:
             ) from None
         except json.JSONDecodeError:
             raise ProviderError("流式数据不是合法 JSON，无法解析。") from None
+        finally:
+            stream.close()
 
+        if should_stop is not None and should_stop():
+            raise ProviderCancelled("".join(content_parts))
         _check_finish_reason(finish_reason)
         tool_calls = [
             ToolCall(id=slot["id"], name=slot["name"], arguments=slot["arguments"])

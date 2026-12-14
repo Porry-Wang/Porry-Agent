@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from porry_agent.messages import Message, StreamProgress, ToolCall
-from porry_agent.provider import Provider
+from porry_agent.provider import Provider, ProviderCancelled
 
 CANCELLED_TOOL_RESULT = "[未执行 cancelled] 收到停止请求，该工具调用未执行。"
 
@@ -52,8 +52,8 @@ def run_loop(
     on_text 非空走流式，文本碎片实时回调；否则走 complete。
     on_progress 原样转给 stream_complete，只承载显示信号，不影响历史与停止判定。
     两条路径产出的历史结构一致。
-    should_stop 非空时在每次模型请求前和每个工具调用前询问，返回 True 即停止：
-    未执行的工具调用各补一条 CANCELLED_TOOL_RESULT，保持调用与结果成对，
+    should_stop 非空时在每次模型请求前、流式读取过程中和每个工具调用前后询问，
+    返回 True 即停止：未执行的工具调用各补一条 CANCELLED_TOOL_RESULT，保持调用与结果成对，
     stop_reason 为 cancelled；模型已给出最终回答时仍算 completed。
     """
     if max_turns < 1:
@@ -71,9 +71,26 @@ def run_loop(
                 messages=messages, turns=turn - 1, stop_reason="cancelled"
             )
         if on_text is not None:
-            reply = provider.stream_complete(
-                messages, on_text=on_text, on_progress=on_progress
-            )
+            try:
+                if should_stop is None:
+                    reply = provider.stream_complete(
+                        messages, on_text=on_text, on_progress=on_progress
+                    )
+                else:
+                    reply = provider.stream_complete(
+                        messages,
+                        on_text=on_text,
+                        on_progress=on_progress,
+                        should_stop=should_stop,
+                    )
+            except ProviderCancelled as exc:
+                if exc.partial_content:
+                    messages.append(
+                        Message(role="assistant", content=exc.partial_content)
+                    )
+                return LoopResult(
+                    messages=messages, turns=turn, stop_reason="cancelled"
+                )
         else:
             reply = provider.complete(messages)
         _validate_tool_calls(reply.tool_calls)
@@ -96,6 +113,22 @@ def run_loop(
                     messages=messages, turns=turn, stop_reason="cancelled"
                 )
             messages.append(
-                Message(role="tool", content=execute_tool(call), tool_call_id=call.id)
+                Message(
+                    role="tool",
+                    content=execute_tool(call),
+                    tool_call_id=call.id,
+                )
             )
+            if should_stop is not None and should_stop():
+                messages.extend(
+                    Message(
+                        role="tool",
+                        content=CANCELLED_TOOL_RESULT,
+                        tool_call_id=pending.id,
+                    )
+                    for pending in reply.tool_calls[index + 1 :]
+                )
+                return LoopResult(
+                    messages=messages, turns=turn, stop_reason="cancelled"
+                )
     return LoopResult(messages=messages, turns=max_turns, stop_reason="max_turns")

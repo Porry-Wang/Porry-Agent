@@ -10,8 +10,17 @@ from pydantic import BaseModel, ConfigDict
 
 from porry_agent.config import Settings
 from porry_agent.messages import Message, StreamProgress
-from porry_agent.openai_provider import OpenAIProvider, ProviderError
 from porry_agent.tools import ToolSpec
+
+StopSignal = Callable[[], bool]
+
+
+class ProviderCancelled(Exception):
+    """模型流被用户取消；partial_content 是取消前已经收到的正文。"""
+
+    def __init__(self, partial_content: str = "") -> None:
+        super().__init__("模型请求已取消。")
+        self.partial_content = partial_content
 
 
 class Provider(Protocol):
@@ -23,6 +32,7 @@ class Provider(Protocol):
         *,
         on_text: Callable[[str], None],
         on_progress: Callable[[StreamProgress], None] | None = None,
+        should_stop: StopSignal | None = None,
     ) -> Message: ...
 
     def close(self) -> None: ...
@@ -43,9 +53,14 @@ class MockProvider:
         *,
         on_text: Callable[[str], None],
         on_progress: Callable[[StreamProgress], None] | None = None,
+        should_stop: StopSignal | None = None,
     ) -> Message:
         """退化流式：整段一次当一个碎片吐出；没有思考与工具信号可发。"""
+        if should_stop is not None and should_stop():
+            raise ProviderCancelled()
         reply = self.complete(messages)
+        if should_stop is not None and should_stop():
+            raise ProviderCancelled(reply.content)
         on_text(reply.content)
         return reply
 
@@ -82,6 +97,8 @@ VENDORS: dict[str, Vendor] = {
 
 def build_provider(settings: Settings, tools: dict[str, ToolSpec]) -> Provider:
     """按「厂商:模型名」选择组装 mock 或 OpenAI 兼容适配器；模型名原样发给厂商。"""
+    from porry_agent.openai_provider import OpenAIProvider, ProviderError
+
     if settings.model == "mock":
         return MockProvider()
     vendor_name, sep, model_name = settings.model.partition(":")
