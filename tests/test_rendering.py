@@ -1,11 +1,63 @@
 from rich.console import Console
 from rich.text import Text
 
-from porryagent_app.rendering import style_diff
+from porryagent_app.rendering import make_markdown_parser, style_diff
 
 
 def _style_at(text: Text, offset: int):
     return text.get_style_at_offset(Console(), offset)
+
+
+def test_markdown_parser_renders_core_structure():
+    source = (
+        "# 标题\n\n"
+        "- 第一项\n"
+        "- 第二项\n\n"
+        "> 引用\n\n"
+        "`代码` 和 **重点**\n\n"
+        "```text\n"
+        "代码块\n"
+        "```\n"
+    )
+
+    tokens = make_markdown_parser().parse(source)
+
+    token_types = {token.type for token in tokens}
+    assert {
+        "heading_open",
+        "bullet_list_open",
+        "blockquote_open",
+        "fence",
+    } <= token_types
+    inline = next(
+        token for token in tokens if token.type == "inline" and "代码" in token.content
+    )
+    inline_types = {child.type for child in inline.children or []}
+    assert {"code_inline", "strong_open"} <= inline_types
+
+
+def test_markdown_parser_keeps_links_images_html_and_tables_literal():
+    source = (
+        "[链接](https://example.com) ![图片](https://example.com/a.png) <tag>\n\n"
+        "| a | b |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n"
+    )
+
+    tokens = make_markdown_parser().parse(source)
+
+    token_types = {token.type for token in tokens}
+    assert "link_open" not in token_types
+    assert "image" not in token_types
+    assert "html_inline" not in token_types
+    assert "table_open" not in token_types
+    inline_contents = [token.content for token in tokens if token.type == "inline"]
+    assert any("[链接](https://example.com)" in content for content in inline_contents)
+    assert any(
+        "![图片](https://example.com/a.png)" in content for content in inline_contents
+    )
+    assert any("<tag>" in content for content in inline_contents)
+    assert any("| a | b |" in content for content in inline_contents)
 
 
 def test_diff_styles_only_when_hunk_header_exists():

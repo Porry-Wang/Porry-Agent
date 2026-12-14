@@ -1,10 +1,11 @@
-"""安全 diff 样式：只添加 Rich 样式，不解析或改变原始字符。"""
+"""安全文本渲染：受限 Markdown 解析与 diff 样式。"""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterator
 
+from markdown_it import MarkdownIt
 from rich.text import Text
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
@@ -12,6 +13,13 @@ _DIFF_HEADER_RE = re.compile(
     r"^(?:diff --git |index |old mode |new mode |new file mode |deleted file mode "
     r"|similarity index |rename from |rename to )"
 )
+
+
+def make_markdown_parser() -> MarkdownIt:
+    """创建只解析基础结构、保留链接图片 HTML 与表格原文的解析器。"""
+    parser = MarkdownIt("commonmark", {"html": False, "linkify": False})
+    parser.disable(["image", "link"])
+    return parser
 
 
 def _iter_lines(text: Text, start: int) -> Iterator[tuple[int, str]]:

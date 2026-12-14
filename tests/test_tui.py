@@ -10,7 +10,7 @@ from typing import Literal
 
 import pytest
 from textual.containers import VerticalScroll
-from textual.widgets import Collapsible, Static, TextArea
+from textual.widgets import Collapsible, Markdown, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest, CommandSessions
 from porry_agent.config import Settings
@@ -43,6 +43,7 @@ from porryagent_app.tui import (
 )
 from porryagent_app.widgets import (
     ApprovalScreen,
+    AssistantEntry,
     Composer,
     StatusBar,
     Transcript,
@@ -147,7 +148,9 @@ def _entries(app: PorryTui) -> list[str]:
     """对话区可见文本：折叠的工具结果在收起时只占标题这一行。"""
     rendered: list[str] = []
     for entry in app.query_one(Transcript).query(".entry"):
-        if isinstance(entry, Collapsible):
+        if isinstance(entry, AssistantEntry):
+            rendered.append(entry.plain_text)
+        elif isinstance(entry, Collapsible):
             rendered.append(entry.title)
         else:
             rendered.append(entry.content.plain)
@@ -765,7 +768,7 @@ async def test_send_streams_reply_into_single_entry(make_app):
 
 
 @pytest.mark.asyncio
-async def test_markdown_text_preserves_model_history_and_stays_plain(make_app):
+async def test_markdown_rendering_preserves_model_history_and_plain_text(make_app):
     markdown = "# 标题\n\n- 第一项\n- 第二项\n\n`代码`"
     provider = _ScriptedProvider([Message(role="assistant", content=markdown)])
     app, _ = make_app(provider)
@@ -777,14 +780,10 @@ async def test_markdown_text_preserves_model_history_and_stays_plain(make_app):
 
         assert app._history[-1].content == markdown
         assert provider.requests[0][-1].content == "显示 Markdown"
-        content = app.query_one(".assistant", Static).content
-        assert content.plain == f"助手：{markdown}"
-        assert len(content.spans) == 1
-        assert content.get_style_at_offset(pilot.app.console, 0).bold is True
-        body_style = content.get_style_at_offset(pilot.app.console, len("助手："))
-        assert body_style.bold is not True
-        assert body_style.color is None
-        assert body_style.bgcolor is None
+        entry = app.query_one(".assistant", AssistantEntry)
+        assert entry.plain_text == f"助手：{markdown}"
+        markdown_widget = entry.query_one(Markdown)
+        assert markdown_widget.source == markdown
 
 
 @pytest.mark.asyncio

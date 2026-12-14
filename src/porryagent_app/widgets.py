@@ -21,12 +21,12 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import Button, Collapsible, Label, Static, TextArea
+from textual.widgets import Button, Collapsible, Label, Markdown, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.tools import ToolResult, WriteApprovalRequest
 from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS
-from porryagent_app.rendering import style_diff
+from porryagent_app.rendering import make_markdown_parser, style_diff
 from porryagent_app.transcript_archive import TranscriptArchive, TranscriptRecord
 
 EntryWidget = TypeVar("EntryWidget", bound=Widget)
@@ -292,8 +292,75 @@ class StatusBar(Static):
         self.update(Text("｜".join(parts)))
 
 
+class AssistantEntry(Vertical):
+    """助手条目：流式保持纯文本，成功定稿后切换为受限 Markdown。"""
+
+    DEFAULT_CSS = """
+    AssistantEntry {
+        height: auto;
+    }
+    AssistantEntry .assistant-prefix,
+    AssistantEntry .assistant-stream {
+        height: auto;
+    }
+    AssistantEntry Markdown {
+        padding: 0;
+    }
+    """
+
+    def __init__(self, prefix: str = "助手：") -> None:
+        super().__init__(classes="entry assistant")
+        self._prefix = prefix
+        self._source = ""
+        self._body_text = Text("")
+        self._prefix_widget = Static(
+            Text(prefix, style="bold"), classes="assistant-prefix"
+        )
+        self._stream_widget = Static(self._body_text, classes="assistant-stream")
+        self._markdown_widget: Markdown | None = None
+
+    def compose(self) -> ComposeResult:
+        yield self._prefix_widget
+        yield self._stream_widget
+
+    @property
+    def plain_text(self) -> str:
+        """返回带条目前缀的原始文本，供归档与复制使用。"""
+        return f"{self._prefix}{self._source}"
+
+    @property
+    def stream_text(self) -> Text:
+        """返回流式正文对象，便于验证实例复用。"""
+        return self._body_text
+
+    def append_text(self, fragment: str) -> None:
+        """追加一段流式正文，并立即更新纯文本显示。"""
+        self._source += fragment
+        self._body_text.append(fragment)
+        self._stream_widget.update(self._body_text)
+
+    def finish(self) -> None:
+        """隐藏流式正文并挂载正式 Markdown 视图。"""
+        if self._markdown_widget is not None:
+            return
+        self._stream_widget.display = False
+        self._markdown_widget = Markdown(
+            self._source,
+            parser_factory=make_markdown_parser,
+            open_links=False,
+            classes="assistant-markdown",
+        )
+        self.mount(self._markdown_widget)
+
+    def fail(self) -> None:
+        """保留纯文本正文，并将条目标记为未完成。"""
+        self._prefix = "助手（未完成）："
+        self._prefix_widget.update(Text(self._prefix, style="bold"))
+        self.add_class("incomplete")
+
+
 class Transcript(VerticalScroll):
-    """对话区：按纯文本保留条目，仅为条目前缀和 diff 追加样式。"""
+    """对话区：保留原始条目，助手定稿后使用受限 Markdown 排版。"""
 
     DEFAULT_CSS = """
     Transcript {
@@ -390,10 +457,9 @@ class Transcript(VerticalScroll):
         self._trim_scheduled = False
         self._follow_output = True
         self._follow_button: Button | None = None
-        self._assistant: Static | None = None
+        self._assistant: AssistantEntry | None = None
         self._assistant_fragments: list[str] = []
         self._assistant_length = 0
-        self._assistant_rendered = _entry_text("助手：", "assistant")
         self._assistant_pending = ""
         self._assistant_timer: Timer | None = None
         self._assistant_closed = False
@@ -456,7 +522,6 @@ class Transcript(VerticalScroll):
         self._assistant = None
         self._assistant_fragments = []
         self._assistant_length = 0
-        self._assistant_rendered = _entry_text("助手：", "assistant")
         self._assistant_pending = ""
         self._assistant_closed = False
         self._reasoning_text = ""
@@ -525,7 +590,7 @@ class Transcript(VerticalScroll):
         self._add_entry(f"你：{text}", "user")
 
     def begin_assistant_message(self) -> None:
-        self._assistant = self._add_entry("助手：", "assistant")
+        self._assistant = self._mount_entry(AssistantEntry())
 
     def append_assistant_text(self, fragment: str) -> None:
         """接住流式片段：上一段已定稿或没有条目时另起一条，其余交给节拍出字。"""
@@ -563,15 +628,17 @@ class Transcript(VerticalScroll):
         self._assistant_pending = self._assistant_pending[take:]
         self._assistant_fragments.append(fragment)
         self._assistant_length += len(fragment)
-        self._assistant_rendered.append(fragment)
-        self._assistant.update(self._assistant_rendered)
+        self._assistant.append_text(fragment)
+        if self._assistant_closed and not self._assistant_pending:
+            self._finish_assistant_message()
+            return
         self._scroll_to_end_if_following()
 
     def end_assistant_message(self) -> None:
         """本轮正文结束：不再接收片段，已积压的内容由节拍继续打完。"""
         if self._assistant is None:
             return
-        if self._assistant_length == 0 and not self._assistant_pending:
+        if not self._assistant_pending:
             self._finish_assistant_message()
             return
         self._assistant_closed = True
@@ -589,24 +656,18 @@ class Transcript(VerticalScroll):
                 self._assistant_pending = ""
                 self._assistant_fragments.append(fragment)
                 self._assistant_length += len(fragment)
-                self._assistant_rendered.append(fragment)
+                self._assistant.append_text(fragment)
             if self._assistant_length:
                 if incomplete:
-                    self._assistant.update(
-                        _entry_text(
-                            f"助手（未完成）：{self._assistant_text}", "assistant"
-                        )
-                    )
-                    self._assistant.add_class("incomplete")
+                    self._assistant.fail()
                 else:
-                    self._assistant.update(self._assistant_rendered)
+                    self._assistant.finish()
             else:
                 self._forget_entry(self._assistant)
                 self._assistant.remove()
         self._assistant = None
         self._assistant_fragments = []
         self._assistant_length = 0
-        self._assistant_rendered = _entry_text("助手：", "assistant")
         self._assistant_pending = ""
         self._assistant_closed = False
 
@@ -865,7 +926,10 @@ class Transcript(VerticalScroll):
             ),
             "entry",
         )
-        if isinstance(entry, Collapsible):
+        if isinstance(entry, AssistantEntry):
+            title = ""
+            body = entry.plain_text
+        elif isinstance(entry, Collapsible):
             title = entry.title
             body = _static_text(entry.query_one(".entry-body", Static))
         else:

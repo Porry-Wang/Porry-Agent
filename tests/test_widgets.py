@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from textual.app import App, ComposeResult
-from textual.widgets import Button, Collapsible, Static, TextArea
+from textual.widgets import Button, Collapsible, Markdown, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.tools import ToolResult
@@ -19,6 +19,7 @@ from porryagent_app.widgets import (
     SANDBOX_WARNING,
     TRUNCATION_MARK,
     ApprovalScreen,
+    AssistantEntry,
     Composer,
     StatusBar,
     Transcript,
@@ -64,7 +65,9 @@ def _entries(transcript: Transcript) -> list[str]:
     """条目可见文本：折叠条目收起时只有标题，展开后正文跟在标题行下面。"""
     rendered: list[str] = []
     for entry in transcript.query(".entry"):
-        if isinstance(entry, Collapsible):
+        if isinstance(entry, AssistantEntry):
+            rendered.append(entry.plain_text)
+        elif isinstance(entry, Collapsible):
             if entry.collapsed:
                 rendered.append(entry.title)
             else:
@@ -85,7 +88,9 @@ def _records(transcript: Transcript) -> list[str]:
     for entry in transcript.query(".entry"):
         if "activity" in entry.classes:
             continue
-        if isinstance(entry, Collapsible):
+        if isinstance(entry, AssistantEntry):
+            rendered.append(entry.plain_text)
+        elif isinstance(entry, Collapsible):
             rendered.append(entry.title)
         else:
             rendered.append(entry.content.plain)
@@ -185,26 +190,46 @@ async def test_transcript_keeps_markup_like_text_literal():
 
 
 @pytest.mark.asyncio
-async def test_assistant_markdown_stays_plain_after_turn_finishes():
+async def test_assistant_markdown_stays_plain_while_streaming():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
         source = "# 标题\n- 列表项\n`代码`"
         transcript.begin_assistant_message()
         transcript.append_assistant_text(source)
+        await pilot.pause(0.8)
 
-        assert _entries(transcript)[0].startswith("助手：")
+        entry = transcript.query_one(".assistant", AssistantEntry)
+        assert entry.plain_text == f"助手：{source}"
+        assert list(entry.query(Markdown)) == []
+        assert entry.query_one(".assistant-stream", Static).content.plain == source
+
+
+@pytest.mark.asyncio
+async def test_assistant_markdown_renders_structure_after_finish():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        source = (
+            "# 标题\n\n"
+            "- 第一项\n"
+            "- 第二项\n\n"
+            "`代码` 和 **重点**\n\n"
+            "```text\n"
+            "代码块\n"
+            "```\n"
+        )
+        transcript.begin_assistant_message()
+        transcript.append_assistant_text(source)
+        entry = transcript.query_one(".assistant", AssistantEntry)
 
         transcript.end_assistant_message()
         await pilot.pause(0.8)
 
-        content = transcript.query_one(".assistant", Static).content
-        assert content.plain == f"助手：{source}"
-        assert len(content.spans) == 1
-        assert content.get_style_at_offset(pilot.app.console, 0).bold is True
-        body_style = content.get_style_at_offset(pilot.app.console, len("助手："))
-        assert body_style.bold is not True
-        assert body_style.color is None
-        assert body_style.bgcolor is None
+        assert entry.plain_text == f"助手：{source}"
+        markdown = entry.query_one(Markdown)
+        assert markdown.source == source
+        assert entry.query_one(Markdown.BLOCKS["h1"])
+        assert entry.query_one(Markdown.BLOCKS["bullet_list_open"])
+        assert entry.query_one(Markdown.BLOCKS["fence"])
 
 
 @pytest.mark.asyncio
@@ -215,9 +240,9 @@ async def test_failed_assistant_keeps_partial_markdown_literal():
         transcript.fail_assistant_message()
         await pilot.pause()
 
-        content = transcript.query_one(".assistant.incomplete", Static).content
-        assert content.plain == "助手（未完成）：# 半截标题\n`未闭合"
-        assert len(content.spans) == 1
+        entry = transcript.query_one(".assistant.incomplete", AssistantEntry)
+        assert entry.plain_text == "助手（未完成）：# 半截标题\n`未闭合"
+        assert list(entry.query(Markdown)) == []
 
 
 @pytest.mark.asyncio
@@ -282,7 +307,14 @@ async def test_entry_prefixes_are_bold_without_changing_body_text():
             "notice": ("[提示]", " 提示正文"),
         }
         for kind, (prefix, body) in expected.items():
-            content = transcript.query_one(f".{kind}", Static).content
+            entry = transcript.query_one(f".{kind}")
+            if isinstance(entry, AssistantEntry):
+                assert entry.plain_text == f"{prefix}{body}"
+                prefix_content = entry.query_one(".assistant-prefix", Static).content
+                assert prefix_content.plain == prefix
+                assert prefix_content.get_style_at_offset(pilot.app.console, 0).bold
+                continue
+            content = entry.content
             assert content.plain == f"{prefix}{body}"
             assert content.get_style_at_offset(pilot.app.console, 0).bold is True
             assert (
@@ -308,7 +340,7 @@ async def test_semantic_entry_styles_do_not_rely_on_color_alone():
         await pilot.pause()
 
         user = transcript.query_one(".user", Static)
-        assistant = transcript.query_one(".assistant", Static)
+        assistant = transcript.query_one(".assistant", AssistantEntry)
         error = transcript.query_one(".error", Static)
         notice = transcript.query_one(".notice", Static)
         success = transcript.query_one(".tool-success")
@@ -510,15 +542,11 @@ async def test_failed_assistant_marks_partial_output_incomplete():
         transcript.fail_assistant_message()
         await pilot.pause()
 
-        entry = transcript.query_one(".assistant", Static)
-        assert entry.content.plain == f"助手（未完成）：{partial}"
-        assert entry.content.get_style_at_offset(pilot.app.console, 0).bold is True
-        assert (
-            entry.content.get_style_at_offset(
-                pilot.app.console, len("助手（未完成）：")
-            ).bold
-            is not True
-        )
+        entry = transcript.query_one(".assistant", AssistantEntry)
+        assert entry.plain_text == f"助手（未完成）：{partial}"
+        prefix = entry.query_one(".assistant-prefix", Static).content
+        assert prefix.get_style_at_offset(pilot.app.console, 0).bold is True
+        assert list(entry.query(Markdown)) == []
         assert "incomplete" in entry.classes
         assert transcript._assistant_timer is None
         assert transcript._assistant_pending == ""
@@ -904,6 +932,28 @@ async def test_transcript_archives_old_entries_and_redacts_secrets(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_transcript_archives_assistant_markdown_source(tmp_path):
+    archive_path = tmp_path / "transcript.jsonl"
+    source = "# 标题\n\n- 第一项\n\n`代码`\n"
+    async with _WidgetsHost(archive_path=archive_path).run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.append_assistant_text(source)
+        transcript.end_assistant_message()
+        await pilot.pause(0.2)
+
+        for index in range(MAX_TRANSCRIPT_ENTRIES):
+            transcript.add_notice(f"新提示 {index}")
+        await pilot.pause()
+
+        records = [
+            json.loads(line)
+            for line in archive_path.read_text(encoding="utf-8").splitlines()
+        ]
+        assert records[0]["kind"] == "assistant"
+        assert records[0]["body"] == f"助手：{source}"
+
+
+@pytest.mark.asyncio
 async def test_transcript_protects_current_assistant_and_pending_tool(tmp_path):
     archive_path = tmp_path / "transcript.jsonl"
     async with _WidgetsHost(archive_path=archive_path).run_test() as pilot:
@@ -922,7 +972,7 @@ async def test_transcript_protects_current_assistant_and_pending_tool(tmp_path):
         assert len(transcript._entries) == MAX_TRANSCRIPT_ENTRIES
         assert assistant in transcript._entries
         assert transcript._pending_tool in transcript._entries
-        assert assistant.content.plain == "助手：当前回答"
+        assert assistant.plain_text == "助手：当前回答"
         assert _entries(transcript)[-1] == "[提示] 新提示 4"
 
 
@@ -931,16 +981,16 @@ async def test_assistant_streaming_reuses_fragments_and_rich_text():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
         transcript.append_assistant_text("开头")
-        rendered = transcript._assistant_rendered
+        rendered = transcript._assistant.stream_text
         entry = transcript._assistant
 
         transcript.append_assistant_text("后续内容")
         await pilot.pause(0.2)
 
-        assert transcript._assistant_rendered is rendered
-        assert entry.content is rendered
+        assert transcript._assistant.stream_text is rendered
+        assert entry.stream_text is rendered
         assert "".join(transcript._assistant_fragments) == "开头后续内容"
-        assert entry.content.plain == "助手：开头后续内容"
+        assert entry.plain_text == "助手：开头后续内容"
 
 
 def test_transcript_archive_rotates_and_keeps_backups(tmp_path):
