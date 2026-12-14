@@ -28,6 +28,7 @@ from porryagent_app.tui import (
     APPROVAL_TIMEOUT_NOTICE,
     CANCEL_NOTICE,
     EXIT_NOTICE,
+    FAILED_TURN_NOTICE,
     PorryTui,
     run_tui,
 )
@@ -684,7 +685,11 @@ async def test_turn_failure_shows_error_and_keeps_history_clean(make_app):
         await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
-        assert _entries(app) == ["你：会失败", "[错误] 模型请求失败：连接失败"]
+        assert _entries(app) == [
+            "你：会失败",
+            f"[提示] {FAILED_TURN_NOTICE}",
+            "[错误] 模型请求失败：连接失败",
+        ]
         assert (
             app.query_one(Composer).query_one("#composer-input", TextArea).disabled
             is False
@@ -697,6 +702,48 @@ async def test_turn_failure_shows_error_and_keeps_history_clean(make_app):
         )
 
         assert [m.role for m in provider.requests[1]] == ["system", "user"]
+
+
+@pytest.mark.asyncio
+async def test_partial_failure_is_marked_and_kept_out_of_history(make_app):
+    class PartialFailingProvider(_ScriptedProvider):
+        def stream_complete(
+            self,
+            messages: list[Message],
+            *,
+            on_text,
+            on_progress=None,
+            should_stop=None,
+        ) -> Message:
+            self.requests.append(list(messages))
+            on_text("已经输出但未完成")
+            raise ProviderError("连接中断")
+
+    provider = PartialFailingProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "会失败")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+        await _wait_typing_drained(app, pilot)
+
+        assert _entries(app) == [
+            "你：会失败",
+            "助手（未完成）：已经输出但未完成",
+            f"[提示] {FAILED_TURN_NOTICE}",
+            "[错误] 模型请求失败：连接中断",
+        ]
+
+        _type(app, "再来")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+        await _wait_typing_drained(app, pilot)
+
+        assert [m.role for m in provider.requests[1]] == ["system", "user"]
+        assert provider.requests[1][-1].content == "再来"
+        assert all(m.content != "已经输出但未完成" for m in provider.requests[1])
 
 
 @pytest.mark.asyncio

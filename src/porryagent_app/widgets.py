@@ -244,6 +244,9 @@ class Transcript(VerticalScroll):
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
+    Transcript .assistant.incomplete {
+        color: $text-muted;
+    }
     Transcript .tool-entry-body {
         height: auto;
     }
@@ -394,15 +397,23 @@ class Transcript(VerticalScroll):
             return
         self._assistant_closed = True
 
-    def _finish_assistant_message(self) -> None:
+    def fail_assistant_message(self) -> None:
+        """本轮失败：立即定稿已输出内容，并明确标记为未完成。"""
+        self._finish_assistant_message(incomplete=True)
+
+    def _finish_assistant_message(self, *, incomplete: bool = False) -> None:
         """定稿当前条目：剩余片段一次性上屏、停表、空条目移除。"""
         self._stop_assistant_timer()
+        prefix = "助手（未完成）：" if incomplete else "助手："
         if self._assistant is not None:
             if self._assistant_pending:
                 self._assistant_text += self._assistant_pending
                 self._assistant_pending = ""
-                self._assistant.update(Text(f"助手：{self._assistant_text}"))
-            if not self._assistant_text:
+            if self._assistant_text:
+                self._assistant.update(Text(f"{prefix}{self._assistant_text}"))
+                if incomplete:
+                    self._assistant.add_class("incomplete")
+            else:
                 self._assistant.remove()
         self._assistant = None
         self._assistant_text = ""

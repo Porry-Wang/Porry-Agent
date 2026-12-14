@@ -316,6 +316,34 @@ async def test_transcript_drops_empty_assistant_entry():
 
 
 @pytest.mark.asyncio
+async def test_failed_assistant_marks_partial_output_incomplete():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        partial = "未完成内容" * 40
+        transcript.append_assistant_text(partial)
+        assert transcript._assistant_pending
+
+        transcript.fail_assistant_message()
+        await pilot.pause()
+
+        entry = transcript.query_one(".assistant", Static)
+        assert entry.content.plain == f"助手（未完成）：{partial}"
+        assert "incomplete" in entry.classes
+        assert transcript._assistant_timer is None
+        assert transcript._assistant_pending == ""
+
+        transcript.append_assistant_text("新的回答")
+        transcript.end_assistant_message()
+        await pilot.pause(0.3)
+
+        assert _entries(transcript) == [
+            f"助手（未完成）：{partial}",
+            "助手：新的回答",
+        ]
+        assert "incomplete" not in list(transcript.query(".assistant"))[-1].classes
+
+
+@pytest.mark.asyncio
 async def test_transcript_closes_assistant_before_new_entries():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)

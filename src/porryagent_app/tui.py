@@ -53,6 +53,7 @@ SHORTCUT_HINTS: dict[TuiState, str] = {
 
 EXIT_NOTICE = "已请求退出，正在取消当前操作。"
 CANCEL_NOTICE = "已取消当前轮次。"
+FAILED_TURN_NOTICE = "本轮未完成，以上输出不会作为上下文发送给模型。"
 APPROVAL_TIMEOUT_NOTICE = "审批超时，操作已自动拒绝。"
 APPROVAL_OPEN_FAILED_NOTICE = "审批窗口打开失败，操作已拒绝。"
 
@@ -492,8 +493,9 @@ class PorryTui(App[None]):
 
     def _handle_turn_failure(self, message: str) -> None:
         self._turn_active = False
-        self._transcript.end_assistant_message()
+        self._transcript.fail_assistant_message()
         self._transcript.clear_activity()
+        self._transcript.add_notice(FAILED_TURN_NOTICE)
         self._transcript.add_error(message)
         if self._state == "exiting":
             self._finish_exit()
