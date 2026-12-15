@@ -472,7 +472,7 @@ async def test_startup_shows_model_and_idle_state(make_app):
         assert app.state == "idle"
         assert app.query_one(StatusBar).has_class("state-idle")
         assert app.query_one("#shortcuts").content.plain == SHORTCUT_HINT
-        assert SHORTCUT_HINT == "Enter 发送｜Ctrl+J 换行｜Ctrl+C 复制｜Ctrl+Q 退出"
+        assert SHORTCUT_HINT == "Ctrl+C 复制｜Ctrl+Q 退出"
         assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
 
 
@@ -499,13 +499,17 @@ async def test_transcript_uses_default_archive_path(make_app, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_shortcut_hint_stays_on_one_line_when_narrow(make_app):
+@pytest.mark.parametrize("width,truncated", [(40, False), (16, True)])
+async def test_shortcut_hint_stays_on_one_line_when_narrow(make_app, width, truncated):
     app, _ = make_app(_ScriptedProvider([]))
-    async with app.run_test(size=(40, 24)) as pilot:
+    async with app.run_test(size=(width, 24)) as pilot:
         hint = app.query_one("#shortcuts", Static)
         await pilot.pause()
         assert hint.region.height == 1
-        assert hint.render_line(0).text.endswith("…")
+        text = hint.render_line(0).text
+        assert text.endswith("…") is truncated
+        if not truncated:
+            assert text == SHORTCUT_HINT
 
 
 @pytest.mark.asyncio

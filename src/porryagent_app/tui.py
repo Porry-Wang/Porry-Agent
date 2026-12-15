@@ -47,7 +47,7 @@ STATE_LABELS: dict[TuiState, str] = {
     "exiting": "正在退出",
 }
 
-SHORTCUT_HINT = "Enter 发送｜Ctrl+J 换行｜Ctrl+C 复制｜Ctrl+Q 退出"
+SHORTCUT_HINT = "Ctrl+C 复制｜Ctrl+Q 退出"
 
 EXIT_NOTICE = "已请求退出，正在取消当前操作。"
 CANCEL_NOTICE = "已取消当前轮次。"
