@@ -12,6 +12,7 @@ from typing import Literal
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.containers import VerticalScroll
 from textual.widgets import Static, TextArea
 from textual.message import Message as TextualMessage
 
@@ -241,6 +242,10 @@ class PorryTui(App[None]):
         Binding("escape", "cancel_turn", "取消本轮", priority=True),
         Binding("ctrl+q", "request_exit", "退出", priority=True),
         Binding("super+c", "copy_selection", "复制", show=False, priority=True),
+        Binding("pageup", "scroll_transcript_up", "对话上翻", show=False, priority=True),
+        Binding(
+            "pagedown", "scroll_transcript_down", "对话下翻", show=False, priority=True
+        ),
     ]
 
     def __init__(
@@ -393,6 +398,26 @@ class PorryTui(App[None]):
             self.copy_text(selection)
             return
         self.notify("请先选中要复制的文本。", severity="warning")
+
+    def action_scroll_transcript_up(self) -> None:
+        self._scroll_transcript_page(up=True)
+
+    def action_scroll_transcript_down(self) -> None:
+        self._scroll_transcript_page(up=False)
+
+    def _scroll_transcript_page(self, *, up: bool) -> None:
+        if isinstance(self.screen, ApprovalScreen):
+            preview = self.screen.query_one("#approval-preview", VerticalScroll)
+            if up:
+                preview.scroll_page_up(animate=False)
+            else:
+                preview.scroll_page_down(animate=False)
+            return
+        transcript = self._transcript
+        if up:
+            transcript.scroll_page_up(animate=False)
+        else:
+            transcript.scroll_page_down(animate=False)
 
     def copy_to_clipboard(self, text: str) -> None:
         self.copy_text(text)

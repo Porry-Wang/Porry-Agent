@@ -849,6 +849,33 @@ async def test_shift_enter_inserts_newline_and_enter_submits(make_app):
 
 
 @pytest.mark.asyncio
+async def test_page_keys_scroll_transcript_while_composer_focused(make_app):
+    provider = _ScriptedProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test(size=(80, 16)) as pilot:
+        transcript = app.query_one(Transcript)
+        for index in range(60):
+            transcript.add_notice(f"历史消息 {index}")
+        await pilot.pause()
+        transcript.scroll_end(animate=False, immediate=True)
+        await pilot.pause()
+        bottom = transcript.scroll_y
+        assert bottom > 0
+        assert app.focused is app.query_one("#composer-input")
+
+        await pilot.press("pageup")
+        await pilot.pause()
+        assert transcript.scroll_y < bottom
+        assert provider.requests == []
+        assert app.query_one(Composer).text == ""
+
+        after_up = transcript.scroll_y
+        await pilot.press("pagedown")
+        await pilot.pause()
+        assert transcript.scroll_y > after_up
+
+
+@pytest.mark.asyncio
 async def test_send_button_submits_task(make_app):
     provider = _ScriptedProvider([Message(role="assistant", content="收到")])
     app, _ = make_app(provider)
@@ -1493,7 +1520,21 @@ async def test_long_command_approval_is_quoted_scrollable_and_counted_down(make_
         assert len(command) > 600
         assert "风险摘要" in screen.query_one("#approval-risk", Static).content.plain
         assert "剩余" in screen.query_one("#approval-countdown", Static).content.plain
-        assert screen.query_one("#approval-preview").styles.max_height is not None
+        preview = screen.query_one("#approval-preview")
+        assert preview.styles.max_height is not None
+        preview.scroll_end(animate=False, immediate=True)
+        await pilot.pause()
+        bottom = preview.scroll_y
+        assert bottom > 0
+
+        await pilot.press("pageup")
+        await pilot.pause()
+        after_up = preview.scroll_y
+        assert after_up < bottom
+
+        await pilot.press("pagedown")
+        await pilot.pause()
+        assert preview.scroll_y > after_up
 
         await pilot.click("#approval-deny")
         await _wait_until(pilot, lambda: app.state == "idle")
