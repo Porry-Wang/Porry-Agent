@@ -12,6 +12,7 @@ from porry_agent.tools import ToolResult
 from porryagent_app.transcript_archive import TranscriptArchive
 from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
+    FOLLOW_BOTTOM_TOLERANCE,
     MAX_ACTIVITY_DETAIL,
     MAX_ENTRY_BODY,
     MAX_TOOL_TITLE_ARGUMENT,
@@ -284,6 +285,60 @@ async def test_assistant_markdown_renders_table_without_truncating_cells():
         assert any("┌" in line for line in lines)
         assert any("问题03-性能SLA.md" in line for line in lines)
         assert not any("|---|---|" in line for line in lines)
+
+
+@pytest.mark.asyncio
+async def test_assistant_finalize_swaps_without_empty_frame():
+    source = "\n\n".join(
+        f"## 小节 {i}\n\n这是一段中文说明。\n\n"
+        f"| A | B |\n| --- | --- |\n| {i} | 值 |\n\n"
+        f"```python\nprint({i})\n```"
+        for i in range(4)
+    )
+    async with _WidgetsHost().run_test(size=(80, 24)) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.begin_turn()
+        transcript.add_user_message("给我长回答")
+        transcript.append_assistant_text(source)
+        entry = transcript.query_one(".assistant", AssistantEntry)
+        transcript.end_assistant_message()
+        await pilot.pause()
+        assert entry.region.height > 0
+
+        heights = []
+        for _ in range(600):
+            await pilot.pause(0.01)
+            heights.append(entry.region.height)
+            if entry._markdown_widget is not None and not entry._stream_widget.display:
+                break
+        assert min(heights) > 0
+        assert entry._markdown_widget.display is True
+
+
+@pytest.mark.asyncio
+async def test_assistant_finalize_scrolls_to_bottom():
+    source = "\n\n".join(
+        f"## 小节 {i}\n\n这是一段中文说明。\n\n"
+        f"| A | B |\n| --- | --- |\n| {i} | 值 |\n\n"
+        f"```python\nprint({i})\n```"
+        for i in range(4)
+    )
+    async with _WidgetsHost().run_test(size=(80, 24)) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.begin_turn()
+        transcript.add_user_message("给我长回答")
+        transcript.append_assistant_text(source)
+        transcript.end_assistant_message()
+        for _ in range(600):
+            await pilot.pause(0.01)
+            if transcript._assistant is None:
+                break
+        for _ in range(10):
+            await pilot.pause()
+
+        assert transcript._follow_output is True
+        assert transcript.max_scroll_y > 0
+        assert transcript.max_scroll_y - transcript.scroll_y <= FOLLOW_BOTTOM_TOLERANCE
 
 
 @pytest.mark.asyncio

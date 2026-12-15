@@ -371,17 +371,27 @@ class AssistantEntry(Vertical):
         self._stream_widget.update(self._body_text)
 
     def finish(self) -> None:
-        """隐藏流式正文并挂载正式 Markdown 视图。"""
+        """挂载 Markdown 视图，等它排版完成再与流式正文一次性互换。"""
         if self._markdown_widget is not None:
             return
-        self._stream_widget.display = False
-        self._markdown_widget = Markdown(
+        markdown = Markdown(
             self._source,
             parser_factory=make_markdown_parser,
             open_links=False,
             classes="assistant-markdown",
         )
-        self.mount(self._markdown_widget)
+        markdown.display = False
+        self._markdown_widget = markdown
+        self.mount(markdown)
+
+    def on_markdown_table_of_contents_updated(
+        self, event: Markdown.TableOfContentsUpdated
+    ) -> None:
+        """Markdown 块全部挂载后才隐藏流式正文，避免中间出现零高度空帧。"""
+        if event.markdown is not self._markdown_widget:
+            return
+        self._stream_widget.display = False
+        self._markdown_widget.display = True
 
     def fail(self) -> None:
         """保留纯文本正文，并将条目标记为未完成。"""
@@ -804,6 +814,13 @@ class Transcript(VerticalScroll):
         self._assistant_length = 0
         self._assistant_pending = ""
         self._assistant_closed = False
+        self._scroll_to_end_if_following()
+
+    def on_markdown_table_of_contents_updated(
+        self, event: Markdown.TableOfContentsUpdated
+    ) -> None:
+        """定稿互换后内容高度会变，跟随状态下重新落底。"""
+        self._scroll_to_end_if_following()
 
     def append_reasoning(self, fragment: str) -> None:
         """累积思考全文；活动行只显示词边界上的尾窗，全文要等阶段结束才折叠上屏。"""
