@@ -121,5 +121,7 @@ def build_runtime(
         sessions=sessions,
         tools=tools,
         provider=provider,
-        system=render_system_prompt(tools),
+        system=render_system_prompt(
+            tools, workspace_root=settings.resolved_workspace_root
+        ),
     )

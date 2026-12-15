@@ -51,6 +51,7 @@ def test_build_runtime_assembles_tools_provider_and_system():
     assert "read_file" in runtime.tools
     assert "run_command" in runtime.tools
     assert runtime.system
+    assert "启动时工作区顶层快照" in runtime.system
     assert isinstance(runtime.provider, MockProvider)
 
     runtime.close()
