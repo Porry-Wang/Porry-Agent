@@ -984,7 +984,7 @@ class ComposerInput(TextArea):
 
 
 class Composer(Vertical):
-    """底部输入区：多行输入加发送按钮。"""
+    """底部输入区：带边框输入框与发送按钮。"""
 
     class Submitted(Message):
         """用户提交当前任务。"""
@@ -994,8 +994,29 @@ class Composer(Vertical):
         height: auto;
         padding: 0 1;
     }
+    Composer #composer-frame {
+        height: auto;
+        border-top: solid $foreground;
+        border-bottom: solid $foreground;
+    }
+    Composer #composer-row {
+        height: auto;
+    }
+    Composer #composer-prompt {
+        width: 2;
+        height: 1;
+        color: $accent;
+        text-style: bold;
+    }
     Composer TextArea {
+        width: 1fr;
         height: 5;
+        border: none;
+        padding: 0;
+        background: transparent;
+    }
+    Composer TextArea:focus {
+        border: none;
     }
     Composer #composer-send {
         width: 12;
@@ -1003,10 +1024,13 @@ class Composer(Vertical):
     """
 
     def compose(self) -> ComposeResult:
-        yield ComposerInput(
-            id="composer-input",
-            placeholder="输入任务，Enter 发送 / Ctrl+J 换行",
-        )
+        with Vertical(id="composer-frame"):
+            with Horizontal(id="composer-row"):
+                yield Static(">", id="composer-prompt")
+                yield ComposerInput(
+                    id="composer-input",
+                    placeholder="输入任务，Enter 发送 / Ctrl+J 换行",
+                )
         yield Button("发送", id="composer-send")
 
     def on_mount(self) -> None:

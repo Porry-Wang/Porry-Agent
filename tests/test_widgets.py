@@ -1347,3 +1347,22 @@ async def test_activity_detail_cleared_on_phase_change_and_clear():
         transcript.set_activity("思考中")
         await pilot.pause()
         assert "尾巴" not in _entries(transcript)[0]
+
+
+@pytest.mark.asyncio
+async def test_composer_renders_prompt_and_horizontal_borders():
+    async with _WidgetsHost().run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        composer = pilot.app.query_one(Composer)
+        prompt = composer.query_one("#composer-prompt", Static)
+        frame = composer.query_one("#composer-frame")
+        area = composer.query_one("#composer-input", TextArea)
+
+        assert _plain(prompt) == ">"
+        assert area.placeholder == "输入任务，Enter 发送 / Ctrl+J 换行"
+        assert frame.styles.border_top[0] == "solid"
+        assert frame.styles.border_bottom[0] == "solid"
+        assert not frame.styles.border_left[0]
+        assert not frame.styles.border_right[0]
+        assert prompt.region.y == area.region.y
+        assert prompt.region.x < area.region.x
