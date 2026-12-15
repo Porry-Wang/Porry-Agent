@@ -1432,6 +1432,7 @@ class ApprovalScreen(ModalScreen[bool]):
     }
     ApprovalScreen #approval-header {
         height: 1;
+        margin-top: 1;
     }
     ApprovalScreen #approval-title {
         width: 1fr;

@@ -1277,6 +1277,7 @@ async def test_approval_dialog_docks_to_bottom_at_full_width(width):
         assert dialog.region.x == 1
         assert dialog.region.width == width - 2
         assert dialog.region.bottom == screen.size.height
+        assert screen.query_one("#approval-header").region.y == dialog.region.y + 1
 
 
 @pytest.mark.asyncio
