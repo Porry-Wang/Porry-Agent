@@ -1270,7 +1270,7 @@ async def test_approval_allow_runs_tool(make_app):
         assert composer.display is False
         assert app.query_one("#shortcuts", Static).display is False
 
-        await pilot.press("a")
+        await pilot.press("2")
         await _wait_until(pilot, lambda: app.state == "idle")
         await _wait_process_children(app, pilot, ".tool", 1)
 
@@ -1333,7 +1333,7 @@ async def test_write_file_requires_approval_and_redacts_diff(make_app, tmp_path)
         assert secret not in diff
         assert not (tmp_path / "notes.txt").exists()
 
-        await pilot.press("a")
+        await pilot.press("2")
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
@@ -1378,7 +1378,7 @@ async def test_edit_file_requires_approval_and_shows_diff(make_app, tmp_path):
         assert "+hello agent" in diff
         assert target.read_text(encoding="utf-8") == "hello world\n"
 
-        await pilot.press("a")
+        await pilot.press("2")
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
@@ -1509,7 +1509,7 @@ async def test_apply_patch_delete_and_add_require_batch_preview(make_app, tmp_pa
         assert old_file.exists()
         assert not (tmp_path / "new.txt").exists()
 
-        await pilot.press("a")
+        await pilot.press("2")
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )

@@ -11,7 +11,7 @@ from porry_agent.command_runner import CommandRequest
 from porry_agent.tools import ToolResult
 from porryagent_app.transcript_archive import TranscriptArchive
 from porryagent_app.widgets import (
-    APPROVAL_KEYS_HINT,
+    APPROVAL_ESCAPE_HINT,
     ASSISTANT_MAX_CHARS_PER_TICK,
     FOLLOW_BOTTOM_TOLERANCE,
     MAX_ACTIVITY_DETAIL,
@@ -1277,7 +1277,8 @@ async def test_approval_dialog_docks_to_bottom_at_full_width(width):
         assert dialog.region.x == 1
         assert dialog.region.width == width - 2
         assert dialog.region.bottom == screen.size.height
-        assert screen.query_one("#approval-header").region.y == dialog.region.y + 1
+        assert screen.query_one("#approval-header").region.y == dialog.region.y
+        assert screen.query_one("#approval-rule").region.y == dialog.region.y + 1
 
 
 @pytest.mark.asyncio
@@ -1288,10 +1289,13 @@ async def test_approval_screen_shows_request_and_warning():
         text = " ".join(_plain(widget) for widget in dialog.query(Static))
 
         assert "工作目录：." in text
+        assert "工具：run_command" in text
         assert "git status" in text
         assert "('git', 'status')" not in text
         assert SANDBOX_WARNING in text
-        assert APPROVAL_KEYS_HINT in text
+        assert APPROVAL_ESCAPE_HINT in text
+        assert "❯ 1. 拒绝" in text
+        assert "2. 允许" in text
 
 
 @pytest.mark.asyncio
@@ -1318,20 +1322,42 @@ async def test_approval_screen_enter_denies_by_default():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("key", ["a", "A"])
-async def test_approval_screen_allow_key_approves(key):
+@pytest.mark.parametrize("keys", [["2"], ["down", "enter"]])
+async def test_approval_screen_allow_selection_approves(keys):
     app = _ApprovalHost()
     async with app.run_test() as pilot:
         await pilot.pause()
-        await pilot.press(key)
-        await pilot.pause()
+        for key in keys:
+            await pilot.press(key)
+            await pilot.pause()
 
     assert app.result is True
 
 
 @pytest.mark.asyncio
+async def test_approval_screen_selection_returns_to_deny():
+    app = _ApprovalHost()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("down")
+        await pilot.pause()
+        assert "❯ 2. 允许" in _plain(
+            app.screen.query_one("#approval-option-1", Static)
+        )
+        await pilot.press("up")
+        await pilot.pause()
+        assert "❯ 1. 拒绝" in _plain(
+            app.screen.query_one("#approval-option-0", Static)
+        )
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert app.result is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("size", [(50, 20), (40, 12)])
-async def test_approval_screen_keeps_command_and_keys_visible_when_narrow(size):
+async def test_approval_screen_keeps_command_and_options_visible_when_narrow(size):
     request = CommandRequest(
         argv=("bash", "-lc", "rm -rf build && python -m build"), cwd="."
     )
@@ -1339,22 +1365,28 @@ async def test_approval_screen_keeps_command_and_keys_visible_when_narrow(size):
         await pilot.pause()
         lines = _rendered_lines(pilot.app)
         text = "\n".join(lines)
-        body = " ".join(" ".join(line.strip().lstrip("│").split()) for line in lines)
+        body = " ".join(
+            " ".join(line.strip().strip("│").split()) for line in lines
+        )
         assert "rm -rf build && python -m build" in body
-        assert APPROVAL_KEYS_HINT in text
+        assert "❯ 1. 拒绝" in text
+        assert "2. 允许" in text
         dialog = pilot.app.screen.query_one("#approval-dialog")
         assert dialog.region.height <= size[1]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("height", [6, 4])
-async def test_approval_keys_stay_visible_on_short_terminal(height):
+@pytest.mark.parametrize("height", [8, 6, 4])
+async def test_approval_options_stay_visible_on_short_terminal(height):
     async with _ApprovalHost().run_test(size=(40, height)) as pilot:
         await pilot.pause()
         screen = pilot.app.screen
-        keys = screen.query_one("#approval-keys", Static)
-        assert keys.region.bottom == screen.size.height
-        assert APPROVAL_KEYS_HINT in "\n".join(_rendered_lines(pilot.app))
+        options = screen.query_one("#approval-options")
+        assert options.region.bottom == screen.size.height
+        text = "\n".join(_rendered_lines(pilot.app))
+        assert "❯ 1. 拒绝" in text
+        assert "2. 允许" in text
+        assert "git status" in text
 
 
 @pytest.mark.asyncio
