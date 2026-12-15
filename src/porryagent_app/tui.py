@@ -30,6 +30,7 @@ from porryagent_app.approval import (
 )
 from porryagent_app.clipboard import copy_to_system_clipboard
 from porryagent_app.widgets import (
+    SLASH_COMMANDS,
     ApprovalScreen,
     Composer,
     StatusBar,
@@ -66,7 +67,9 @@ CLEAR_BUSY_NOTICE = "当前轮次结束后再清空会话。"
 RETRY_BUSY_NOTICE = "当前轮次结束后再重试。"
 RETRY_NONE_NOTICE = "当前没有可重试的失败轮次。"
 COPY_EMPTY_NOTICE = "当前没有可复制的助手回复。"
-UNKNOWN_COMMAND_NOTICE = "未知命令，可用：/clear、/retry、/copy。"
+UNKNOWN_COMMAND_NOTICE = (
+    "未知命令，可用：" + "、".join(name for name, _ in SLASH_COMMANDS) + "。"
+)
 STREAM_BUFFER_INTERVAL = 0.05
 
 logger = logging.getLogger(__name__)
@@ -365,6 +368,9 @@ class PorryTui(App[None]):
         self._start_agent_turn(original_text, retry=True)
 
     def action_cancel_turn(self) -> None:
+        if not isinstance(self.screen, ApprovalScreen):
+            if self._composer.dismiss_suggestions():
+                return
         if self._state not in {"running", "awaiting_approval"}:
             return
         logger.info("turn_cancel_requested")

@@ -45,6 +45,25 @@ ASSISTANT_MAX_CHARS_PER_TICK = 12
 ASSISTANT_CATCHUP_DIVISOR = 8
 FOLLOW_BOTTOM_TOLERANCE = 2
 
+SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("/clear", "清空当前会话"),
+    ("/retry", "重试上一轮失败任务"),
+    ("/copy", "复制上次助手回复"),
+)
+
+
+def _matching_slash_commands(text: str) -> tuple[tuple[str, str], ...]:
+    if not text.startswith("/") or any(char.isspace() for char in text):
+        return ()
+    matches = tuple(
+        (name, description)
+        for name, description in SLASH_COMMANDS
+        if name.startswith(text)
+    )
+    if len(matches) == 1 and matches[0][0] == text:
+        return ()
+    return matches
+
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 WRITE_WARNING = "文件变更会直接修改工作区；请确认路径、摘要与差异。"
 REDACTED = "[已脱敏]"
@@ -968,23 +987,48 @@ class Transcript(VerticalScroll):
 
 
 class ComposerInput(TextArea):
-    """任务输入框：Enter 发送，Ctrl+J 换行。"""
+    """任务输入框：Enter 发送，Ctrl+J 换行，Tab 补全斜杠命令。"""
 
     BINDINGS = [
         Binding("enter", "submit", "发送", priority=True),
         Binding("ctrl+j", "insert_newline", "换行", show=False, priority=True),
+        Binding("tab", "complete_suggestion", "补全命令", show=False),
+        Binding("up", "previous_suggestion", "上一候选", show=False),
+        Binding("down", "next_suggestion", "下一候选", show=False),
     ]
 
+    def _composer(self) -> Composer:
+        node = self.parent
+        while node is not None:
+            if isinstance(node, Composer):
+                return node
+            node = node.parent
+        raise RuntimeError("ComposerInput 必须挂载在 Composer 内。")
+
     def action_submit(self) -> None:
+        if self._composer().accept_suggestion():
+            return
         self.post_message(Composer.Submitted())
 
     def action_insert_newline(self) -> None:
         start, end = self.selection
         self.replace("\n", start, end, maintain_selection_offset=False)
 
+    def action_complete_suggestion(self) -> None:
+        if not self._composer().accept_suggestion():
+            self.screen.focus_next()
+
+    def action_previous_suggestion(self) -> None:
+        if not self._composer().move_suggestion(-1):
+            self.action_cursor_up()
+
+    def action_next_suggestion(self) -> None:
+        if not self._composer().move_suggestion(1):
+            self.action_cursor_down()
+
 
 class Composer(Vertical):
-    """底部输入区：带边框输入框与发送按钮。"""
+    """底部输入区：斜杠命令候选、带边框输入框与发送按钮。"""
 
     class Submitted(Message):
         """用户提交当前任务。"""
@@ -993,6 +1037,13 @@ class Composer(Vertical):
     Composer {
         height: auto;
         padding: 0 1;
+    }
+    Composer #composer-suggestions {
+        height: auto;
+        padding: 0 1;
+        color: $text-muted;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
     Composer #composer-frame {
         height: auto;
@@ -1023,7 +1074,13 @@ class Composer(Vertical):
     }
     """
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._completion_matches: tuple[tuple[str, str], ...] = ()
+        self._completion_index = 0
+
     def compose(self) -> ComposeResult:
+        yield Static(Text(""), id="composer-suggestions")
         with Vertical(id="composer-frame"):
             with Horizontal(id="composer-row"):
                 yield Static(">", id="composer-prompt")
@@ -1035,14 +1092,80 @@ class Composer(Vertical):
 
     def on_mount(self) -> None:
         self._update_input_height()
+        self._refresh_completions(reset_index=True)
 
     def on_resize(self, event: Resize) -> None:
         self._update_input_height()
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id == "composer-input":
+            self._refresh_completions(reset_index=True)
 
     def _update_input_height(self) -> None:
         width = self.app.size.width if self.is_mounted else self.size.width
         height = 3 if width < 60 else 5
         self.query_one("#composer-input", TextArea).styles.height = height
+
+    @property
+    def has_suggestions(self) -> bool:
+        return bool(self._completion_matches)
+
+    def _refresh_completions(self, *, reset_index: bool) -> None:
+        matches = _matching_slash_commands(self.text)
+        if reset_index:
+            self._completion_index = 0
+        self._completion_matches = matches
+        self._completion_index = min(self._completion_index, max(len(matches) - 1, 0))
+        self._render_completions()
+
+    def _render_completions(self) -> None:
+        widget = self.query_one("#composer-suggestions", Static)
+        if not self._completion_matches:
+            widget.update(Text(""))
+            widget.display = False
+            return
+        text = Text()
+        for index, (name, description) in enumerate(self._completion_matches):
+            if index:
+                text.append("\n")
+            selected = index == self._completion_index
+            marker = "› " if selected else "  "
+            text.append(f"{marker}{name}", style="bold reverse" if selected else "bold")
+            text.append(
+                f"  {description}",
+                style="reverse" if selected else "dim",
+            )
+        widget.update(text)
+        widget.display = True
+
+    def move_suggestion(self, delta: int) -> bool:
+        if not self._completion_matches:
+            return False
+        count = len(self._completion_matches)
+        self._completion_index = (self._completion_index + delta) % count
+        self._render_completions()
+        return True
+
+    def accept_suggestion(self) -> bool:
+        if not self._completion_matches:
+            return False
+        name = self._completion_matches[self._completion_index][0]
+        input_widget = self.query_one("#composer-input", ComposerInput)
+        input_widget.load_text(name)
+        input_widget.move_cursor(input_widget.document.end)
+        self._completion_matches = ()
+        self._completion_index = 0
+        self._render_completions()
+        input_widget.focus()
+        return True
+
+    def dismiss_suggestions(self) -> bool:
+        if not self._completion_matches:
+            return False
+        self._completion_matches = ()
+        self._completion_index = 0
+        self._render_completions()
+        return True
 
     @property
     def text(self) -> str:

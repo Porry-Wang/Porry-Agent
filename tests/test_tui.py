@@ -2359,3 +2359,55 @@ async def test_activity_line_shows_clipped_reasoning_tail(make_app):
             thinking.query_one(".reasoning-body", Static).content.plain
             == "这段开头会被截掉" + "尾" * 30 + "新"
         )
+
+
+@pytest.mark.asyncio
+async def test_escape_dismisses_slash_suggestions_before_cancelling(make_app):
+    gate = threading.Event()
+    provider = _ScriptedProvider(
+        [Message(role="assistant", content="完成")], gate=gate
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "当前任务")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: provider.requests)
+        _type(app, "/")
+        await pilot.pause()
+        suggestions = app.query_one("#composer-suggestions", Static)
+        assert suggestions.display is True
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert suggestions.display is False
+        assert app.state == "running"
+        assert app.query_one("#composer-input", TextArea).text == "/"
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.state == "cancelling"
+        gate.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+
+@pytest.mark.asyncio
+async def test_enter_completes_slash_command_before_executing(make_app):
+    provider = _ScriptedProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "/cl")
+        await pilot.pause()
+        suggestions = app.query_one("#composer-suggestions", Static)
+        assert suggestions.display is True
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.query_one("#composer-input", TextArea).text == "/clear"
+        assert suggestions.display is False
+        assert provider.requests == []
+        assert _entries(app) == []
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert _entries(app) == [f"[提示] {CLEAR_NOTICE}"]
+        assert app.query_one("#composer-input", TextArea).text == ""

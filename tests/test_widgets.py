@@ -1366,3 +1366,109 @@ async def test_composer_renders_prompt_and_horizontal_borders():
         assert not frame.styles.border_right[0]
         assert prompt.region.y == area.region.y
         assert prompt.region.x < area.region.x
+
+
+@pytest.mark.asyncio
+async def test_composer_slash_suggestions_filter_and_hide_exact_command():
+    async with _WidgetsHost().run_test(size=(80, 24)) as pilot:
+        composer = pilot.app.query_one(Composer)
+        area = composer.query_one("#composer-input", TextArea)
+        suggestions = composer.query_one("#composer-suggestions", Static)
+        area.focus()
+
+        area.load_text("/")
+        await pilot.pause()
+        menu = _plain(suggestions)
+        assert suggestions.display is True
+        assert "› /clear  清空当前会话" in menu
+        assert "/retry  重试上一轮失败任务" in menu
+        assert "/copy  复制上次助手回复" in menu
+
+        area.load_text("/c")
+        await pilot.pause()
+        menu = _plain(suggestions)
+        assert "/clear" in menu
+        assert "/copy" in menu
+        assert "/retry" not in menu
+
+        area.load_text("/clear")
+        await pilot.pause()
+        assert suggestions.display is False
+
+        area.load_text("/clear 后续")
+        await pilot.pause()
+        assert suggestions.display is False
+
+        area.load_text("/unknown")
+        await pilot.pause()
+        assert suggestions.display is False
+
+
+@pytest.mark.asyncio
+async def test_composer_slash_suggestions_navigate_and_complete_with_tab():
+    async with _WidgetsHost().run_test(size=(80, 24)) as pilot:
+        composer = pilot.app.query_one(Composer)
+        area = composer.query_one("#composer-input", TextArea)
+        suggestions = composer.query_one("#composer-suggestions", Static)
+        area.focus()
+        area.load_text("/")
+        await pilot.pause()
+
+        await pilot.press("down")
+        await pilot.pause()
+        assert "› /retry" in _plain(suggestions)
+
+        await pilot.press("up")
+        await pilot.pause()
+        assert "› /clear" in _plain(suggestions)
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert area.text == "/clear"
+        assert area.cursor_location == (0, len("/clear"))
+        assert suggestions.display is False
+        assert area.has_focus
+
+
+@pytest.mark.asyncio
+async def test_composer_enter_completes_suggestion_before_submitting():
+    submitted: list[Composer.Submitted] = []
+
+    class Host(_WidgetsHost):
+        def on_composer_submitted(self, event: Composer.Submitted) -> None:
+            submitted.append(event)
+
+    async with Host().run_test(size=(80, 24)) as pilot:
+        composer = pilot.app.query_one(Composer)
+        area = composer.query_one("#composer-input", TextArea)
+        area.focus()
+        area.load_text("/cl")
+        await pilot.pause()
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert area.text == "/clear"
+        assert submitted == []
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert len(submitted) == 1
+
+
+@pytest.mark.asyncio
+async def test_composer_arrows_and_tab_keep_default_behavior_without_suggestions():
+    async with _WidgetsHost().run_test(size=(80, 24)) as pilot:
+        composer = pilot.app.query_one(Composer)
+        area = composer.query_one("#composer-input", TextArea)
+        area.focus()
+        area.load_text("第一行\n第二行")
+        area.move_cursor(area.document.end)
+        await pilot.pause()
+
+        await pilot.press("up")
+        await pilot.pause()
+        assert area.cursor_location[0] == 0
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert not area.has_focus
