@@ -480,6 +480,23 @@ class Transcript(VerticalScroll):
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
+    Transcript .process-group {
+        margin: 1 0;
+        padding-bottom: 0;
+        padding-left: 0;
+        border-top: none;
+    }
+    Transcript .process-group CollapsibleTitle {
+        color: ansi_bright_black;
+    }
+    Transcript .process-body {
+        height: auto;
+    }
+    Transcript .process-body .reasoning,
+    Transcript .process-body .tool,
+    Transcript .process-body .tool-result {
+        margin: 0;
+    }
     Transcript .assistant.incomplete {
         color: $warning;
         border-left: solid $warning;
@@ -564,6 +581,12 @@ class Transcript(VerticalScroll):
         self._pending_tool_open_button: ToolOutputButton | None = None
         self._pending_tool_tag = ""
         self._pending_tool_arguments = ""
+        self._process_group: Collapsible | None = None
+        self._process_body: Vertical | None = None
+        self._process_reasoning_count = 0
+        self._process_tool_count = 0
+        self._process_failure_count = 0
+        self._process_failed = False
 
     @property
     def _assistant_text(self) -> str:
@@ -589,13 +612,20 @@ class Transcript(VerticalScroll):
     def begin_turn(self) -> None:
         """记录本轮开始时间；阶段切换只重置阶段计时。"""
         self._turn_started = time.monotonic()
+        self._process_group = None
+        self._process_body = None
+        self._process_reasoning_count = 0
+        self._process_tool_count = 0
+        self._process_failure_count = 0
+        self._process_failed = False
 
-    def end_turn(self) -> float:
+    def end_turn(self, *, failed: bool = False) -> float:
         """结束本轮计时并返回累计秒数；未开始时返回零。"""
         if self._turn_started is None:
             return 0.0
         elapsed = time.monotonic() - self._turn_started
         self._turn_started = None
+        self._finish_process_group(elapsed, failed=failed)
         return elapsed
 
     def clear(self) -> None:
@@ -632,6 +662,12 @@ class Transcript(VerticalScroll):
         self._pending_tool_open_button = None
         self._pending_tool_tag = ""
         self._pending_tool_arguments = ""
+        self._process_group = None
+        self._process_body = None
+        self._process_reasoning_count = 0
+        self._process_tool_count = 0
+        self._process_failure_count = 0
+        self._process_failed = False
         self._set_follow_output(True)
         if self._archive_notice is not None:
             self._archive_notice.update(Text(""))
@@ -674,14 +710,6 @@ class Transcript(VerticalScroll):
         button = event.button
         if button.id == "transcript-follow":
             self.follow_output()
-        elif "copy-tool-result" in button.classes:
-            actions = button.parent
-            if isinstance(actions, Horizontal) and isinstance(actions.parent, Vertical):
-                body = actions.parent.query_one(".entry-body", Static)
-                self.app.copy_text(
-                    _static_text(body),
-                    label="工具结果（已脱敏）",
-                )
         elif isinstance(button, ToolOutputButton):
             self.app.open_url(Path(button.output_path).as_uri())
 
@@ -829,9 +857,96 @@ class Transcript(VerticalScroll):
         self._reasoning_tail = ""
         if not text.strip():
             return
-        self._mount_last(
-            self._collapsed_entry(_collapsed_title("[思考]", text), text, "reasoning")
+        self._mount_process_entry(
+            self._collapsed_entry(_collapsed_title("[思考]", text), text, "reasoning"),
+            "reasoning",
         )
+
+    def _process_title(
+        self,
+        *,
+        elapsed: float | None = None,
+        finished: bool = False,
+        failed: bool = False,
+    ) -> str:
+        parts = ["[过程]"]
+        if self._process_reasoning_count:
+            parts.append(f"思考 {self._process_reasoning_count}")
+        if self._process_tool_count:
+            parts.append(f"工具 {self._process_tool_count}")
+        if self._process_failure_count:
+            parts.append(f"失败 {self._process_failure_count}")
+        if len(parts) == 1:
+            parts.append("进行中")
+        elif failed or self._process_failed:
+            if not self._process_failure_count:
+                parts.append("失败")
+        elif finished:
+            parts.append("已完成")
+        else:
+            parts.append("进行中")
+        if elapsed is not None:
+            parts.append(f"{elapsed:.1f}s")
+        return "｜".join(parts)
+
+    def _mount_process_entry(self, entry: EntryWidget, kind: str) -> None:
+        if self._turn_started is None:
+            self._mount_record(entry)
+            return
+        group = self._process_group
+        if group is None:
+            body = Vertical(classes="process-body")
+            group = Collapsible(
+                body,
+                title=self._process_title(),
+                collapsed=True,
+                classes="entry process-group",
+            )
+            self._process_group = group
+            self._process_body = body
+            self._finish_assistant_message()
+            self._mount_last(group)
+        if kind == "reasoning":
+            self._process_reasoning_count += 1
+        else:
+            self._process_tool_count += 1
+        body = self._process_body
+        if body is None:
+            raise RuntimeError("过程组缺少正文容器。")
+        group.display = True
+        group.title = self._process_title()
+        if body.is_attached:
+            body.mount(entry)
+        else:
+            self.call_after_refresh(self._mount_process_child, group, body, entry)
+        self._scroll_to_end_if_following()
+
+    def _mount_process_child(
+        self, group: Collapsible, body: Vertical, entry: Widget
+    ) -> None:
+        if not group.is_attached:
+            return
+        if body.is_attached:
+            body.mount(entry)
+        else:
+            self.call_after_refresh(self._mount_process_child, group, body, entry)
+
+    def _finish_process_group(self, elapsed: float, *, failed: bool) -> None:
+        group = self._process_group
+        if group is None:
+            return
+        if not self._process_reasoning_count and not self._process_tool_count:
+            self._forget_entry(group)
+            group.remove()
+        else:
+            group.collapsed = not (failed or self._process_failed)
+            group.title = self._process_title(
+                elapsed=elapsed,
+                finished=True,
+                failed=failed,
+            )
+        self._process_group = None
+        self._process_body = None
 
     def _refresh_activity_line(self) -> None:
         if self._activity is None:
@@ -861,11 +976,7 @@ class Transcript(VerticalScroll):
         )
         open_button = ToolOutputButton(output_path or "")
         open_button.display = bool(output_path)
-        buttons: list[Button] = [
-            Button("复制结果", classes="copy-tool-result", compact=True, flat=True),
-            open_button,
-        ]
-        actions = Horizontal(*buttons, classes="tool-actions")
+        actions = Horizontal(open_button, classes="tool-actions")
         return (
             Vertical(body, actions, classes="tool-entry-body"),
             body,
@@ -884,7 +995,8 @@ class Transcript(VerticalScroll):
         self._pending_tool_arguments = arguments
         self._pending_tool_body = body
         self._pending_tool_open_button = open_button
-        self._mount_record(entry)
+        self._commit_reasoning()
+        self._mount_process_entry(entry, "tool")
 
     def add_tool_result(
         self, content: str, *, result: ToolResult | None = None
@@ -904,6 +1016,12 @@ class Transcript(VerticalScroll):
         if result is not None:
             tag = f"{tag} {_tool_status(result)}"
         state_class = _tool_state_class(result)
+        if result is not None and not result.ok:
+            self._process_failed = True
+            self._process_failure_count += 1
+            if self._process_group is not None:
+                self._process_group.collapsed = False
+                self._process_group.title = self._process_title()
         if entry is None or body is None:
             container, _, _ = self._make_tool_body(
                 content, output_path=result.output_path if result else None
@@ -919,7 +1037,8 @@ class Transcript(VerticalScroll):
             )
             if state_class:
                 standalone.add_class(state_class)
-            self._mount_record(standalone)
+            self._commit_reasoning()
+            self._mount_process_entry(standalone, "tool")
             return
         for class_name in _TOOL_STATE_CLASSES:
             entry.remove_class(class_name)
@@ -983,7 +1102,12 @@ class Transcript(VerticalScroll):
             self._entries.remove(entry)
 
     def _trim_entries(self) -> None:
-        protected = {self._assistant, self._activity, self._pending_tool}
+        protected = {
+            self._assistant,
+            self._activity,
+            self._pending_tool,
+            self._process_group,
+        }
         records: list[TranscriptRecord] = []
         while len(self._entries) > MAX_TRANSCRIPT_ENTRIES:
             oldest = next(
@@ -1017,27 +1141,37 @@ class Transcript(VerticalScroll):
         self._trim_entries()
 
     def _archive_record(self, entry: Widget) -> TranscriptRecord:
-        kind = next(
-            (
-                name
-                for name in (
-                    "user",
-                    "assistant",
-                    "tool",
-                    "reasoning",
-                    "error",
-                    "notice",
-                )
-                if name in entry.classes
-            ),
-            "entry",
-        )
+        if "process-group" in entry.classes:
+            kind = "process"
+        else:
+            kind = next(
+                (
+                    name
+                    for name in (
+                        "user",
+                        "assistant",
+                        "tool",
+                        "reasoning",
+                        "error",
+                        "notice",
+                    )
+                    if name in entry.classes
+                ),
+                "entry",
+            )
         if isinstance(entry, AssistantEntry):
             title = ""
             body = entry.plain_text
         elif isinstance(entry, Collapsible):
             title = entry.title
-            body = _static_text(entry.query_one(".entry-body", Static))
+            if "process-group" in entry.classes:
+                sections = []
+                for child in entry.query(Collapsible):
+                    child_body = child.query_one(".entry-body", Static)
+                    sections.append(f"{child.title}\n{_static_text(child_body)}")
+                body = "\n\n".join(sections)
+            else:
+                body = _static_text(entry.query_one(".entry-body", Static))
         else:
             title = ""
             body = _static_text(entry)

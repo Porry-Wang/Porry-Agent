@@ -527,7 +527,7 @@ class PorryTui(App[None]):
             self._agent_thread.start()
         except Exception as exc:
             logger.exception("turn_thread_start_failed")
-            transcript.end_turn()
+            transcript.end_turn(failed=True)
             self._turn_active = False
             self._last_turn_failed = True
             self._agent_thread = None
@@ -764,7 +764,7 @@ class PorryTui(App[None]):
         self._last_turn_failed = True
         self._transcript.fail_assistant_message()
         self._transcript.clear_activity()
-        elapsed = self._transcript.end_turn()
+        elapsed = self._transcript.end_turn(failed=True)
         logger.warning("turn_failed_ui", extra={"turn_elapsed": round(elapsed, 3)})
         self._transcript.add_notice(FAILED_TURN_NOTICE)
         self._transcript.add_error(message)

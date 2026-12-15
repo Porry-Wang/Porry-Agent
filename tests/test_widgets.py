@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from textual.app import App, ComposeResult
+from textual.pilot import Pilot
 from textual.widgets import Button, Collapsible, Markdown, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
@@ -103,6 +104,16 @@ def _records(transcript: Transcript) -> list[str]:
 def _plain(widget: Static) -> str:
     content = widget.content
     return content if isinstance(content, str) else content.plain
+
+
+async def _wait_process_children(
+    transcript: Transcript, pilot: Pilot, selector: str, expected: int
+) -> None:
+    """过程组子条目在延迟刷新后才挂载，断言前先等其落位。"""
+    for _ in range(30):
+        if len(transcript.query(selector)) >= expected:
+            return
+        await pilot.pause(0.05)
 
 
 def _rendered_lines(app: App) -> list[str]:
@@ -264,7 +275,12 @@ async def test_assistant_markdown_renders_table_without_truncating_cells():
                 break
 
         assert tables
-        lines = _rendered_lines(pilot.app)
+        lines = []
+        for _ in range(30):
+            await pilot.pause(0.1)
+            lines = _rendered_lines(pilot.app)
+            if any("┌" in line for line in lines):
+                break
         assert any("┌" in line for line in lines)
         assert any("问题03-性能SLA.md" in line for line in lines)
         assert not any("|---|---|" in line for line in lines)
@@ -782,11 +798,9 @@ async def test_tool_result_collapses_full_output_behind_size_title():
 
 
 @pytest.mark.asyncio
-async def test_structured_tool_result_shows_status_and_actions(monkeypatch):
-    copied: list[str] = []
+async def test_structured_tool_result_shows_status_and_output_action(monkeypatch):
     opened: list[str] = []
     async with _WidgetsHost().run_test() as pilot:
-        monkeypatch.setattr(pilot.app, "copy_to_clipboard", copied.append)
         monkeypatch.setattr(pilot.app, "open_url", opened.append)
         transcript = pilot.app.query_one(Transcript)
         result = ToolResult(
@@ -808,12 +822,10 @@ async def test_structured_tool_result_shows_status_and_actions(monkeypatch):
         body = entry.query_one(".entry-body", Static).content.plain
         assert "命令超时，令牌 [已脱敏]" in body
         assert "sk-test-123456789" not in body
+        assert not entry.query(".copy-tool-result")
 
-        entry.query_one(".copy-tool-result", Button).press()
         entry.query_one(".open-tool-output", Button).press()
         await pilot.pause()
-
-        assert copied == [body]
         assert opened == ["file:///tmp/command-output.txt"]
 
 
@@ -1384,6 +1396,90 @@ async def test_transcript_clear_removes_entries_and_keeps_archive(tmp_path):
         assert transcript._activity_timer is None
         assert transcript._turn_started is None
         assert archive_path.read_text(encoding="utf-8") == original_archive
+
+
+@pytest.mark.asyncio
+async def test_process_group_collapses_reasoning_and_tools_by_turn():
+    async with _WidgetsHost().run_test(size=(80, 24)) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.begin_turn()
+        transcript.add_user_message("处理任务")
+        transcript.append_reasoning("先分析问题")
+        transcript.add_tool_call("read_file", "{}")
+        transcript.add_tool_result(
+            "文件内容", result=ToolResult(ok=True, content="文件内容")
+        )
+        transcript.append_reasoning("再检查结果")
+        transcript.clear_activity()
+        transcript.end_turn()
+        await pilot.pause()
+        await _wait_process_children(transcript, pilot, ".reasoning", 2)
+        await _wait_process_children(transcript, pilot, ".tool", 1)
+
+        group = transcript.query_one(".process-group", Collapsible)
+        assert group.collapsed is True
+        assert group.title.startswith("[过程]｜思考 2｜工具 1｜已完成｜")
+        assert group.region.height == 1
+        assert len(group.query(".reasoning")) == 2
+        assert len(group.query(".tool")) == 1
+        assert transcript._entries[0].content.plain == "> 处理任务"
+        assert transcript._entries[1] is group
+
+        group.collapsed = False
+        await pilot.pause()
+        assert group.region.height > 1
+        last_entry = list(group.query(".process-body .entry"))[-1]
+        assert group.region.bottom == last_entry.region.bottom
+
+
+@pytest.mark.asyncio
+async def test_process_group_expands_on_failure():
+    async with _WidgetsHost().run_test(size=(80, 24)) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.begin_turn()
+        transcript.add_user_message("处理任务")
+        transcript.add_tool_call("read_file", "{}")
+        transcript.add_tool_result(
+            "读取失败",
+            result=ToolResult(ok=False, content="读取失败", error_type="io_error"),
+        )
+        transcript.end_turn(failed=True)
+        await pilot.pause()
+
+        group = transcript.query_one(".process-group", Collapsible)
+        assert group.collapsed is False
+        assert "失败 1" in group.title
+        await _wait_process_children(transcript, pilot, ".tool", 1)
+
+
+@pytest.mark.asyncio
+async def test_process_group_archive_keeps_all_children(tmp_path):
+    archive_path = tmp_path / "transcript.jsonl"
+    async with _WidgetsHost(archive_path=archive_path).run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.begin_turn()
+        transcript.add_user_message("处理任务")
+        transcript.append_reasoning("先思考再执行")
+        transcript.add_tool_call("read_file", "{}")
+        transcript.add_tool_result(
+            "工具结果", result=ToolResult(ok=True, content="工具结果")
+        )
+        transcript.end_turn()
+        await pilot.pause()
+        await _wait_process_children(transcript, pilot, ".reasoning", 1)
+        await _wait_process_children(transcript, pilot, ".tool", 1)
+
+        for index in range(MAX_TRANSCRIPT_ENTRIES):
+            transcript.add_notice(f"新提示 {index}")
+        await pilot.pause()
+
+        records = [
+            json.loads(line)
+            for line in archive_path.read_text(encoding="utf-8").splitlines()
+        ]
+        process = next(record for record in records if record["kind"] == "process")
+        assert "先思考再执行" in process["body"]
+        assert "工具结果" in process["body"]
 
 
 @pytest.mark.asyncio

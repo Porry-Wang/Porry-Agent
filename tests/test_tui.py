@@ -151,9 +151,15 @@ def make_app(monkeypatch, tmp_path):
 
 
 def _entries(app: PorryTui) -> list[str]:
-    """对话区可见文本：折叠的工具结果在收起时只占标题这一行。"""
+    """对话区顶层可见文本：回合过程组收起时只显示摘要。"""
+    transcript = app.query_one(Transcript)
+    entries = list(transcript._entries)
+    if transcript._activity is not None:
+        entries.append(transcript._activity)
     rendered: list[str] = []
-    for entry in app.query_one(Transcript).query(".entry"):
+    for entry in entries:
+        if "activity" in entry.classes and entry is not transcript._activity:
+            continue
         if isinstance(entry, AssistantEntry):
             rendered.append(entry.plain_text)
         elif isinstance(entry, Collapsible):
@@ -161,6 +167,14 @@ def _entries(app: PorryTui) -> list[str]:
         else:
             rendered.append(entry.content.plain)
     return rendered
+
+
+def _process_text(app: PorryTui) -> str:
+    transcript = app.query_one(Transcript)
+    return "\n".join(
+        f"{entry.title}\n{entry.query_one('.entry-body', Static).content.plain}"
+        for entry in transcript.query(".tool, .reasoning")
+    )
 
 
 def _type(app: PorryTui, text: str) -> None:
@@ -182,6 +196,12 @@ async def _wait_typing_drained(app, pilot) -> None:
     """逐字打印下本轮结束不等于正文上屏完毕，断言条目前先等节拍排空。"""
     transcript = app.query_one(Transcript)
     await _wait_until(pilot, lambda: not transcript._assistant_pending)
+
+
+async def _wait_process_children(app, pilot, selector: str, expected: int) -> None:
+    """过程组子条目可在回合结束后一次刷新才挂载，断言前先等其落位。"""
+    transcript = app.query_one(Transcript)
+    await _wait_until(pilot, lambda: len(transcript.query(selector)) == expected)
 
 
 def _approval_tool(
@@ -906,12 +926,16 @@ async def test_tool_call_and_result_shown_without_empty_assistant_entry(make_app
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
+        await _wait_typing_drained(app, pilot)
+        await _wait_process_children(app, pilot, ".tool", 1)
 
         entries = _entries(app)
         assert entries[0] == "> 看看目录"
-        assert entries[1].startswith('[工具] list_directory {"path": "."}')
+        assert entries[1].startswith("[过程]｜工具 1｜已完成｜")
         assert entries[2] == "目录已列出"
         assert len(entries) == 3
+        tool = app.query_one(Transcript).query_one(".tool", Collapsible)
+        assert tool.title.startswith('[工具] list_directory {"path": "."}')
 
 
 @pytest.mark.asyncio
@@ -955,13 +979,20 @@ async def test_stream_buffer_flushes_before_tool_boundary(make_app):
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
         await _wait_typing_drained(app, pilot)
+        transcript = app.query_one(Transcript)
+        await _wait_process_children(app, pilot, ".reasoning", 1)
+        await _wait_process_children(app, pilot, ".tool", 1)
 
         entries = _entries(app)
         assert entries[0] == "> 处理任务"
-        assert entries[1].startswith("[思考] 先想一下")
-        assert entries[2] == "处理中"
-        assert entries[3].startswith('[工具] list_directory {"path": "."}')
-        assert entries[4] == "完成"
+        assert entries[1].startswith("[过程]｜思考 1｜工具 1｜已完成｜")
+        assert entries[2:] == ["处理中完成"]
+        assert transcript.query_one(".reasoning", Collapsible).title.startswith(
+            "[思考] 先想一下"
+        )
+        assert transcript.query_one(".tool", Collapsible).title.startswith(
+            '[工具] list_directory {"path": "."}'
+        )
 
 
 @pytest.mark.asyncio
@@ -990,16 +1021,18 @@ async def test_long_tool_result_stays_collapsed_until_expanded(make_app, tmp_pat
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
+        await _wait_process_children(app, pilot, ".tool", 1)
 
-        result = app.query_one(Transcript).query_one(Collapsible)
+        result = app.query_one(Transcript).query_one(".tool", Collapsible)
         assert result.collapsed is True
         assert result.title.startswith(
             '[工具] read_file {"path": "notes.txt"} [成功] 共 '
         )
         assert "｜第 0 行内容" in result.title
+        group = app.query_one(Transcript).query_one(".process-group", Collapsible)
         assert _entries(app) == [
             "> 读文件",
-            result.title,
+            group.title,
             "读完了",
         ]
 
@@ -1048,8 +1081,9 @@ async def test_tool_arguments_and_results_are_redacted(make_app):
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
+        await _wait_process_children(app, pilot, ".tool", 1)
 
-        entry = app.query_one(Transcript).query_one(Collapsible)
+        entry = app.query_one(Transcript).query_one(".tool", Collapsible)
         body = entry.query_one(".entry-body", Static).content.plain
         assert secret not in entry.title
         assert secret not in body
@@ -1232,9 +1266,10 @@ async def test_approval_allow_runs_tool(make_app):
 
         await pilot.click("#approval-allow")
         await _wait_until(pilot, lambda: app.state == "idle")
+        await _wait_process_children(app, pilot, ".tool", 1)
 
         assert decisions == [True]
-        assert "[工具] needs_approval {} [成功] 已处理" in _entries(app)
+        assert "[工具] needs_approval {} [成功] 已处理" in _process_text(app)
 
 
 @pytest.mark.asyncio
@@ -1295,7 +1330,8 @@ async def test_write_file_requires_approval_and_redacts_diff(make_app, tmp_path)
         )
 
         assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == content
-        entry = app.query_one(Transcript).query_one(Collapsible)
+        await _wait_process_children(app, pilot, ".tool", 1)
+        entry = app.query_one(Transcript).query_one(".tool", Collapsible)
         body = entry.query_one(".entry-body", Static).content.plain
         assert secret not in entry.title
         assert secret not in body
@@ -1370,7 +1406,8 @@ async def test_write_file_denial_keeps_existing_content(make_app, tmp_path):
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert target.read_text(encoding="utf-8") == "before\n"
-        assert any("permission_denied" in entry for entry in _entries(app))
+        await _wait_process_children(app, pilot, ".tool", 1)
+        assert "permission_denied" in _process_text(app)
 
 
 @pytest.mark.asyncio
@@ -1846,7 +1883,8 @@ async def test_escape_cancels_running_command(make_app, tmp_path):
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert time.monotonic() - started_at < 3
-        assert any("status=stopped" in entry for entry in _entries(app))
+        await _wait_process_children(app, pilot, ".tool", 1)
+        assert "status=stopped" in _process_text(app)
         assert f"[提示] {CANCEL_NOTICE}" in _entries(app)
         assert not any(entry.startswith("[错误]") for entry in _entries(app))
 
@@ -2478,8 +2516,9 @@ async def test_activity_line_shows_clipped_reasoning_tail(make_app):
         await _wait_until(pilot, lambda: app.state == "idle")
         assert _entries(app)[-1] == "结论"
         assert len(app.query_one(Transcript).query(".activity")) == 0
+        await _wait_process_children(app, pilot, ".reasoning", 1)
 
-        thinking = app.query_one(Transcript).query_one(Collapsible)
+        thinking = app.query_one(Transcript).query_one(".reasoning", Collapsible)
         assert thinking.collapsed is True
         assert (
             thinking.query_one(".reasoning-body", Static).content.plain
