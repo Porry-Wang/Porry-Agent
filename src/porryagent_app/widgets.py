@@ -329,6 +329,10 @@ class AssistantEntry(Vertical):
         return f"{self._prefix}{self._source}"
 
     @property
+    def source_text(self) -> str:
+        return self._source
+
+    @property
     def stream_text(self) -> Text:
         """返回流式正文对象，便于验证实例复用。"""
         return self._body_text
@@ -463,6 +467,7 @@ class Transcript(VerticalScroll):
         self._assistant_pending = ""
         self._assistant_timer: Timer | None = None
         self._assistant_closed = False
+        self._last_assistant_source = ""
         self._reasoning_text = ""
         self._reasoning_tail = ""
         self._activity: Static | None = None
@@ -482,6 +487,10 @@ class Transcript(VerticalScroll):
     @property
     def _assistant_text(self) -> str:
         return "".join(self._assistant_fragments)
+
+    @property
+    def last_assistant_text(self) -> str:
+        return self._last_assistant_source
 
     def compose(self) -> ComposeResult:
         yield Static("", id="transcript-archive")
@@ -524,6 +533,7 @@ class Transcript(VerticalScroll):
         self._assistant_length = 0
         self._assistant_pending = ""
         self._assistant_closed = False
+        self._last_assistant_source = ""
         self._reasoning_text = ""
         self._reasoning_tail = ""
         self._activity = None
@@ -581,8 +591,10 @@ class Transcript(VerticalScroll):
             actions = button.parent
             if isinstance(actions, Horizontal) and isinstance(actions.parent, Vertical):
                 body = actions.parent.query_one(".entry-body", Static)
-                self.app.copy_to_clipboard(_static_text(body))
-                self.app.notify("已复制工具结果（已脱敏）。")
+                self.app.copy_text(
+                    _static_text(body),
+                    label="工具结果（已脱敏）",
+                )
         elif isinstance(button, ToolOutputButton):
             self.app.open_url(Path(button.output_path).as_uri())
 
@@ -658,6 +670,7 @@ class Transcript(VerticalScroll):
                 self._assistant_length += len(fragment)
                 self._assistant.append_text(fragment)
             if self._assistant_length:
+                self._last_assistant_source = self._assistant.source_text
                 if incomplete:
                     self._assistant.fail()
                 else:
@@ -1044,7 +1057,7 @@ class Composer(Vertical):
 
 
 class ApprovalScreen(ModalScreen[bool]):
-    """命令或文件变更审批窗口：默认拒绝，Esc 等同拒绝，超时自动关闭。"""
+    """命令或文件变更审批窗口：默认拒绝，超时自动关闭；在 PorryTui 中 Esc 取消整轮。"""
 
     BINDINGS = [Binding("escape", "deny", "拒绝")]
 

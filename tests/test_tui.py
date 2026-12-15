@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
+from textual.color import Color
 from textual.containers import VerticalScroll
+from textual.events import Paste
 from textual.widgets import Collapsible, Markdown, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest, CommandSessions
@@ -30,6 +32,7 @@ from porryagent_app.tui import (
     CANCEL_NOTICE,
     CLEAR_BUSY_NOTICE,
     CLEAR_NOTICE,
+    COPY_EMPTY_NOTICE,
     EXIT_NOTICE,
     FAILED_TURN_NOTICE,
     RETRY_BUSY_NOTICE,
@@ -450,6 +453,19 @@ async def test_startup_shows_model_and_idle_state(make_app):
         assert "/clear 清空" in app.query_one("#shortcuts").content.plain
         assert "/retry 重试" in app.query_one("#shortcuts").content.plain
         assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
+
+
+@pytest.mark.asyncio
+async def test_tui_uses_terminal_default_colors(make_app):
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        assert app.theme == "ansi-dark"
+        assert app.current_theme.ansi is True
+        assert app.current_theme.background == "ansi_default"
+        assert app.theme_variables["foreground"] == "ansi_default"
+        assert app.screen.styles.background == Color.parse("ansi_default")
 
 
 @pytest.mark.asyncio
@@ -1665,7 +1681,7 @@ async def test_exit_while_idle_closes_runtime_once(make_app):
 
 
 @pytest.mark.asyncio
-async def test_ctrl_c_cancels_turn_and_allows_next_turn(make_app):
+async def test_escape_cancels_turn_and_allows_next_turn(make_app):
     gate = threading.Event()
     provider = _ScriptedProvider(
         [
@@ -1679,7 +1695,7 @@ async def test_ctrl_c_cancels_turn_and_allows_next_turn(make_app):
         _type(app, "第一问")
         await pilot.press("enter")
         await _wait_until(pilot, lambda: provider.requests)
-        await pilot.press("ctrl+c")
+        await pilot.press("escape")
         await pilot.pause()
 
         assert app.state == "cancelling"
@@ -1700,7 +1716,7 @@ async def test_ctrl_c_cancels_turn_and_allows_next_turn(make_app):
 
 
 @pytest.mark.asyncio
-async def test_ctrl_c_during_approval_denies_and_returns_idle(make_app):
+async def test_escape_during_approval_cancels_turn_and_returns_idle(make_app):
     decisions: list[bool] = []
     provider = _ScriptedProvider(
         [
@@ -1717,17 +1733,18 @@ async def test_ctrl_c_during_approval_denies_and_returns_idle(make_app):
         _type(app, "执行命令")
         await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "awaiting_approval")
-        await pilot.press("ctrl+c")
+        await pilot.press("escape")
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert decisions == [False]
         assert provider.close_count == 0
+        assert len(provider.requests) == 1
         assert f"[提示] {CANCEL_NOTICE}" in _entries(app)
         assert not any(entry.startswith("[错误]") for entry in _entries(app))
 
 
 @pytest.mark.asyncio
-async def test_ctrl_c_cancels_running_command(make_app, tmp_path):
+async def test_escape_cancels_running_command(make_app, tmp_path):
     marker = tmp_path / "started"
     provider = _ScriptedProvider(
         [
@@ -1764,13 +1781,197 @@ async def test_ctrl_c_cancels_running_command(make_app, tmp_path):
         await _wait_until(pilot, marker.exists)
         started_at = time.monotonic()
 
-        await pilot.press("ctrl+c")
+        await pilot.press("escape")
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert time.monotonic() - started_at < 3
         assert any("status=stopped" in entry for entry in _entries(app))
         assert f"[提示] {CANCEL_NOTICE}" in _entries(app)
         assert not any(entry.startswith("[错误]") for entry in _entries(app))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["ctrl+c", "super+c"])
+async def test_copy_shortcuts_copy_composer_selection_while_idle(
+    make_app, monkeypatch, key
+):
+    copied: list[str] = []
+    monkeypatch.setattr(
+        "porryagent_app.tui.copy_to_system_clipboard",
+        lambda text: copied.append(text) or True,
+    )
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test() as pilot:
+        _type(app, "复制内容")
+        composer = app.query_one("#composer-input", TextArea)
+        composer.focus()
+        composer.select_all()
+        await pilot.pause()
+
+        await pilot.press(key)
+        await pilot.pause()
+
+        assert copied == ["复制内容"]
+        assert app.clipboard == "复制内容"
+        assert app.state == "idle"
+
+
+@pytest.mark.asyncio
+async def test_ctrl_c_does_not_cancel_running_turn(make_app, monkeypatch):
+    copied: list[str] = []
+    monkeypatch.setattr(
+        "porryagent_app.tui.copy_to_system_clipboard",
+        lambda text: copied.append(text) or True,
+    )
+    gate = threading.Event()
+    provider = _ScriptedProvider(
+        [Message(role="assistant", content="完成")], gate=gate
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "第一问")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: provider.requests)
+
+        _type(app, "草稿")
+        composer = app.query_one("#composer-input", TextArea)
+        composer.focus()
+        composer.select_all()
+        await pilot.pause()
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+
+        assert copied == ["草稿"]
+        assert app.state == "running"
+        assert provider.close_count == 0
+
+        gate.set()
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+
+@pytest.mark.asyncio
+async def test_ctrl_c_during_approval_does_not_cancel_or_deny(make_app, monkeypatch):
+    copied: list[str] = []
+    monkeypatch.setattr(
+        "porryagent_app.tui.copy_to_system_clipboard",
+        lambda text: copied.append(text) or True,
+    )
+    decisions: list[bool] = []
+    provider = _ScriptedProvider(
+        [
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
+            )
+        ]
+    )
+    app, runtime = make_app(provider)
+    runtime.tools["needs_approval"] = _approval_tool(app, decisions)
+    async with app.run_test() as pilot:
+        _type(app, "执行命令")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "awaiting_approval")
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+
+        assert copied == []
+        assert app.state == "awaiting_approval"
+        assert decisions == []
+        assert isinstance(app.screen, ApprovalScreen)
+
+        await pilot.press("escape")
+        await _wait_until(pilot, lambda: app.state == "idle")
+
+
+@pytest.mark.asyncio
+async def test_paste_event_inserts_without_submit(make_app):
+    provider = _ScriptedProvider([])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        composer = app.query_one("#composer-input", TextArea)
+        composer.focus()
+        app.post_message(Paste("第一行\n第二行"))
+        await pilot.pause()
+
+        assert composer.text == "第一行\n第二行"
+        assert provider.requests == []
+        assert app.state == "idle"
+
+
+@pytest.mark.asyncio
+async def test_copy_command_copies_last_assistant_source(make_app, monkeypatch):
+    copied: list[str] = []
+    monkeypatch.setattr(
+        "porryagent_app.tui.copy_to_system_clipboard",
+        lambda text: copied.append(text) or True,
+    )
+    provider = _ScriptedProvider(
+        [Message(role="assistant", content="**原始回复**")]
+    )
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "问一句")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot,
+            lambda: app.query_one(Transcript).last_assistant_text == "**原始回复**",
+        )
+        await _wait_typing_drained(app, pilot)
+
+        _type(app, "/copy")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert copied == ["**原始回复**"]
+        assert app.state == "idle"
+        assert app.query_one("#composer-input", TextArea).text == ""
+
+
+@pytest.mark.asyncio
+async def test_copy_command_without_reply_shows_notice(make_app, monkeypatch):
+    copied: list[str] = []
+    monkeypatch.setattr(
+        "porryagent_app.tui.copy_to_system_clipboard",
+        lambda text: copied.append(text) or True,
+    )
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test() as pilot:
+        _type(app, "/copy")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert copied == []
+        assert f"[提示] {COPY_EMPTY_NOTICE}" in _entries(app)
+        assert app.query_one("#composer-input", TextArea).text == "/copy"
+
+
+@pytest.mark.asyncio
+async def test_copy_feedback_when_local_clipboard_unavailable(make_app, monkeypatch):
+    notifications: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "porryagent_app.tui.copy_to_system_clipboard", lambda text: False
+    )
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test() as pilot:
+        monkeypatch.setattr(
+            app,
+            "notify",
+            lambda message, **kwargs: notifications.append((message, kwargs)),
+        )
+        _type(app, "复制内容")
+        composer = app.query_one("#composer-input", TextArea)
+        composer.focus()
+        composer.select_all()
+        await pilot.pause()
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+
+        assert notifications
+        message, kwargs = notifications[-1]
+        assert message.startswith("已向终端发送")
+        assert "已复制" not in message
+        assert kwargs.get("severity") == "warning"
 
 
 @pytest.mark.asyncio

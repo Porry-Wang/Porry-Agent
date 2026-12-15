@@ -45,6 +45,9 @@ class _WidgetsHost(App):
         yield Transcript(archive_path=self._archive_path)
         yield Composer()
 
+    def copy_text(self, text: str, *, label: str = "") -> None:
+        self.copy_to_clipboard(text)
+
 
 class _ApprovalHost(App):
     def __init__(self) -> None:

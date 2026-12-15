@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -27,6 +28,7 @@ from porryagent_app.approval import (
     ApprovalBridge,
     ApprovalTicket,
 )
+from porryagent_app.clipboard import copy_to_system_clipboard
 from porryagent_app.widgets import (
     ApprovalScreen,
     Composer,
@@ -44,10 +46,12 @@ STATE_LABELS: dict[TuiState, str] = {
     "exiting": "正在退出",
 }
 
+COPY_KEY = "Cmd+C" if sys.platform == "darwin" else "Ctrl+C"
+
 SHORTCUT_HINTS: dict[TuiState, str] = {
-    "idle": "Enter 发送｜Ctrl+J 换行｜/clear 清空｜/retry 重试｜Ctrl+Q 退出",
-    "running": "可继续输入草稿｜Ctrl+C 取消本轮｜Ctrl+Q 请求退出",
-    "awaiting_approval": "Enter 触发当前按钮｜Esc 拒绝｜Ctrl+C 取消本轮｜Ctrl+Q 请求退出",
+    "idle": f"Enter 发送｜Ctrl+J 换行｜/clear 清空｜/retry 重试｜/copy 复制回复｜{COPY_KEY} 复制｜Ctrl+Q 退出",
+    "running": f"可继续输入草稿｜Esc 取消本轮｜{COPY_KEY} 复制｜Ctrl+Q 请求退出",
+    "awaiting_approval": f"Enter 触发当前按钮｜Esc 取消本轮｜{COPY_KEY} 复制｜Ctrl+Q 请求退出",
     "cancelling": "正在取消当前轮次，等待工作线程收尾",
     "exiting": "Ctrl+Q 再次按下将强制退出",
 }
@@ -61,7 +65,8 @@ CLEAR_NOTICE = "会话已清空。"
 CLEAR_BUSY_NOTICE = "当前轮次结束后再清空会话。"
 RETRY_BUSY_NOTICE = "当前轮次结束后再重试。"
 RETRY_NONE_NOTICE = "当前没有可重试的失败轮次。"
-UNKNOWN_COMMAND_NOTICE = "未知命令，可用：/clear、/retry。"
+COPY_EMPTY_NOTICE = "当前没有可复制的助手回复。"
+UNKNOWN_COMMAND_NOTICE = "未知命令，可用：/clear、/retry、/copy。"
 STREAM_BUFFER_INTERVAL = 0.05
 
 logger = logging.getLogger(__name__)
@@ -219,6 +224,8 @@ class _StreamEventBuffer:
 class PorryTui(App[None]):
     """单列终端界面：状态区、对话区、输入区与快捷键提示。"""
 
+    theme = "ansi-dark"
+
     DEFAULT_CSS = """
     PorryTui #shortcuts {
         height: 1;
@@ -228,7 +235,7 @@ class PorryTui(App[None]):
     """
 
     BINDINGS = [
-        Binding("ctrl+c", "cancel_turn", "取消本轮", priority=True),
+        Binding("escape", "cancel_turn", "取消本轮", priority=True),
         Binding("ctrl+q", "request_exit", "退出", priority=True),
     ]
 
@@ -316,12 +323,23 @@ class PorryTui(App[None]):
         if command == "/retry":
             self._retry_turn()
             return
+        if command == "/copy":
+            self._copy_last_assistant()
+            return
         if command.startswith("/"):
             self._transcript.add_notice(UNKNOWN_COMMAND_NOTICE)
             return
         if self._state != "idle":
             return
         self._start_agent_turn(original_text)
+
+    def _copy_last_assistant(self) -> None:
+        text = self._transcript.last_assistant_text
+        if not text:
+            self._transcript.add_notice(COPY_EMPTY_NOTICE)
+            return
+        self._composer.consume_input_text()
+        self.copy_text(text, label="上次回复")
 
     def _clear_session(self) -> None:
         if self._state != "idle":
@@ -354,6 +372,30 @@ class PorryTui(App[None]):
         self._apply_state("cancelling")
         if isinstance(self.screen, ApprovalScreen):
             self.screen.dismiss(False)
+
+    def action_help_quit(self) -> None:
+        """屏蔽 Textual 继承的 Ctrl+C 退出提示，Ctrl+C 只保留复制语义。"""
+
+    def copy_to_clipboard(self, text: str) -> None:
+        self.copy_text(text)
+
+    def copy_text(self, text: str, *, label: str = "") -> None:
+        if not text:
+            self.notify("没有可复制的内容。", severity="warning")
+            return
+
+        target = label or "内容"
+        local = copy_to_system_clipboard(text)
+        super().copy_to_clipboard(text)
+
+        if local:
+            self.notify(f"已复制{target}到系统剪贴板。")
+        else:
+            self.notify(
+                f"已向终端发送{target}的复制请求；"
+                "若当前终端不支持 OSC 52，请改用条目复制按钮或终端原生选区。",
+                severity="warning",
+            )
 
     def action_request_exit(self) -> None:
         if self._state == "exiting":
