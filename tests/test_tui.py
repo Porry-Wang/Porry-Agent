@@ -2411,3 +2411,33 @@ async def test_enter_completes_slash_command_before_executing(make_app):
         await pilot.pause()
         assert _entries(app) == [f"[提示] {CLEAR_NOTICE}"]
         assert app.query_one("#composer-input", TextArea).text == ""
+
+
+@pytest.mark.asyncio
+async def test_super_c_without_selection_warns_without_copying(make_app, monkeypatch):
+    copied: list[str] = []
+    notifications: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "porryagent_app.tui.copy_to_system_clipboard",
+        lambda text: copied.append(text) or True,
+    )
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test() as pilot:
+        monkeypatch.setattr(
+            app,
+            "notify",
+            lambda message, **kwargs: notifications.append((message, kwargs)),
+        )
+        composer = app.query_one("#composer-input", TextArea)
+        composer.focus()
+        composer.load_text("无选区")
+        composer.move_cursor((0, 0))
+        await pilot.pause()
+
+        await pilot.press("super+c")
+        await pilot.pause()
+
+        assert copied == []
+        assert app.clipboard == ""
+        assert notifications[-1][0] == "请先选中要复制的文本。"
+        assert notifications[-1][1].get("severity") == "warning"

@@ -12,7 +12,7 @@ from typing import Literal
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.widgets import Static
+from textual.widgets import Static, TextArea
 from textual.message import Message as TextualMessage
 
 from porry_agent.command_runner import CommandRequest
@@ -240,6 +240,7 @@ class PorryTui(App[None]):
     BINDINGS = [
         Binding("escape", "cancel_turn", "取消本轮", priority=True),
         Binding("ctrl+q", "request_exit", "退出", priority=True),
+        Binding("super+c", "copy_selection", "复制", show=False, priority=True),
     ]
 
     def __init__(
@@ -381,6 +382,17 @@ class PorryTui(App[None]):
 
     def action_help_quit(self) -> None:
         """屏蔽 Textual 继承的 Ctrl+C 退出提示，Ctrl+C 只保留复制语义。"""
+
+    def action_copy_selection(self) -> None:
+        focused = self.focused
+        if isinstance(focused, TextArea) and focused.selected_text:
+            self.copy_text(focused.selected_text)
+            return
+        selection = self.screen.get_selected_text()
+        if selection:
+            self.copy_text(selection)
+            return
+        self.notify("请先选中要复制的文本。", severity="warning")
 
     def copy_to_clipboard(self, text: str) -> None:
         self.copy_text(text)
