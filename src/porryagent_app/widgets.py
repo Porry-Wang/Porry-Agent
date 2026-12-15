@@ -987,10 +987,11 @@ class Transcript(VerticalScroll):
 
 
 class ComposerInput(TextArea):
-    """任务输入框：Enter 发送，Ctrl+J 换行，Tab 补全斜杠命令。"""
+    """任务输入框：Enter 发送，Shift+Enter / Ctrl+J 换行，Tab 补全斜杠命令。"""
 
     BINDINGS = [
         Binding("enter", "submit", "发送", priority=True),
+        Binding("shift+enter", "insert_newline", "换行", show=False, priority=True),
         Binding("ctrl+j", "insert_newline", "换行", show=False, priority=True),
         Binding("tab", "complete_suggestion", "补全命令", show=False),
         Binding("up", "previous_suggestion", "上一候选", show=False),

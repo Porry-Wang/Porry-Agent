@@ -826,6 +826,29 @@ async def test_ctrl_j_inserts_newline_and_enter_submits(make_app):
 
 
 @pytest.mark.asyncio
+async def test_shift_enter_inserts_newline_and_enter_submits(make_app):
+    provider = _ScriptedProvider([Message(role="assistant", content="收到")])
+    app, _ = make_app(provider)
+    async with app.run_test() as pilot:
+        _type(app, "第一行")
+        area = app.query_one(Composer).query_one("#composer-input", TextArea)
+        area.move_cursor(area.document.end)
+        await pilot.press("shift+enter")
+        area.insert("第二行")
+        await pilot.pause()
+
+        composer = app.query_one(Composer)
+        assert composer.text == "第一行\n第二行"
+        assert provider.requests == []
+        assert app.state == "idle"
+
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+
+        assert _entries(app) == ["你：第一行\n第二行", "助手：收到"]
+
+
+@pytest.mark.asyncio
 async def test_send_button_submits_task(make_app):
     provider = _ScriptedProvider([Message(role="assistant", content="收到")])
     app, _ = make_app(provider)
@@ -2104,7 +2127,7 @@ def test_run_tui_releases_runtime_when_run_raises(monkeypatch, tmp_path):
         "porry_agent.runtime.build_provider", lambda settings, specs: provider
     )
 
-    def boom_run(self):
+    def boom_run(self, **kwargs):
         raise RuntimeError("模拟 app.run() 崩溃")
 
     monkeypatch.setattr(PorryTui, "run", boom_run)
@@ -2114,6 +2137,30 @@ def test_run_tui_releases_runtime_when_run_raises(monkeypatch, tmp_path):
         run_tui(settings)
 
     assert provider.close_count == 1
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected_mouse"),
+    [("darwin", False), ("linux", True), ("win32", True)],
+)
+def test_run_tui_mouse_capture_follows_platform(
+    monkeypatch, tmp_path, platform, expected_mouse
+):
+    provider = _ScriptedProvider([])
+    monkeypatch.setattr(
+        "porry_agent.runtime.build_provider", lambda settings, specs: provider
+    )
+    captured_mouse: list[bool] = []
+
+    def fake_run(self, *, mouse=True):
+        captured_mouse.append(mouse)
+
+    monkeypatch.setattr(PorryTui, "run", fake_run)
+    monkeypatch.setattr(sys, "platform", platform)
+    settings = Settings(_env_file=None, model="mock", workspace_root=tmp_path)
+
+    assert run_tui(settings) == 0
+    assert captured_mouse == [expected_mouse]
 
 
 @pytest.mark.asyncio

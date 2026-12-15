@@ -50,7 +50,7 @@ STATE_LABELS: dict[TuiState, str] = {
 COPY_KEY = "Cmd+C" if sys.platform == "darwin" else "Ctrl+C"
 
 SHORTCUT_HINTS: dict[TuiState, str] = {
-    "idle": f"Enter 发送｜Ctrl+J 换行｜/clear 清空｜/retry 重试｜/copy 复制回复｜{COPY_KEY} 复制｜Ctrl+Q 退出",
+    "idle": f"Enter 发送｜Shift+Enter/Ctrl+J 换行｜/clear 清空｜/retry 重试｜/copy 复制回复｜{COPY_KEY} 复制｜Ctrl+Q 退出",
     "running": f"可继续输入草稿｜Esc 取消本轮｜{COPY_KEY} 复制｜Ctrl+Q 请求退出",
     "awaiting_approval": f"Enter 触发当前按钮｜Esc 取消本轮｜{COPY_KEY} 复制｜Ctrl+Q 请求退出",
     "cancelling": "正在取消当前轮次，等待工作线程收尾",
@@ -773,7 +773,8 @@ def run_tui(settings: Settings) -> int:
         )
     )
     try:
-        app.run()
+        # 关闭 macOS 鼠标捕获，保留终端原生选区，使 Cmd+C 可复制界面文本。
+        app.run(mouse=sys.platform != "darwin")
     finally:
         app.close_resources()
     return 0
