@@ -111,7 +111,6 @@ ASCII_WORD_CHARS = frozenset(ascii_letters + digits + "_-")
 LINE_BREAK_TABLE = str.maketrans("\n\r\t\v\f", "     ")
 _ENTRY_PREFIXES = {
     "user": ("> ",),
-    "assistant": ("助手：", "助手（未完成）："),
     "error": ("[错误]",),
     "notice": ("[提示]",),
 }
@@ -335,7 +334,7 @@ class AssistantEntry(Vertical):
     }
     """
 
-    def __init__(self, prefix: str = "助手：") -> None:
+    def __init__(self, prefix: str = "") -> None:
         super().__init__(classes="entry assistant")
         self._prefix = prefix
         self._source = ""
@@ -343,6 +342,7 @@ class AssistantEntry(Vertical):
         self._prefix_widget = Static(
             Text(prefix, style="bold"), classes="assistant-prefix"
         )
+        self._prefix_widget.display = bool(prefix)
         self._stream_widget = Static(self._body_text, classes="assistant-stream")
         self._markdown_widget: Markdown | None = None
 
@@ -352,7 +352,7 @@ class AssistantEntry(Vertical):
 
     @property
     def plain_text(self) -> str:
-        """返回带条目前缀的原始文本，供归档与复制使用。"""
+        """返回带状态前缀的原始文本，供归档与复制使用。"""
         return f"{self._prefix}{self._source}"
 
     @property
@@ -385,8 +385,9 @@ class AssistantEntry(Vertical):
 
     def fail(self) -> None:
         """保留纯文本正文，并将条目标记为未完成。"""
-        self._prefix = "助手（未完成）："
+        self._prefix = "（未完成）"
         self._prefix_widget.update(Text(self._prefix, style="bold"))
+        self._prefix_widget.display = True
         self.add_class("incomplete")
 
 

@@ -610,8 +610,8 @@ async def test_retry_resubmits_last_input_without_duplicate_user_entry(make_app)
         assert provider.requests[1][-1].content == "会失败的任务"
         entries = _entries(app)
         assert sum(entry.startswith("> ") for entry in entries) == 1
-        assert entries.count("助手（未完成）：未完成的输出") == 1
-        assert entries[-1] == "助手：重试成功"
+        assert entries.count("（未完成）未完成的输出") == 1
+        assert entries[-1] == "重试成功"
         assert app.query_one(Composer).text == ""
         assert app._last_turn_failed is False
 
@@ -780,7 +780,7 @@ async def test_send_streams_reply_into_single_entry(make_app):
         await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
-        assert _entries(app) == ["> 在吗", "助手：你好世界"]
+        assert _entries(app) == ["> 在吗", "你好世界"]
 
 
 @pytest.mark.asyncio
@@ -797,7 +797,7 @@ async def test_markdown_rendering_preserves_model_history_and_plain_text(make_ap
         assert app._history[-1].content == markdown
         assert provider.requests[0][-1].content == "显示 Markdown"
         entry = app.query_one(".assistant", AssistantEntry)
-        assert entry.plain_text == f"助手：{markdown}"
+        assert entry.plain_text == f"{markdown}"
         markdown_widget = entry.query_one(Markdown)
         assert markdown_widget.source == markdown
 
@@ -822,7 +822,7 @@ async def test_ctrl_j_inserts_newline_and_enter_submits(make_app):
         await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
-        assert _entries(app) == ["> 第一行\n第二行", "助手：收到"]
+        assert _entries(app) == ["> 第一行\n第二行", "收到"]
 
 
 @pytest.mark.asyncio
@@ -845,7 +845,7 @@ async def test_shift_enter_inserts_newline_and_enter_submits(make_app):
         await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
-        assert _entries(app) == ["> 第一行\n第二行", "助手：收到"]
+        assert _entries(app) == ["> 第一行\n第二行", "收到"]
 
 
 @pytest.mark.asyncio
@@ -910,7 +910,7 @@ async def test_tool_call_and_result_shown_without_empty_assistant_entry(make_app
         entries = _entries(app)
         assert entries[0] == "> 看看目录"
         assert entries[1].startswith('[工具] list_directory {"path": "."}')
-        assert entries[2] == "助手：目录已列出"
+        assert entries[2] == "目录已列出"
         assert len(entries) == 3
 
 
@@ -959,9 +959,9 @@ async def test_stream_buffer_flushes_before_tool_boundary(make_app):
         entries = _entries(app)
         assert entries[0] == "> 处理任务"
         assert entries[1].startswith("[思考] 先想一下")
-        assert entries[2] == "助手：处理中"
+        assert entries[2] == "处理中"
         assert entries[3].startswith('[工具] list_directory {"path": "."}')
-        assert entries[4] == "助手：完成"
+        assert entries[4] == "完成"
 
 
 @pytest.mark.asyncio
@@ -1000,7 +1000,7 @@ async def test_long_tool_result_stays_collapsed_until_expanded(make_app, tmp_pat
         assert _entries(app) == [
             "> 读文件",
             result.title,
-            "助手：读完了",
+            "读完了",
         ]
 
         result.collapsed = False
@@ -1108,7 +1108,7 @@ async def test_busy_state_ignores_second_submit(make_app):
         await _wait_until(pilot, lambda: app.state == "idle")
         await _wait_typing_drained(app, pilot)
 
-        assert _entries(app) == ["> 第一条", "助手：好的"]
+        assert _entries(app) == ["> 第一条", "好的"]
 
 
 @pytest.mark.asyncio
@@ -1164,7 +1164,7 @@ async def test_partial_failure_is_marked_and_kept_out_of_history(make_app):
 
         assert _entries(app) == [
             "> 会失败",
-            "助手（未完成）：已经输出但未完成",
+            "（未完成）已经输出但未完成",
             f"[提示] {FAILED_TURN_NOTICE}",
             "[错误] 模型请求失败：连接中断",
         ]
@@ -2320,7 +2320,7 @@ async def test_activity_line_covers_request_wait(make_app):
         gate.set()
         await _wait_until(pilot, lambda: app.state == "idle")
         await _wait_typing_drained(app, pilot)
-        assert _entries(app) == ["> 在吗", "助手：好的"]
+        assert _entries(app) == ["> 在吗", "好的"]
 
 
 @pytest.mark.asyncio
@@ -2359,7 +2359,7 @@ async def test_activity_line_shows_tool_phase_while_executing(make_app):
         released.set()
         await _wait_until(pilot, lambda: app.state == "idle")
         await _wait_typing_drained(app, pilot)
-        assert _entries(app)[-1] == "助手：完成"
+        assert _entries(app)[-1] == "完成"
         assert len(app.query_one(Transcript).query(".activity")) == 0
 
 
@@ -2429,7 +2429,7 @@ async def test_activity_line_shows_thinking_and_tool_name(make_app):
 
         assembling.set()
         await _wait_until(pilot, lambda: app.state == "idle")
-        assert _entries(app)[-1] == "助手：完成"
+        assert _entries(app)[-1] == "完成"
         assert len(app.query_one(Transcript).query(".activity")) == 0
 
 
@@ -2476,7 +2476,7 @@ async def test_activity_line_shows_clipped_reasoning_tail(make_app):
 
         second.set()
         await _wait_until(pilot, lambda: app.state == "idle")
-        assert _entries(app)[-1] == "助手：结论"
+        assert _entries(app)[-1] == "结论"
         assert len(app.query_one(Transcript).query(".activity")) == 0
 
         thinking = app.query_one(Transcript).query_one(Collapsible)

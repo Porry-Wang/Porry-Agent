@@ -193,7 +193,7 @@ async def test_transcript_keeps_markup_like_text_literal():
         transcript.end_assistant_message()
         await pilot.pause(0.5)
 
-        assert _entries(transcript) == ["助手：[bold]你好[/bold]"]
+        assert _entries(transcript) == ["[bold]你好[/bold]"]
 
 
 @pytest.mark.asyncio
@@ -206,7 +206,7 @@ async def test_assistant_markdown_stays_plain_while_streaming():
         await pilot.pause(0.8)
 
         entry = transcript.query_one(".assistant", AssistantEntry)
-        assert entry.plain_text == f"助手：{source}"
+        assert entry.plain_text == f"{source}"
         assert list(entry.query(Markdown)) == []
         assert entry.query_one(".assistant-stream", Static).content.plain == source
 
@@ -231,7 +231,7 @@ async def test_assistant_markdown_renders_structure_after_finish():
         transcript.end_assistant_message()
         await pilot.pause(0.8)
 
-        assert entry.plain_text == f"助手：{source}"
+        assert entry.plain_text == f"{source}"
         markdown = entry.query_one(Markdown)
         assert markdown.source == source
         assert entry.query_one(Markdown.BLOCKS["h1"])
@@ -279,7 +279,7 @@ async def test_failed_assistant_keeps_partial_markdown_literal():
         await pilot.pause()
 
         entry = transcript.query_one(".assistant.incomplete", AssistantEntry)
-        assert entry.plain_text == "助手（未完成）：# 半截标题\n`未闭合"
+        assert entry.plain_text == "（未完成）# 半截标题\n`未闭合"
         assert list(entry.query(Markdown)) == []
 
 
@@ -340,18 +340,11 @@ async def test_entry_prefixes_are_bold_without_changing_body_text():
 
         expected = {
             "user": ("> ", "[bold]用户原文[/bold]"),
-            "assistant": ("助手：", "助手正文"),
             "error": ("[错误]", " 错误正文"),
             "notice": ("[提示]", " 提示正文"),
         }
         for kind, (prefix, body) in expected.items():
             entry = transcript.query_one(f".{kind}")
-            if isinstance(entry, AssistantEntry):
-                assert entry.plain_text == f"{prefix}{body}"
-                prefix_content = entry.query_one(".assistant-prefix", Static).content
-                assert prefix_content.plain == prefix
-                assert prefix_content.get_style_at_offset(pilot.app.console, 0).bold
-                continue
             content = entry.content
             assert content.plain == f"{prefix}{body}"
             assert content.get_style_at_offset(pilot.app.console, 0).bold is True
@@ -359,6 +352,11 @@ async def test_entry_prefixes_are_bold_without_changing_body_text():
                 content.get_style_at_offset(pilot.app.console, len(prefix)).bold
                 is not True
             )
+
+        assistant = transcript.query_one(".assistant", AssistantEntry)
+        assert assistant.plain_text == "助手正文"
+        prefix_widget = assistant.query_one(".assistant-prefix", Static)
+        assert prefix_widget.display is False
 
 
 @pytest.mark.asyncio
@@ -398,7 +396,7 @@ async def test_semantic_entry_styles_do_not_rely_on_color_alone():
         ).styles.color
         assert _entries(transcript)[:4] == [
             "> 用户消息",
-            "助手：助手消息",
+            "助手消息",
             "[错误] 错误消息",
             "[提示] 提示消息",
         ]
@@ -540,7 +538,7 @@ async def test_transcript_streams_fragments_into_one_entry():
         transcript.end_assistant_message()
         transcript.add_error("出错了")
 
-        assert _entries(transcript) == ["> 在吗", "助手：你好", "[错误] 出错了"]
+        assert _entries(transcript) == ["> 在吗", "你好", "[错误] 出错了"]
 
 
 @pytest.mark.asyncio
@@ -549,7 +547,7 @@ async def test_transcript_append_without_begin_starts_entry():
         transcript = pilot.app.query_one(Transcript)
         transcript.append_assistant_text("直接来")
 
-        assert _entries(transcript) == ["助手：直接来"]
+        assert _entries(transcript) == ["直接来"]
 
 
 @pytest.mark.asyncio
@@ -558,15 +556,15 @@ async def test_assistant_first_fragment_paints_at_once_then_batches():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
         transcript.append_assistant_text("开头")
-        assert _entries(transcript) == ["助手：开头"]
+        assert _entries(transcript) == ["开头"]
 
         transcript.append_assistant_text("第二段")
         assert transcript._assistant_pending == "第二段"
         assert transcript._assistant_timer is not None
-        assert _entries(transcript) == ["助手：开头"]
+        assert _entries(transcript) == ["开头"]
 
         await pilot.pause(0.15)
-        assert _entries(transcript) == ["助手：开头第二段"]
+        assert _entries(transcript) == ["开头第二段"]
         assert transcript._assistant_pending == ""
 
 
@@ -576,11 +574,11 @@ async def test_assistant_types_a_few_chars_per_beat():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)
         transcript.append_assistant_text("一二三四五六七八九十")
-        assert _entries(transcript) == ["助手：一二三"]
+        assert _entries(transcript) == ["一二三"]
         assert transcript._assistant_pending == "四五六七八九十"
 
         await pilot.pause(0.3)
-        assert _entries(transcript) == ["助手：一二三四五六七八九十"]
+        assert _entries(transcript) == ["一二三四五六七八九十"]
         assert transcript._assistant_timer is None
 
 
@@ -614,7 +612,7 @@ async def test_end_assistant_keeps_typing_and_new_entry_forces_settle():
         assert transcript._assistant_timer is None
         assert transcript._assistant_pending == ""
         assert _entries(transcript) == [
-            "助手：开头后面还有一长串没打完的字",
+            "开头后面还有一长串没打完的字",
             "[工具] read_file {}",
         ]
 
@@ -631,7 +629,7 @@ async def test_append_after_end_starts_new_entry_after_settling_old():
         transcript.append_assistant_text("新一轮")
         await pilot.pause(0.3)
 
-        assert _entries(transcript) == ["助手：甲乙丙丁", "助手：新一轮"]
+        assert _entries(transcript) == ["甲乙丙丁", "新一轮"]
 
 
 @pytest.mark.asyncio
@@ -657,8 +655,11 @@ async def test_failed_assistant_marks_partial_output_incomplete():
         await pilot.pause()
 
         entry = transcript.query_one(".assistant", AssistantEntry)
-        assert entry.plain_text == f"助手（未完成）：{partial}"
-        prefix = entry.query_one(".assistant-prefix", Static).content
+        assert entry.plain_text == f"（未完成）{partial}"
+        prefix_widget = entry.query_one(".assistant-prefix", Static)
+        assert prefix_widget.display is True
+        prefix = prefix_widget.content
+        assert prefix.plain == "（未完成）"
         assert prefix.get_style_at_offset(pilot.app.console, 0).bold is True
         assert list(entry.query(Markdown)) == []
         assert "incomplete" in entry.classes
@@ -672,8 +673,8 @@ async def test_failed_assistant_marks_partial_output_incomplete():
         await pilot.pause(0.3)
 
         assert _entries(transcript) == [
-            f"助手（未完成）：{partial}",
-            "助手：新的回答",
+            f"（未完成）{partial}",
+            "新的回答",
         ]
         assert "incomplete" not in list(transcript.query(".assistant"))[-1].classes
 
@@ -689,9 +690,9 @@ async def test_transcript_closes_assistant_before_new_entries():
         await pilot.pause(0.3)
 
         assert _entries(transcript) == [
-            "助手：我先看看目录",
+            "我先看看目录",
             '[工具] list_directory {"path": "."} a.py',
-            "助手：目录已列出",
+            "目录已列出",
         ]
 
 
@@ -1088,7 +1089,7 @@ async def test_transcript_archives_assistant_markdown_source(tmp_path):
             for line in archive_path.read_text(encoding="utf-8").splitlines()
         ]
         assert records[0]["kind"] == "assistant"
-        assert records[0]["body"] == f"助手：{source}"
+        assert records[0]["body"] == f"{source}"
 
 
 @pytest.mark.asyncio
@@ -1110,7 +1111,7 @@ async def test_transcript_protects_current_assistant_and_pending_tool(tmp_path):
         assert len(transcript._entries) == MAX_TRANSCRIPT_ENTRIES
         assert assistant in transcript._entries
         assert transcript._pending_tool in transcript._entries
-        assert assistant.plain_text == "助手：当前回答"
+        assert assistant.plain_text == "当前回答"
         assert _entries(transcript)[-1] == "[提示] 新提示 4"
 
 
@@ -1128,7 +1129,7 @@ async def test_assistant_streaming_reuses_fragments_and_rich_text():
         assert transcript._assistant.stream_text is rendered
         assert entry.stream_text is rendered
         assert "".join(transcript._assistant_fragments) == "开头后续内容"
-        assert entry.plain_text == "助手：开头后续内容"
+        assert entry.plain_text == "开头后续内容"
 
 
 def test_transcript_archive_rotates_and_keeps_backups(tmp_path):
@@ -1315,11 +1316,11 @@ async def test_terminal_entry_drops_activity_line_and_keeps_it_last():
         await pilot.pause(0.5)
 
         assert len(transcript.query(".activity")) == 0
-        assert _entries(transcript) == ["助手：你好"]
+        assert _entries(transcript) == ["你好"]
 
         transcript.add_notice("已达最大轮数")
         await pilot.pause()
-        assert _entries(transcript) == ["助手：你好", "[提示] 已达最大轮数"]
+        assert _entries(transcript) == ["你好", "[提示] 已达最大轮数"]
 
 
 @pytest.mark.asyncio
@@ -1609,10 +1610,9 @@ async def test_running_and_finished_turn_keep_common_left_edge_and_turn_spacing(
         assert lines[3] == ""
         assert lines[4].startswith(" ▶ [思考] ")
         assert lines[5] == ""
-        assert lines[6] == " │ 助手："
-        assert lines[7] == " │ 春风又绿江南岸，明月何时照我还。"
-        assert [len(line) - len(line.lstrip()) for line in lines[2:8] if line] == [
-            1,
+        assert lines[6] == " │ 春风又绿江南岸，明月何时照我还。"
+        assert lines[7] == ""
+        assert [len(line) - len(line.lstrip()) for line in lines[2:7] if line] == [
             1,
             1,
             1,
@@ -1622,25 +1622,24 @@ async def test_running_and_finished_turn_keep_common_left_edge_and_turn_spacing(
         await pilot.pause(0.8)
 
         lines = _rendered_lines(app)
-        assert lines[2:8] == [
+        assert lines[2:7] == [
             " > 给我200字的诗歌",
             "",
             " ▶ [思考] 先分析用户需要的诗歌主题和字数限制，再组织语言。",
             "",
-            " │ 助手：",
             " │ 春风又绿江南岸，明月何时照我还。",
         ]
-        assert lines[8] == ""
+        assert lines[7] == ""
 
         transcript.add_user_message("再来一首")
         await pilot.pause(0.3)
 
         lines = _rendered_lines(app)
-        assert lines[7] == " │ 春风又绿江南岸，明月何时照我还。"
-        assert lines[8] == ""
-        assert lines[9].startswith(" ▔")
-        assert set(lines[9].strip()) == {"▔"}
-        assert lines[10] == " > 再来一首"
+        assert lines[6] == " │ 春风又绿江南岸，明月何时照我还。"
+        assert lines[7] == ""
+        assert lines[8].startswith(" ▔")
+        assert set(lines[8].strip()) == {"▔"}
+        assert lines[9] == " > 再来一首"
 
 
 @pytest.mark.asyncio
