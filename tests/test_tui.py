@@ -1823,7 +1823,7 @@ async def test_escape_cancels_turn_and_allows_next_turn(make_app):
 
 
 @pytest.mark.asyncio
-async def test_escape_during_approval_cancels_turn_and_returns_idle(make_app):
+async def test_escape_during_approval_denies_without_cancelling_turn(make_app):
     decisions: list[bool] = []
     provider = _ScriptedProvider(
         [
@@ -1831,7 +1831,8 @@ async def test_escape_during_approval_cancels_turn_and_returns_idle(make_app):
                 role="assistant",
                 content="",
                 tool_calls=[ToolCall(id="c1", name="needs_approval", arguments="{}")],
-            )
+            ),
+            Message(role="assistant", content="已拒绝，改做别的"),
         ]
     )
     app, runtime = make_app(provider)
@@ -1845,9 +1846,8 @@ async def test_escape_during_approval_cancels_turn_and_returns_idle(make_app):
 
         assert decisions == [False]
         assert app.query_one(Composer).display is True
-        assert provider.close_count == 0
-        assert len(provider.requests) == 1
-        assert f"[提示] {CANCEL_NOTICE}" in _entries(app)
+        assert len(provider.requests) == 2
+        assert f"[提示] {CANCEL_NOTICE}" not in _entries(app)
         assert not any(entry.startswith("[错误]") for entry in _entries(app))
 
 

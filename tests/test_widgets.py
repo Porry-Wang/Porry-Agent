@@ -11,7 +11,6 @@ from porry_agent.command_runner import CommandRequest
 from porry_agent.tools import ToolResult
 from porryagent_app.transcript_archive import TranscriptArchive
 from porryagent_app.widgets import (
-    APPROVAL_ESCAPE_HINT,
     ASSISTANT_MAX_CHARS_PER_TICK,
     FOLLOW_BOTTOM_TOLERANCE,
     MAX_ACTIVITY_DETAIL,
@@ -1277,8 +1276,8 @@ async def test_approval_dialog_docks_to_bottom_at_full_width(width):
         assert dialog.region.x == 1
         assert dialog.region.width == width - 2
         assert dialog.region.bottom == screen.size.height
-        assert screen.query_one("#approval-header").region.y == dialog.region.y
-        assert screen.query_one("#approval-rule").region.y == dialog.region.y + 1
+        assert screen.query_one("#approval-header").region.y == dialog.region.y + 1
+        assert screen.query_one("#approval-rule").region.y == dialog.region.y + 2
 
 
 @pytest.mark.asyncio
@@ -1293,7 +1292,7 @@ async def test_approval_screen_shows_request_and_warning():
         assert "git status" in text
         assert "('git', 'status')" not in text
         assert SANDBOX_WARNING in text
-        assert APPROVAL_ESCAPE_HINT in text
+        assert "允许执行该命令？" in text
         assert "❯ 1. 拒绝" in text
         assert "2. 允许" in text
 

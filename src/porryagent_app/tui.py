@@ -376,16 +376,16 @@ class PorryTui(App[None]):
         self._start_agent_turn(original_text, retry=True)
 
     def action_cancel_turn(self) -> None:
-        if not isinstance(self.screen, ApprovalScreen):
-            if self._composer.dismiss_suggestions():
-                return
+        if isinstance(self.screen, ApprovalScreen):
+            self.screen.action_deny()
+            return
+        if self._composer.dismiss_suggestions():
+            return
         if self._state not in {"running", "awaiting_approval"}:
             return
         logger.info("turn_cancel_requested")
         self._stop.set()
         self._apply_state("cancelling")
-        if isinstance(self.screen, ApprovalScreen):
-            self.screen.dismiss(False)
 
     def action_help_quit(self) -> None:
         """屏蔽 Textual 继承的 Ctrl+C 退出提示，Ctrl+C 只保留复制语义。"""

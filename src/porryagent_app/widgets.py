@@ -66,7 +66,6 @@ def _matching_slash_commands(text: str) -> tuple[tuple[str, str], ...]:
 
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 WRITE_WARNING = "文件变更会直接修改工作区；请确认路径、摘要与差异。"
-APPROVAL_ESCAPE_HINT = "Esc 取消本轮"
 APPROVAL_OPTIONS: tuple[tuple[str, bool], ...] = (("拒绝", False), ("允许", True))
 COMPACT_APPROVAL_HEIGHT = 10
 TINY_APPROVAL_HEIGHT = 6
@@ -1437,6 +1436,7 @@ class ApprovalScreen(ModalScreen[bool]):
     }
     ApprovalScreen #approval-header {
         height: 1;
+        margin-top: 1;
     }
     ApprovalScreen #approval-title {
         width: 1fr;
@@ -1469,26 +1469,20 @@ class ApprovalScreen(ModalScreen[bool]):
         height: auto;
         text-wrap: wrap;
     }
-    ApprovalScreen #approval-meta,
+    ApprovalScreen #approval-tool,
+    ApprovalScreen #approval-file,
+    ApprovalScreen #approval-cwd,
     ApprovalScreen #approval-warning {
         height: 1;
         color: $text-muted;
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
-    ApprovalScreen #approval-question-row {
+    ApprovalScreen #approval-question {
         height: 1;
         margin-bottom: 1;
-    }
-    ApprovalScreen #approval-question {
-        width: 1fr;
         text-wrap: nowrap;
         text-overflow: ellipsis;
-    }
-    ApprovalScreen #approval-escape {
-        width: auto;
-        color: ansi_bright_black;
-        text-wrap: nowrap;
     }
     ApprovalScreen #approval-options {
         dock: bottom;
@@ -1502,7 +1496,12 @@ class ApprovalScreen(ModalScreen[bool]):
     ApprovalScreen #approval-options Static.selected {
         text-style: bold;
     }
-    ApprovalScreen.compact #approval-meta,
+    ApprovalScreen.compact #approval-header {
+        margin-top: 0;
+    }
+    ApprovalScreen.compact #approval-tool,
+    ApprovalScreen.compact #approval-file,
+    ApprovalScreen.compact #approval-cwd,
     ApprovalScreen.compact #approval-warning {
         display: none;
     }
@@ -1513,7 +1512,7 @@ class ApprovalScreen(ModalScreen[bool]):
         padding: 0;
     }
     ApprovalScreen.tiny #approval-rule,
-    ApprovalScreen.tiny #approval-question-row {
+    ApprovalScreen.tiny #approval-question {
         display: none;
     }
     """
@@ -1544,13 +1543,11 @@ class ApprovalScreen(ModalScreen[bool]):
         is_write = isinstance(self._request, WriteApprovalRequest)
         with Vertical(id="approval-dialog"):
             with Horizontal(id="approval-header"):
-                yield Static(
-                    Text("[审批] 写入文件？" if is_write else "[审批] 执行命令？"),
-                    id="approval-title",
-                )
+                yield Static(Text("[审批] 需要授权"), id="approval-title")
                 yield Static(Text(""), id="approval-countdown")
             yield Rule(id="approval-rule")
-            yield Static(Text(self._meta_line()), id="approval-meta")
+            for widget_id, part in self._meta_parts():
+                yield Static(Text(part), id=widget_id)
             yield Static(
                 Text(WRITE_WARNING if is_write else SANDBOX_WARNING),
                 id="approval-warning",
@@ -1571,24 +1568,22 @@ class ApprovalScreen(ModalScreen[bool]):
                         id="approval-command",
                     )
             preview.can_focus = False
-            with Horizontal(id="approval-question-row"):
-                yield Static(
-                    Text("允许应用该文件变更？" if is_write else "允许执行该命令？"),
-                    id="approval-question",
-                )
-                yield Static(Text(APPROVAL_ESCAPE_HINT), id="approval-escape")
+            yield Static(
+                Text("允许应用该文件变更？" if is_write else "允许执行该命令？"),
+                id="approval-question",
+            )
             with Vertical(id="approval-options"):
                 for index in range(len(APPROVAL_OPTIONS)):
                     yield Static(Text(""), id=f"approval-option-{index}")
 
-    def _meta_line(self) -> str:
+    def _meta_parts(self) -> tuple[tuple[str, str], ...]:
         argv = self._request.argv
         is_write = isinstance(self._request, WriteApprovalRequest)
-        parts = [f"工具：{argv[0] if is_write else 'run_command'}"]
+        parts = [("approval-tool", f"工具：{argv[0] if is_write else 'run_command'}")]
         if is_write and len(argv) > 1:
-            parts.append(f"文件：{argv[1]}")
-        parts.append(f"工作目录：{self._request.cwd}")
-        return redact_text("｜".join(parts))
+            parts.append(("approval-file", f"文件：{argv[1]}"))
+        parts.append(("approval-cwd", f"工作目录：{self._request.cwd}"))
+        return tuple((widget_id, redact_text(text)) for widget_id, text in parts)
 
     def on_mount(self) -> None:
         self._timer = self.set_interval(0.25, self._refresh_countdown)
