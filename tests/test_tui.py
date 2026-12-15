@@ -2122,8 +2122,10 @@ async def test_copy_feedback_when_local_clipboard_unavailable(make_app, monkeypa
 
         assert notifications
         message, kwargs = notifications[-1]
-        assert message.startswith("已向终端发送")
+        assert message.startswith("系统剪贴板不可用")
         assert "已复制" not in message
+        assert "OSC 52" not in message
+        assert "复制按钮" not in message
         assert kwargs.get("severity") == "warning"
 
 

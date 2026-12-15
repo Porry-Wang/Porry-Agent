@@ -463,8 +463,8 @@ class PorryTui(App[None]):
             self.notify(f"已复制{target}到系统剪贴板。")
         else:
             self.notify(
-                f"已向终端发送{target}的复制请求；"
-                "若当前终端不支持 OSC 52，请改用条目复制按钮或终端原生选区。",
+                f"系统剪贴板不可用，已把{target}交给终端；"
+                "按 Ctrl+C 进入复制模式后用终端选区复制。",
                 severity="warning",
             )
 
