@@ -1144,6 +1144,9 @@ class Composer(Vertical):
     Composer TextArea:focus {
         border: none;
     }
+    Composer TextArea .text-area--placeholder {
+        color: ansi_bright_black;
+    }
     """
 
     def __init__(self) -> None:
