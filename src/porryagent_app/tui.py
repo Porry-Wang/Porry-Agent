@@ -477,7 +477,6 @@ class PorryTui(App[None]):
     def _apply_state(self, state: TuiState) -> None:
         self._state = state
         self._status_bar.set_state(state, STATE_LABELS[state])
-        self._composer.set_send_enabled(state == "idle")
         if state == "idle":
             self._composer.focus_input()
         self._shortcut_hint.update(Text(SHORTCUT_HINTS[state]))

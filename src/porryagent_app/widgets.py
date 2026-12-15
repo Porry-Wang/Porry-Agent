@@ -396,12 +396,12 @@ class Transcript(VerticalScroll):
     Transcript .user {
         background: $surface;
         padding: 0 1;
-        margin: 1 0;
+        margin: 1 0 0 0;
     }
     Transcript .assistant {
         border-left: solid $accent;
         padding-left: 1;
-        margin: 1 0;
+        margin: 1 0 0 0;
     }
     Transcript .error {
         color: $error;
@@ -427,6 +427,10 @@ class Transcript(VerticalScroll):
         padding-bottom: 0;
         padding-left: 0;
         border-top: none;
+    }
+    Transcript Collapsible:ansi {
+        border-top: none;
+        background: transparent;
     }
     Transcript Collapsible > Contents {
         padding: 0 0 0 2;
@@ -460,13 +464,29 @@ class Transcript(VerticalScroll):
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
-    Transcript #transcript-follow {
+    Transcript #transcript-follow-bar {
         dock: bottom;
-        align-horizontal: right;
-        width: auto;
-        min-width: 12;
+        width: 100%;
         height: 1;
-        padding: 0 1;
+        align-horizontal: center;
+        background: transparent;
+    }
+    Transcript #transcript-follow {
+        width: 3;
+        min-width: 0;
+        height: 1;
+        padding: 0;
+        border: none !important;
+        background: transparent !important;
+        color: $accent;
+        text-style: bold;
+        content-align: center middle;
+    }
+    Transcript #transcript-follow:hover,
+    Transcript #transcript-follow:focus {
+        color: $foreground;
+        border: none !important;
+        background: transparent !important;
     }
     """
 
@@ -479,6 +499,7 @@ class Transcript(VerticalScroll):
         self._archive_notice: Static | None = None
         self._trim_scheduled = False
         self._follow_output = True
+        self._follow_bar: Horizontal | None = None
         self._follow_button: Button | None = None
         self._assistant: AssistantEntry | None = None
         self._assistant_fragments: list[str] = []
@@ -513,12 +534,15 @@ class Transcript(VerticalScroll):
 
     def compose(self) -> ComposeResult:
         yield Static("", id="transcript-archive")
-        yield Button("回到底部", id="transcript-follow", compact=True, flat=True)
+        with Horizontal(id="transcript-follow-bar"):
+            yield Button("↓", id="transcript-follow", compact=True, flat=True)
 
     def on_mount(self) -> None:
         self._archive_notice = self.query_one("#transcript-archive", Static)
         self._archive_notice.display = False
+        self._follow_bar = self.query_one("#transcript-follow-bar", Horizontal)
         self._follow_button = self.query_one("#transcript-follow", Button)
+        self._follow_bar.display = False
         self._follow_button.display = False
 
     def begin_turn(self) -> None:
@@ -590,6 +614,8 @@ class Transcript(VerticalScroll):
 
     def _set_follow_output(self, follow: bool) -> None:
         self._follow_output = follow
+        if self._follow_bar is not None:
+            self._follow_bar.display = not follow
         if self._follow_button is not None:
             self._follow_button.display = not follow
 
@@ -1029,7 +1055,7 @@ class ComposerInput(TextArea):
 
 
 class Composer(Vertical):
-    """底部输入区：斜杠命令候选、带边框输入框与发送按钮。"""
+    """底部输入区：斜杠命令候选与带边框输入框。"""
 
     class Submitted(Message):
         """用户提交当前任务。"""
@@ -1070,9 +1096,6 @@ class Composer(Vertical):
     Composer TextArea:focus {
         border: none;
     }
-    Composer #composer-send {
-        width: 12;
-    }
     """
 
     def __init__(self) -> None:
@@ -1089,7 +1112,6 @@ class Composer(Vertical):
                     id="composer-input",
                     placeholder="输入任务，Enter 发送 / Ctrl+J 换行",
                 )
-        yield Button("发送", id="composer-send")
 
     def on_mount(self) -> None:
         self._update_input_height()
@@ -1186,22 +1208,9 @@ class Composer(Vertical):
         self.clear_input()
         return text
 
-    def set_enabled(self, enabled: bool) -> None:
-        """启用或禁用输入与发送。"""
-        self.query_one("#composer-input", TextArea).disabled = not enabled
-        self.query_one("#composer-send", Button).disabled = not enabled
-
-    def set_send_enabled(self, enabled: bool) -> None:
-        """只控制发送按钮，运行期间仍可编辑草稿。"""
-        self.query_one("#composer-send", Button).disabled = not enabled
-
     def focus_input(self) -> None:
         """把键盘焦点放回输入框。"""
         self.query_one("#composer-input", TextArea).focus()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "composer-send":
-            self.post_message(self.Submitted())
 
 
 class ApprovalScreen(ModalScreen[bool]):

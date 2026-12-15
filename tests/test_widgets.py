@@ -351,7 +351,10 @@ async def test_semantic_entry_styles_do_not_rely_on_color_alone():
 
         assert user.styles.background != notice.styles.background
         assert user.styles.margin.top == 1
+        assert user.styles.margin.bottom == 0
         assert assistant.styles.border_left[0] == "solid"
+        assert assistant.styles.margin.top == 1
+        assert assistant.styles.margin.bottom == 0
         assert error.rich_style.color != notice.rich_style.color
         assert success.rich_style.color != failure.rich_style.color
         assert _entries(transcript)[:4] == [
@@ -377,8 +380,19 @@ async def test_transcript_preserves_reading_position_and_offers_follow_button():
         await pilot.press("up")
         await pilot.pause(0.3)
         button = transcript.query_one("#transcript-follow", Button)
+        bar = transcript.query_one("#transcript-follow-bar")
         assert transcript._follow_output is False
         assert button.display is True
+        assert bar.display is True
+        assert button.label.plain == "↓"
+        assert button.styles.border_top[0] == ""
+        assert button.styles.border_bottom[0] == ""
+        assert button.styles.border_left[0] == ""
+        assert button.styles.border_right[0] == ""
+        assert button.styles.background.a == 0
+        button_center = button.region.x + button.region.width / 2
+        bar_center = bar.region.x + bar.region.width / 2
+        assert abs(button_center - bar_center) <= 0.5
         paused_y = transcript.scroll_y
         assert paused_y < transcript.max_scroll_y
 
@@ -391,6 +405,7 @@ async def test_transcript_preserves_reading_position_and_offers_follow_button():
         await pilot.pause()
         assert transcript._follow_output is True
         assert button.display is False
+        assert bar.display is False
         assert transcript.scroll_y == transcript.max_scroll_y
 
         transcript.add_notice("恢复跟随后收到的新消息")
@@ -1030,7 +1045,7 @@ async def test_composer_set_and_clear_input_text():
 
 
 @pytest.mark.asyncio
-async def test_composer_send_button_posts_submitted():
+async def test_composer_has_no_send_button_and_enter_posts_submitted():
     submitted: list[Composer.Submitted] = []
 
     class Host(_WidgetsHost):
@@ -1038,42 +1053,16 @@ async def test_composer_send_button_posts_submitted():
             submitted.append(event)
 
     async with Host().run_test() as pilot:
-        await pilot.click("#composer-send")
+        composer = pilot.app.query_one(Composer)
+        assert len(composer.query("#composer-send")) == 0
+        area = composer.query_one("#composer-input", TextArea)
+        area.focus()
+        area.load_text("按钮发送")
+        await pilot.pause()
+        await pilot.press("enter")
         await pilot.pause()
 
     assert len(submitted) == 1
-
-
-@pytest.mark.asyncio
-async def test_composer_set_enabled_disables_input_and_send():
-    async with _WidgetsHost().run_test() as pilot:
-        composer = pilot.app.query_one(Composer)
-        composer.set_enabled(False)
-
-        assert composer.query_one("#composer-input", TextArea).disabled is True
-        assert composer.query_one("#composer-send", Button).disabled is True
-
-        composer.set_enabled(True)
-
-        assert composer.query_one("#composer-input", TextArea).disabled is False
-        assert composer.query_one("#composer-send", Button).disabled is False
-
-
-@pytest.mark.asyncio
-async def test_composer_set_send_enabled_keeps_input_editable():
-    async with _WidgetsHost().run_test() as pilot:
-        composer = pilot.app.query_one(Composer)
-        area = composer.query_one("#composer-input", TextArea)
-        area.load_text("草稿")
-        composer.set_send_enabled(False)
-
-        assert composer.query_one("#composer-send", Button).disabled is True
-        assert area.disabled is False
-        assert composer.text == "草稿"
-
-        composer.set_send_enabled(True)
-        assert composer.query_one("#composer-send", Button).disabled is False
-        assert area.disabled is False
 
 
 @pytest.mark.asyncio
@@ -1358,6 +1347,7 @@ async def test_composer_renders_prompt_and_horizontal_borders():
         frame = composer.query_one("#composer-frame")
         area = composer.query_one("#composer-input", TextArea)
 
+        assert len(composer.query("#composer-send")) == 0
         assert _plain(prompt) == ">"
         assert area.placeholder == "输入任务，Enter 发送 / Ctrl+J 换行"
         assert frame.styles.border_top[0] == "solid"
@@ -1366,6 +1356,33 @@ async def test_composer_renders_prompt_and_horizontal_borders():
         assert not frame.styles.border_right[0]
         assert prompt.region.y == area.region.y
         assert prompt.region.x < area.region.x
+
+
+@pytest.mark.asyncio
+async def test_transcript_spacing_and_ansi_collapsible_have_no_residual_chrome():
+    class AnsiHost(_WidgetsHost):
+        theme = "ansi-dark"
+
+    async with AnsiHost().run_test(size=(80, 24)) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_user_message("你好")
+        transcript.append_reasoning("再想一步")
+        transcript.clear_activity()
+        transcript.begin_assistant_message()
+        transcript.append_assistant_text("你好！")
+        transcript.end_assistant_message()
+        await pilot.pause(0.8)
+
+        user = transcript.query_one(".user", Static)
+        reasoning = transcript.query_one(".reasoning", Collapsible)
+        assistant = transcript.query_one(".assistant", AssistantEntry)
+
+        assert user.styles.margin.top == 1
+        assert user.styles.margin.bottom == 0
+        assert assistant.styles.margin.top == 1
+        assert assistant.styles.margin.bottom == 0
+        assert reasoning.styles.border_top[0] == ""
+        assert reasoning.styles.background.a == 0
 
 
 @pytest.mark.asyncio

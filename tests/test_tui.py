@@ -512,7 +512,6 @@ async def test_running_turn_keeps_editable_draft_and_ignores_enter(make_app):
         composer = app.query_one(Composer)
         area = composer.query_one("#composer-input", TextArea)
         assert area.disabled is False
-        assert composer.query_one("#composer-send").disabled is True
 
         _type(app, "下一条草稿")
         await pilot.press("enter")
@@ -526,7 +525,6 @@ async def test_running_turn_keeps_editable_draft_and_ignores_enter(make_app):
         gate.set()
         await _wait_until(pilot, lambda: app.state == "idle")
         assert composer.text == "下一条草稿"
-        assert composer.query_one("#composer-send").disabled is False
 
 
 @pytest.mark.asyncio
@@ -876,15 +874,13 @@ async def test_page_keys_scroll_transcript_while_composer_focused(make_app):
 
 
 @pytest.mark.asyncio
-async def test_send_button_submits_task(make_app):
-    provider = _ScriptedProvider([Message(role="assistant", content="收到")])
-    app, _ = make_app(provider)
+async def test_composer_has_no_send_button(make_app):
+    app, _ = make_app(_ScriptedProvider([]))
     async with app.run_test() as pilot:
-        _type(app, "按钮发送")
-        await pilot.click("#composer-send")
-        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
-
-        assert _entries(app) == ["你：按钮发送", "助手：收到"]
+        await pilot.pause()
+        composer = app.query_one(Composer)
+        assert len(composer.query("#composer-send")) == 0
+        assert composer.query_one("#composer-input", TextArea).has_focus
 
 
 @pytest.mark.asyncio
@@ -1231,7 +1227,6 @@ async def test_approval_allow_runs_tool(make_app):
         assert app.query_one(StatusBar).has_class("state-awaiting-approval")
         composer = app.query_one(Composer)
         assert composer.query_one("#composer-input", TextArea).disabled is False
-        assert composer.query_one("#composer-send").disabled is True
 
         await pilot.click("#approval-allow")
         await _wait_until(pilot, lambda: app.state == "idle")
