@@ -21,7 +21,7 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import Button, Collapsible, Label, Markdown, Static, TextArea
+from textual.widgets import Button, Collapsible, Markdown, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.tools import ToolResult, WriteApprovalRequest
@@ -66,6 +66,7 @@ def _matching_slash_commands(text: str) -> tuple[tuple[str, str], ...]:
 
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 WRITE_WARNING = "文件变更会直接修改工作区；请确认路径、摘要与差异。"
+APPROVAL_KEYS_HINT = "Enter 拒绝｜A 允许｜Esc 取消本轮"
 REDACTED = "[已脱敏]"
 
 _PRIVATE_KEY_RE = re.compile(
@@ -209,14 +210,6 @@ def _format_command(argv: tuple[str, ...]) -> str:
     if os.name == "nt":
         return subprocess.list2cmdline(argv)
     return shlex.join(argv)
-
-
-def _approval_risk_summary(request: CommandRequest) -> str:
-    """生成不猜测命令语义的保守风险摘要。"""
-    return (
-        f"风险摘要：{len(request.argv)} 个参数；命令副作用尚未验证，"
-        "请确认命令、参数与工作目录。"
-    )
 
 
 def _collapsed_title(tag: str, content: str) -> str:
@@ -1418,28 +1411,43 @@ class Composer(Vertical):
 class ApprovalScreen(ModalScreen[bool]):
     """命令或文件变更审批窗口：默认拒绝，超时自动关闭；在 PorryTui 中 Esc 取消整轮。"""
 
-    BINDINGS = [Binding("escape", "deny", "拒绝")]
+    BINDINGS = [
+        Binding("escape", "deny", "拒绝"),
+        Binding("enter", "deny", "拒绝", show=False),
+        Binding("a,A", "allow", "允许", show=False),
+    ]
 
     DEFAULT_CSS = """
     ApprovalScreen {
-        align: center middle;
+        padding: 0 1;
     }
     ApprovalScreen #approval-dialog {
-        width: 80%;
-        max-width: 100;
-        height: 80%;
-        max-height: 90%;
-        padding: 1 2;
+        dock: bottom;
+        width: 100%;
+        height: auto;
+        max-height: 100%;
+        padding: 0 1;
         background: $surface;
-        border: thick $background 80%;
+        border-left: solid $warning;
+    }
+    ApprovalScreen #approval-header {
+        height: 1;
+    }
+    ApprovalScreen #approval-title {
+        width: 1fr;
+        text-style: bold;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    ApprovalScreen #approval-countdown {
+        width: auto;
+        color: $text-muted;
+        text-wrap: nowrap;
     }
     ApprovalScreen #approval-preview {
-        height: 1fr;
-        min-height: 3;
+        height: auto;
         max-height: 14;
         overflow-y: auto;
-        border: solid $background 60%;
-        padding: 0 1;
     }
     ApprovalScreen #approval-command,
     ApprovalScreen #approval-summary,
@@ -1447,12 +1455,21 @@ class ApprovalScreen(ModalScreen[bool]):
         height: auto;
         text-wrap: wrap;
     }
-    ApprovalScreen #approval-countdown {
-        color: $text-muted;
-    }
-    ApprovalScreen #approval-buttons {
+    ApprovalScreen #approval-cwd,
+    ApprovalScreen #approval-warning {
         height: auto;
-        align: right middle;
+        color: $text-muted;
+        text-wrap: wrap;
+    }
+    ApprovalScreen #approval-warning {
+        margin-bottom: 1;
+    }
+    ApprovalScreen #approval-keys {
+        dock: bottom;
+        height: 1;
+        color: ansi_bright_black;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
     """
 
@@ -1478,70 +1495,56 @@ class ApprovalScreen(ModalScreen[bool]):
         self.timed_out = False
 
     def compose(self) -> ComposeResult:
+        is_write = isinstance(self._request, WriteApprovalRequest)
         with Vertical(id="approval-dialog"):
-            is_write = isinstance(self._request, WriteApprovalRequest)
-            yield Label("允许应用该文件变更？" if is_write else "允许执行该命令？")
-            yield Static(Text(f"工作目录：{redact_text(self._request.cwd)}"))
+            with Horizontal(id="approval-header"):
+                yield Static(
+                    Text("[审批] 写入文件？" if is_write else "[审批] 执行命令？"),
+                    id="approval-title",
+                )
+                yield Static(Text(""), id="approval-countdown")
             with VerticalScroll(id="approval-preview"):
                 if is_write:
                     request = self._request
-                    yield Static(Text("变更摘要："))
                     yield Static(
                         Text(redact_text(request.summary)), id="approval-summary"
                     )
-                    yield Static(Text("差异预览："))
                     yield Static(Text(redact_text(request.diff)), id="approval-diff")
                 else:
-                    yield Static(Text("命令（引用已还原）："))
                     yield Static(
                         Text(redact_text(_format_command(self._request.argv))),
                         id="approval-command",
                     )
-                    yield Static(
-                        Text(_approval_risk_summary(self._request)), id="approval-risk"
-                    )
-            yield Static(Text(""), id="approval-countdown")
-            yield Static(Text(WRITE_WARNING if is_write else SANDBOX_WARNING))
-            with Horizontal(id="approval-buttons"):
-                yield Button("拒绝", id="approval-deny", variant="error")
-                yield Button("允许", id="approval-allow", variant="success")
+            yield Static(
+                Text(f"工作目录：{redact_text(self._request.cwd)}"), id="approval-cwd"
+            )
+            yield Static(
+                Text(WRITE_WARNING if is_write else SANDBOX_WARNING),
+                id="approval-warning",
+            )
+            yield Static(Text(APPROVAL_KEYS_HINT), id="approval-keys")
 
     def on_mount(self) -> None:
         self._timer = self.set_interval(0.25, self._refresh_countdown)
-        self._update_dialog_layout()
         self._refresh_countdown()
         if self._finished:
             return
-        self.query_one("#approval-deny", Button).focus()
         if self._on_confirmed is not None and self._request_id:
             if not self._on_confirmed(self._request_id):
                 self.timed_out = True
                 self.call_after_refresh(self._finish, False)
-
-    def on_resize(self, event: Resize) -> None:
-        self._update_dialog_layout()
 
     def on_unmount(self) -> None:
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
 
-    def _update_dialog_layout(self) -> None:
-        dialog = self.query_one("#approval-dialog", Vertical)
-        if self.size.width < 60:
-            dialog.styles.width = "100%"
-            dialog.styles.padding = (1, 0)
-        else:
-            dialog.styles.width = "80%"
-            dialog.styles.padding = (1, 2)
-
     def _refresh_countdown(self) -> None:
         if self._finished:
             return
         remaining = max(0.0, self._deadline - time.monotonic())
-        request_label = self._request_id[:8] or "未知"
         self.query_one("#approval-countdown", Static).update(
-            Text(f"请求 {request_label}｜剩余 {remaining:.0f} 秒")
+            Text(f"剩余 {remaining:.0f} 秒")
         )
         if remaining <= 0:
             self.timed_out = True
@@ -1556,8 +1559,8 @@ class ApprovalScreen(ModalScreen[bool]):
             self._timer = None
         self.dismiss(approved)
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self._finish(event.button.id == "approval-allow")
-
     def action_deny(self) -> None:
         self._finish(False)
+
+    def action_allow(self) -> None:
+        self._finish(True)

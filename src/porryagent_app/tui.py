@@ -504,6 +504,11 @@ class PorryTui(App[None]):
         if state == "idle":
             self._composer.focus_input()
 
+    def _set_input_visible(self, visible: bool) -> None:
+        """审批期间输入区失效，隐藏它以免「Enter 发送」与审批键位冲突。"""
+        self._composer.display = visible
+        self.query_one("#shortcuts", Static).display = visible
+
     def _start_agent_turn(self, original_text: str, *, retry: bool = False) -> None:
         text = original_text.strip()
         if not text:
@@ -728,6 +733,7 @@ class PorryTui(App[None]):
         )
 
         def handle_result(approved: bool | None) -> None:
+            self._set_input_visible(True)
             if screen.timed_out or (
                 approved is True and time.monotonic() >= ticket.deadline
             ):
@@ -737,9 +743,11 @@ class PorryTui(App[None]):
 
         logger.info("approval_requested", extra={"request_id": ticket.request_id})
         self._apply_state("awaiting_approval")
+        self._set_input_visible(False)
         try:
             self.push_screen(screen, handle_result)
         except Exception:
+            self._set_input_visible(True)
             logger.exception(
                 "approval_open_failed", extra={"request_id": ticket.request_id}
             )
