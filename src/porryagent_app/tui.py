@@ -49,11 +49,24 @@ STATE_LABELS: dict[TuiState, str] = {
 }
 
 COPY_KEY = "Cmd+C" if sys.platform == "darwin" else "Ctrl+C"
+COPY_MODE_KEY = "Ctrl+C"
+COPY_HINT = (
+    f"{COPY_KEY} 复制｜{COPY_MODE_KEY} 复制模式"
+    if sys.platform == "darwin"
+    else f"{COPY_KEY} 复制/复制模式"
+)
 
 SHORTCUT_HINTS: dict[TuiState, str] = {
-    "idle": f"Enter 发送｜Shift+Enter/Ctrl+J 换行｜/clear 清空｜/retry 重试｜/copy 复制回复｜{COPY_KEY} 复制｜Ctrl+Q 退出",
-    "running": f"可继续输入草稿｜Esc 取消本轮｜{COPY_KEY} 复制｜Ctrl+Q 请求退出",
-    "awaiting_approval": f"Enter 触发当前按钮｜Esc 取消本轮｜{COPY_KEY} 复制｜Ctrl+Q 请求退出",
+    "idle": (
+        f"Enter 发送｜Shift+Enter/Ctrl+J 换行｜/clear 清空｜/retry 重试｜"
+        f"/copy 复制回复｜{COPY_HINT}｜Ctrl+Q 退出"
+    ),
+    "running": (
+        f"可继续输入草稿｜Esc 取消本轮｜{COPY_HINT}｜Ctrl+Q 请求退出"
+    ),
+    "awaiting_approval": (
+        f"Enter 触发当前按钮｜Esc 取消本轮｜{COPY_HINT}｜Ctrl+Q 请求退出"
+    ),
     "cancelling": "正在取消当前轮次，等待工作线程收尾",
     "exiting": "Ctrl+Q 再次按下将强制退出",
 }
@@ -72,6 +85,10 @@ UNKNOWN_COMMAND_NOTICE = (
     "未知命令，可用：" + "、".join(name for name, _ in SLASH_COMMANDS) + "。"
 )
 STREAM_BUFFER_INTERVAL = 0.05
+COPY_MODE_ON_NOTICE = (
+    "已进入复制模式：可拖选文本并复制；再按 Ctrl+C 恢复滚轮与折叠点击。"
+)
+COPY_MODE_OFF_NOTICE = "已退出复制模式，恢复滚轮与折叠点击。"
 
 logger = logging.getLogger(__name__)
 
@@ -241,6 +258,7 @@ class PorryTui(App[None]):
     BINDINGS = [
         Binding("escape", "cancel_turn", "取消本轮", priority=True),
         Binding("ctrl+q", "request_exit", "退出", priority=True),
+        Binding("ctrl+c", "toggle_copy_mode", "复制模式", show=False, priority=True),
         Binding("super+c", "copy_selection", "复制", show=False, priority=True),
         Binding("pageup", "scroll_transcript_up", "对话上翻", show=False, priority=True),
         Binding(
@@ -271,10 +289,15 @@ class PorryTui(App[None]):
         self._turn_active = False
         self._exit_started = False
         self._resources_closed = False
+        self._native_copy_mode = False
 
     @property
     def state(self) -> TuiState:
         return self._state
+
+    @property
+    def native_copy_mode(self) -> bool:
+        return self._native_copy_mode
 
     @property
     def stop_signal(self) -> Callable[[], bool]:
@@ -398,6 +421,32 @@ class PorryTui(App[None]):
             self.copy_text(selection)
             return
         self.notify("请先选中要复制的文本。", severity="warning")
+
+    def action_toggle_copy_mode(self) -> None:
+        if self._native_copy_mode:
+            self._set_native_copy_mode(False)
+            return
+
+        focused = self.focused
+        if isinstance(focused, TextArea) and focused.selected_text:
+            self.copy_text(focused.selected_text)
+            return
+        selection = self.screen.get_selected_text()
+        if selection:
+            self.copy_text(selection)
+            return
+        self._set_native_copy_mode(True)
+
+    def _set_native_copy_mode(self, enabled: bool) -> None:
+        self._native_copy_mode = enabled
+        toggle = getattr(
+            self._driver,
+            "_disable_mouse_support" if enabled else "_enable_mouse_support",
+            None,
+        )
+        if callable(toggle):
+            toggle()
+        self.notify(COPY_MODE_ON_NOTICE if enabled else COPY_MODE_OFF_NOTICE)
 
     def action_scroll_transcript_up(self) -> None:
         self._scroll_transcript_page(up=True)
@@ -797,8 +846,8 @@ def run_tui(settings: Settings) -> int:
         )
     )
     try:
-        # 关闭 macOS 鼠标捕获，保留终端原生选区，使 Cmd+C 可复制界面文本。
-        app.run(mouse=sys.platform != "darwin")
+        # 默认捕获鼠标，避免滚轮回滚到主屏历史；需要原生选区时按 Ctrl+C 切换复制模式。
+        app.run(mouse=True)
     finally:
         app.close_resources()
     return 0

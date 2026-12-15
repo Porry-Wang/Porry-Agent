@@ -325,6 +325,9 @@ class AssistantEntry(Vertical):
     AssistantEntry Markdown {
         padding: 0;
     }
+    AssistantEntry Markdown > *:last-child {
+        margin-bottom: 0;
+    }
     """
 
     def __init__(self, prefix: str = "助手：") -> None:
@@ -395,21 +398,33 @@ class Transcript(VerticalScroll):
     }
     Transcript .user {
         background: $surface;
-        padding: 0 1;
-        margin: 1 0 0 0;
+        padding: 0;
+        margin: 1 0 1 0;
+    }
+    Transcript .user.turn-start {
+        border-top: hkey ansi_blue;
     }
     Transcript .assistant {
         border-left: solid $accent;
         padding-left: 1;
-        margin: 1 0 0 0;
+        margin: 0;
     }
     Transcript .error {
         color: $error;
         margin-top: 1;
     }
-    Transcript .notice,
-    Transcript .reasoning {
+    Transcript .notice {
         color: $text-muted;
+    }
+    Transcript .reasoning {
+        color: ansi_bright_black;
+    }
+    Transcript .reasoning CollapsibleTitle {
+        color: ansi_bright_black;
+    }
+    Transcript .tool CollapsibleTitle,
+    Transcript .tool-result CollapsibleTitle {
+        color: $text-secondary;
     }
     Transcript .tool-success {
         color: $success;
@@ -420,8 +435,18 @@ class Transcript(VerticalScroll):
     Transcript .tool-timeout {
         color: $warning;
     }
-    Transcript .tool .entry-body {
-        color: $text-primary;
+    Transcript .tool-success CollapsibleTitle {
+        color: $success;
+    }
+    Transcript .tool-error CollapsibleTitle {
+        color: $error;
+    }
+    Transcript .tool-timeout CollapsibleTitle {
+        color: $warning;
+    }
+    Transcript .tool .entry-body,
+    Transcript .tool-result .entry-body {
+        color: ansi_bright_black;
     }
     Transcript Collapsible {
         padding-bottom: 0;
@@ -435,8 +460,12 @@ class Transcript(VerticalScroll):
     Transcript Collapsible > Contents {
         padding: 0 0 0 2;
     }
+    Transcript CollapsibleTitle {
+        padding: 0 1 0 0;
+    }
     Transcript .activity {
-        color: $text-muted;
+        background: transparent;
+        color: ansi_bright_black;
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
@@ -518,6 +547,7 @@ class Transcript(VerticalScroll):
         self._activity_started = 0.0
         self._activity_timer: Timer | None = None
         self._turn_started: float | None = None
+        self._has_user_message = False
         self._pending_tool: Collapsible | None = None
         self._pending_tool_body: Static | None = None
         self._pending_tool_open_button: ToolOutputButton | None = None
@@ -585,6 +615,7 @@ class Transcript(VerticalScroll):
         self._shown_detail = ""
         self._activity_started = 0.0
         self._turn_started = None
+        self._has_user_message = False
         self._pending_tool = None
         self._pending_tool_body = None
         self._pending_tool_open_button = None
@@ -644,7 +675,13 @@ class Transcript(VerticalScroll):
             self.app.open_url(Path(button.output_path).as_uri())
 
     def add_user_message(self, text: str) -> None:
-        self._add_entry(f"你：{text}", "user")
+        classes = "entry user"
+        if self._has_user_message:
+            classes += " turn-start"
+        self._has_user_message = True
+        self._mount_entry(
+            Static(_entry_text(f"你：{text}", "user"), classes=classes)
+        )
 
     def begin_assistant_message(self) -> None:
         self._assistant = self._mount_entry(AssistantEntry())
@@ -790,7 +827,7 @@ class Transcript(VerticalScroll):
             return
         self._activity_ticks += 1
         elapsed = time.monotonic() - self._activity_started
-        line = f"{self._activity_phase} · 本阶段 {elapsed:.1f}s"
+        line = f"▸ {self._activity_phase} · {elapsed:.1f}s"
         if self._turn_started is not None:
             line = f"{line}｜本轮 {time.monotonic() - self._turn_started:.1f}s"
         if self._activity_detail and (
@@ -828,7 +865,7 @@ class Transcript(VerticalScroll):
         """调用先挂一条收起条目，回执到达时补进同一条：一次调用只占一行。"""
         arguments = redact_text(arguments)
         preview = _truncate_text(arguments, MAX_TOOL_TITLE_ARGUMENT)
-        tag = f"[tool] {name} {preview}".rstrip()
+        tag = f"[工具] {name} {preview}".rstrip()
         container, body, open_button = self._make_tool_body("", arguments=arguments)
         entry = Collapsible(container, title=tag, collapsed=True, classes="entry tool")
         self._pending_tool = entry
@@ -863,7 +900,7 @@ class Transcript(VerticalScroll):
             standalone = Collapsible(
                 container,
                 title=_collapsed_title(
-                    f"[result] {_tool_status(result)}" if result else "[result]",
+                    f"[结果] {_tool_status(result)}" if result else "[结果]",
                     content,
                 ),
                 collapsed=True,

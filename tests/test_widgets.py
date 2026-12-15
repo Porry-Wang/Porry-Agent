@@ -105,6 +105,10 @@ def _plain(widget: Static) -> str:
     return content if isinstance(content, str) else content.plain
 
 
+def _rendered_lines(app: App) -> list[str]:
+    return [strip.text.rstrip() for strip in app.screen._compositor.render_strips()]
+
+
 @pytest.mark.asyncio
 async def test_status_bar_shows_model_vendor_workspace_and_state():
     async with _WidgetsHost().run_test(size=(120, 24)) as pilot:
@@ -176,7 +180,7 @@ async def test_activity_line_single_line_when_narrow():
 
         activity = transcript.query_one(".activity", Static)
         assert activity.region.height == 1
-        assert activity.render_line(0).text.startswith("思考中 · ")
+        assert activity.render_line(0).text.startswith("▸ 思考中 · ")
         assert activity.render_line(0).text.endswith("…")
 
 
@@ -351,18 +355,79 @@ async def test_semantic_entry_styles_do_not_rely_on_color_alone():
 
         assert user.styles.background != notice.styles.background
         assert user.styles.margin.top == 1
-        assert user.styles.margin.bottom == 0
+        assert user.styles.margin.bottom == 1
         assert assistant.styles.border_left[0] == "solid"
-        assert assistant.styles.margin.top == 1
+        assert assistant.styles.padding.left == 1
+        assert assistant.styles.margin.top == 0
         assert assistant.styles.margin.bottom == 0
         assert error.rich_style.color != notice.rich_style.color
         assert success.rich_style.color != failure.rich_style.color
+        assert success.query_one("CollapsibleTitle").styles.color != failure.query_one(
+            "CollapsibleTitle"
+        ).styles.color
         assert _entries(transcript)[:4] == [
             "你：用户消息",
             "助手：助手消息",
             "[错误] 错误消息",
             "[提示] 提示消息",
         ]
+
+
+@pytest.mark.asyncio
+async def test_reasoning_and_tool_entries_are_visually_distinct_from_assistant():
+    class AnsiHost(_WidgetsHost):
+        theme = "ansi-dark"
+
+    async with AnsiHost().run_test(size=(100, 30)) as pilot:
+        app = pilot.app
+        transcript = app.query_one(Transcript)
+        transcript.add_user_message("问题")
+        transcript.append_reasoning("先想一想")
+        transcript.clear_activity()
+        transcript.add_tool_call("read_file", '{"path": "a.py"}')
+        transcript.add_tool_result(
+            "文件中内容", result=ToolResult(ok=True, content="文件中内容")
+        )
+        transcript.add_tool_result(
+            "独立结果", result=ToolResult(ok=True, content="独立结果")
+        )
+        transcript.begin_assistant_message()
+        transcript.append_assistant_text("最终回答")
+        transcript.end_assistant_message()
+        await pilot.pause(0.8)
+
+        reasoning = transcript.query_one(".reasoning", Collapsible)
+        tool = transcript.query_one(".tool", Collapsible)
+        standalone = transcript.query_one(".tool-result", Collapsible)
+        assistant = transcript.query_one(".assistant", AssistantEntry)
+        reasoning.collapsed = False
+        tool.collapsed = False
+        await pilot.pause(0.8)
+
+        assert assistant.styles.border_left[0] == "solid"
+        assert assistant.styles.border_left[1].ansi == 2
+        assert assistant.styles.padding.left == 1
+        assert reasoning.query_one("CollapsibleTitle").styles.color.ansi == 8
+        assert tool.query_one("CollapsibleTitle").styles.color.ansi == 2
+        assert standalone.query_one("CollapsibleTitle").styles.color.ansi == 2
+
+        strips = app.screen._compositor.render_strips()
+
+        def line_colors(text: str) -> set[int | None]:
+            strip = next(strip for strip in strips if strip.text.rstrip() == text)
+            return {
+                segment.style.color.number
+                for segment in strip._segments
+                if segment.text.strip() and segment.text.strip() != "│"
+            }
+
+        assert line_colors("   先想一想") == {8}
+        assert line_colors('   参数：{"path": "a.py"}') == {8}
+        assert line_colors("   文件中内容") == {8}
+        assert line_colors(" │ 最终回答") == {None}
+        assert any("[思考]" in strip.text for strip in strips)
+        assert any("[工具] read_file" in strip.text for strip in strips)
+        assert any("[结果] [成功] 独立结果" in strip.text for strip in strips)
 
 
 @pytest.mark.asyncio
@@ -519,7 +584,7 @@ async def test_end_assistant_keeps_typing_and_new_entry_forces_settle():
         assert transcript._assistant_pending == ""
         assert _entries(transcript) == [
             "助手：开头后面还有一长串没打完的字",
-            "[tool] read_file {}",
+            "[工具] read_file {}",
         ]
 
 
@@ -566,6 +631,8 @@ async def test_failed_assistant_marks_partial_output_incomplete():
         assert prefix.get_style_at_offset(pilot.app.console, 0).bold is True
         assert list(entry.query(Markdown)) == []
         assert "incomplete" in entry.classes
+        assert entry.styles.border_left[0] == "solid"
+        assert entry.styles.border_left[1] == entry.styles.color
         assert transcript._assistant_timer is None
         assert transcript._assistant_pending == ""
 
@@ -592,7 +659,7 @@ async def test_transcript_closes_assistant_before_new_entries():
 
         assert _entries(transcript) == [
             "助手：我先看看目录",
-            '[tool] list_directory {"path": "."} a.py',
+            '[工具] list_directory {"path": "."} a.py',
             "助手：目录已列出",
         ]
 
@@ -605,7 +672,7 @@ async def test_transcript_drops_empty_assistant_before_new_entry():
         transcript.add_tool_call("read_file", "{}")
         await pilot.pause()
 
-        assert _entries(transcript) == ["[tool] read_file {}"]
+        assert _entries(transcript) == ["[工具] read_file {}"]
 
 
 @pytest.mark.asyncio
@@ -617,7 +684,7 @@ async def test_transcript_clips_title_but_keeps_full_tool_output():
         transcript.add_tool_result(full_output)
 
         entry = _tool_result(transcript)
-        assert entry.title.startswith("[tool] apply_patch ")
+        assert entry.title.startswith("[工具] apply_patch ")
         assert entry.title.endswith(TRUNCATION_MARK)
         assert f"共 1 行 {len(full_output)} 字｜" in entry.title
 
@@ -637,7 +704,7 @@ async def test_transcript_keeps_short_tool_output_intact():
         transcript.add_tool_result("hello")
 
         assert _entries(transcript) == [
-            '[tool] read_file {"path": "a.txt"} hello',
+            '[工具] read_file {"path": "a.txt"} hello',
         ]
         assert _tool_result(transcript).collapsed is True
 
@@ -650,14 +717,14 @@ async def test_tool_result_fills_call_entry_in_place():
         transcript.add_tool_call("read_file", '{"path": "a.py"}')
         await pilot.pause()
         entry = transcript.query_one(Collapsible)
-        assert entry.title == '[tool] read_file {"path": "a.py"}'
+        assert entry.title == '[工具] read_file {"path": "a.py"}'
         assert entry.collapsed is True
 
         transcript.add_tool_result("共 12 行命中")
         await pilot.pause()
 
         assert transcript.query_one(Collapsible) is entry
-        assert entry.title == '[tool] read_file {"path": "a.py"} 共 12 行命中'
+        assert entry.title == '[工具] read_file {"path": "a.py"} 共 12 行命中'
         assert entry.collapsed is True
         assert _records(transcript) == [entry.title]
 
@@ -673,7 +740,7 @@ async def test_tool_result_collapses_full_output_behind_size_title():
 
         result = _tool_result(transcript)
         assert result.collapsed is True
-        assert result.title == f"[result] 共 200 行 {len(full_output)} 字｜第 0 行内容"
+        assert result.title == f"[结果] 共 200 行 {len(full_output)} 字｜第 0 行内容"
         assert _entries(transcript) == [result.title]
 
         result.collapsed = False
@@ -755,10 +822,10 @@ async def test_tool_result_empty_output_title_and_expandable():
         await pilot.pause()
 
         result = _tool_result(transcript)
-        assert result.title == "[result] （空）"
+        assert result.title == "[结果] （空）"
         result.collapsed = False
         await pilot.pause()
-        assert _entries(transcript) == ["[result] （空）\n   \n  "]
+        assert _entries(transcript) == ["[结果] （空）\n   \n  "]
 
 
 def test_tail_window_prefers_word_boundary():
@@ -836,9 +903,9 @@ async def test_reasoning_full_text_collapses_when_phase_ends():
         assert thinking.title == expected_title
         assert _entries(transcript)[:2] == [
             thinking.title,
-            "[tool] read_file {}",
+            "[工具] read_file {}",
         ]
-        assert _entries(transcript)[-1].startswith(REASONING_PHASE + " · ")
+        assert _entries(transcript)[-1].startswith("▸ " + REASONING_PHASE + " · ")
         assert transcript.query(".entry")[-1] is transcript._activity
 
         transcript.set_activity("执行 read_file")
@@ -853,8 +920,30 @@ async def test_reasoning_full_text_collapses_when_phase_ends():
         await pilot.pause()
         assert _entries(transcript)[:2] == [
             f"{thinking.title}\n{full_text}",
-            "[tool] read_file {}",
+            "[工具] read_file {}",
         ]
+
+
+@pytest.mark.asyncio
+async def test_collapsed_reasoning_expands_and_collapses_on_title_click():
+    async with _WidgetsHost().run_test() as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.add_user_message("问题")
+        transcript.append_reasoning("先想清楚再回答。")
+        transcript.clear_activity()
+        await pilot.pause()
+
+        thinking = transcript.query_one(".reasoning", Collapsible)
+        assert thinking.collapsed is True
+
+        assert await pilot.click("CollapsibleTitle")
+        await pilot.pause()
+        assert thinking.collapsed is False
+        assert "先想清楚再回答。" in _entries(transcript)[-1]
+
+        assert await pilot.click("CollapsibleTitle")
+        await pilot.pause()
+        assert thinking.collapsed is True
 
 
 @pytest.mark.asyncio
@@ -872,7 +961,7 @@ async def test_reasoning_folds_on_phase_change_without_entry():
         thinking = transcript.query_one(Collapsible)
         assert thinking.title.startswith("[思考] 先想清楚要改哪一处，再动手。")
         assert transcript.query(".entry")[-1] is transcript._activity
-        assert _entries(transcript)[-1].startswith("请求中 · ")
+        assert _entries(transcript)[-1].startswith("▸ 请求中 · ")
 
 
 @pytest.mark.asyncio
@@ -1139,7 +1228,7 @@ async def test_activity_line_overwrites_in_place_and_ticks():
         transcript = pilot.app.query_one(Transcript)
         transcript.set_activity("请求中")
         await pilot.pause()
-        assert _entries(transcript)[0].startswith("请求中 · ")
+        assert _entries(transcript)[0].startswith("▸ 请求中 · ")
 
         transcript.set_activity("请求中")
         await pilot.pause()
@@ -1170,9 +1259,9 @@ async def test_progress_entry_keeps_activity_line_and_clock():
         assert transcript._activity_started == started
         assert transcript.query(".entry")[-1] is widget
         assert _entries(transcript)[0] == (
-            '[tool] read_file {"path": "a.py"} 共 12 行命中'
+            '[工具] read_file {"path": "a.py"} 共 12 行命中'
         )
-        assert _entries(transcript)[1].startswith("执行 read_file · ")
+        assert _entries(transcript)[1].startswith("▸ 执行 read_file · ")
 
         transcript.set_activity("请求中")
         await pilot.pause()
@@ -1280,20 +1369,20 @@ async def test_activity_shows_phase_and_turn_elapsed(monkeypatch):
         transcript.set_activity("请求中", "详情")
         await pilot.pause()
 
-        assert _entries(transcript)[0] == "请求中 · 本阶段 0.0s｜本轮 2.0s｜详情"
+        assert _entries(transcript)[0] == "▸ 请求中 · 0.0s｜本轮 2.0s｜详情"
 
         clock[0] = 104.0
         transcript.set_activity("执行工具")
         await pilot.pause()
-        assert _entries(transcript)[0] == "执行工具 · 本阶段 0.0s｜本轮 4.0s"
+        assert _entries(transcript)[0] == "▸ 执行工具 · 0.0s｜本轮 4.0s"
 
         clock[0] = 106.0
         transcript._refresh_activity_line()
-        assert _entries(transcript)[0] == "执行工具 · 本阶段 2.0s｜本轮 6.0s"
+        assert _entries(transcript)[0] == "▸ 执行工具 · 2.0s｜本轮 6.0s"
 
         assert transcript.end_turn() == 6.0
         transcript._refresh_activity_line()
-        assert _entries(transcript)[0] == "执行工具 · 本阶段 2.0s"
+        assert _entries(transcript)[0] == "▸ 执行工具 · 2.0s"
 
 
 @pytest.mark.asyncio
@@ -1303,7 +1392,7 @@ async def test_activity_detail_refreshes_by_timer_without_resetting_clock():
         transcript = pilot.app.query_one(Transcript)
         transcript.set_activity("思考中", "第一段")
         await pilot.pause()
-        assert _entries(transcript)[0] == "思考中 · 本阶段 0.0s｜第一段"
+        assert _entries(transcript)[0] == "▸ 思考中 · 0.0s｜第一段"
         started = transcript._activity_started
         widget = transcript._activity
 
@@ -1359,7 +1448,7 @@ async def test_composer_renders_prompt_and_horizontal_borders():
 
 
 @pytest.mark.asyncio
-async def test_transcript_spacing_and_ansi_collapsible_have_no_residual_chrome():
+async def test_transcript_spacing_and_turn_divider_rules():
     class AnsiHost(_WidgetsHost):
         theme = "ansi-dark"
 
@@ -1378,11 +1467,144 @@ async def test_transcript_spacing_and_ansi_collapsible_have_no_residual_chrome()
         assistant = transcript.query_one(".assistant", AssistantEntry)
 
         assert user.styles.margin.top == 1
-        assert user.styles.margin.bottom == 0
-        assert assistant.styles.margin.top == 1
+        assert user.styles.margin.bottom == 1
+        assert user.styles.padding.left == 0
+        assert user.styles.border_top[0] == ""
+        assert "turn-start" not in user.classes
+        assert assistant.styles.margin.top == 0
         assert assistant.styles.margin.bottom == 0
+        assert assistant.styles.border_left[0] == "solid"
+        assert assistant.styles.border_left[1].ansi == 2
+        assert assistant.styles.padding.left == 1
+        assert reasoning.styles.margin.top == 0
         assert reasoning.styles.border_top[0] == ""
         assert reasoning.styles.background.a == 0
+
+        transcript.add_user_message("下一轮")
+        await pilot.pause()
+
+        second_user = list(transcript.query(".user"))[1]
+        assert "turn-start" in second_user.classes
+        assert second_user.styles.border_top[0] == "hkey"
+        assert second_user.styles.border_top[1].ansi == 4
+
+
+@pytest.mark.asyncio
+async def test_turn_divider_only_between_turns_not_between_tool_calls():
+    class AnsiHost(_WidgetsHost):
+        theme = "ansi-dark"
+
+    async with AnsiHost().run_test(size=(80, 24)) as pilot:
+        app = pilot.app
+        transcript = app.query_one(Transcript)
+        transcript.add_user_message("第一问")
+        transcript.append_reasoning("先思考")
+        transcript.add_tool_call("read_file", "{}")
+        transcript.add_tool_result("A", result=ToolResult(ok=True, content="A"))
+        transcript.add_tool_call("grep", "{}")
+        transcript.add_tool_result("B", result=ToolResult(ok=True, content="B"))
+        transcript.clear_activity()
+        await pilot.pause()
+
+        collapsibles = list(transcript.query(Collapsible))
+        assert len(collapsibles) == 3
+        assert all(entry.styles.border_top[0] == "" for entry in collapsibles)
+        lines = _rendered_lines(app)
+        assert not any(
+            line.strip() and set(line.strip()) == {"▔"} for line in lines
+        )
+
+        transcript.add_user_message("第二问")
+        await pilot.pause()
+
+        lines = _rendered_lines(app)
+        dividers = [
+            line for line in lines if line.strip() and set(line.strip()) == {"▔"}
+        ]
+        assert len(dividers) == 1
+        second_user_row = lines.index(" 你：第二问")
+        assert lines[second_user_row - 1] == dividers[0]
+
+        transcript.clear()
+        await pilot.pause()
+        transcript.add_user_message("清空后的第一问")
+        await pilot.pause()
+
+        assert "turn-start" not in list(transcript.query(".user"))[0].classes
+
+
+@pytest.mark.asyncio
+async def test_running_and_finished_turn_keep_common_left_edge_and_turn_spacing():
+    class AnsiHost(_WidgetsHost):
+        theme = "ansi-dark"
+
+    async with AnsiHost().run_test(size=(120, 24)) as pilot:
+        app = pilot.app
+        transcript = app.query_one(Transcript)
+        transcript.add_user_message("给我200字的诗歌")
+        transcript.append_reasoning("先分析用户需要的诗歌主题和字数限制，再组织语言。")
+        await pilot.pause(0.3)
+
+        user = transcript.query_one(".user", Static)
+        activity = transcript.query_one(".activity", Static)
+        layout = user.region.x, activity.region.x
+        assert layout == (1, 1)
+        assert activity.styles.background.a == 0
+        assert activity.styles.color.ansi == 8
+        lines = _rendered_lines(app)
+        assert lines[0].startswith(" 状态：")
+        assert lines[1] == ""
+        assert lines[2] == " 你：给我200字的诗歌"
+        assert lines[3] == ""
+        assert lines[4].startswith(" ▸ 思考中 · ")
+        assert [len(line) - len(line.lstrip()) for line in lines[:5] if line] == [
+            1,
+            1,
+            1,
+        ]
+
+        transcript.begin_assistant_message()
+        transcript.append_assistant_text("春风又绿江南岸，明月何时照我还。")
+        await pilot.pause(0.3)
+
+        reasoning = transcript.query_one(".reasoning", Collapsible)
+        assistant = transcript.query_one(".assistant", AssistantEntry)
+        assert (reasoning.region.x, assistant.region.x) == layout
+        lines = _rendered_lines(app)
+        assert lines[2] == " 你：给我200字的诗歌"
+        assert lines[3] == ""
+        assert lines[4].startswith(" ▶ [思考] ")
+        assert lines[5] == " │ 助手："
+        assert lines[6] == " │ 春风又绿江南岸，明月何时照我还。"
+        assert [len(line) - len(line.lstrip()) for line in lines[2:7] if line] == [
+            1,
+            1,
+            1,
+            1,
+        ]
+
+        transcript.end_assistant_message()
+        await pilot.pause(0.8)
+
+        lines = _rendered_lines(app)
+        assert lines[2:7] == [
+            " 你：给我200字的诗歌",
+            "",
+            " ▶ [思考] 先分析用户需要的诗歌主题和字数限制，再组织语言。",
+            " │ 助手：",
+            " │ 春风又绿江南岸，明月何时照我还。",
+        ]
+        assert lines[7] == ""
+
+        transcript.add_user_message("再来一首")
+        await pilot.pause(0.3)
+
+        lines = _rendered_lines(app)
+        assert lines[6] == " │ 春风又绿江南岸，明月何时照我还。"
+        assert lines[7] == ""
+        assert lines[8].startswith(" ▔")
+        assert set(lines[8].strip()) == {"▔"}
+        assert lines[9] == " 你：再来一首"
 
 
 @pytest.mark.asyncio

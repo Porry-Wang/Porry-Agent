@@ -33,6 +33,8 @@ from porryagent_app.tui import (
     CLEAR_BUSY_NOTICE,
     CLEAR_NOTICE,
     COPY_EMPTY_NOTICE,
+    COPY_MODE_OFF_NOTICE,
+    COPY_MODE_ON_NOTICE,
     EXIT_NOTICE,
     FAILED_TURN_NOTICE,
     RETRY_BUSY_NOTICE,
@@ -712,7 +714,7 @@ async def test_turn_timer_starts_and_ends_with_agent_turn(make_app):
 
         transcript = app.query_one(Transcript)
         assert transcript._turn_started is not None
-        assert "本阶段 " in _entries(app)[-1]
+        assert _entries(app)[-1].startswith("▸ 请求中 · ")
 
         gate.set()
         await _wait_until(pilot, lambda: app.state == "idle")
@@ -907,7 +909,7 @@ async def test_tool_call_and_result_shown_without_empty_assistant_entry(make_app
 
         entries = _entries(app)
         assert entries[0] == "你：看看目录"
-        assert entries[1].startswith('[tool] list_directory {"path": "."}')
+        assert entries[1].startswith('[工具] list_directory {"path": "."}')
         assert entries[2] == "助手：目录已列出"
         assert len(entries) == 3
 
@@ -958,7 +960,7 @@ async def test_stream_buffer_flushes_before_tool_boundary(make_app):
         assert entries[0] == "你：处理任务"
         assert entries[1].startswith("[思考] 先想一下")
         assert entries[2] == "助手：处理中"
-        assert entries[3].startswith('[tool] list_directory {"path": "."}')
+        assert entries[3].startswith('[工具] list_directory {"path": "."}')
         assert entries[4] == "助手：完成"
 
 
@@ -992,7 +994,7 @@ async def test_long_tool_result_stays_collapsed_until_expanded(make_app, tmp_pat
         result = app.query_one(Transcript).query_one(Collapsible)
         assert result.collapsed is True
         assert result.title.startswith(
-            '[tool] read_file {"path": "notes.txt"} [成功] 共 '
+            '[工具] read_file {"path": "notes.txt"} [成功] 共 '
         )
         assert "｜第 0 行内容" in result.title
         assert _entries(app) == [
@@ -1232,7 +1234,7 @@ async def test_approval_allow_runs_tool(make_app):
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert decisions == [True]
-        assert "[tool] needs_approval {} [成功] 已处理" in _entries(app)
+        assert "[工具] needs_approval {} [成功] 已处理" in _entries(app)
 
 
 @pytest.mark.asyncio
@@ -1873,6 +1875,7 @@ async def test_copy_shortcuts_copy_composer_selection_while_idle(
         assert copied == ["复制内容"]
         assert app.clipboard == "复制内容"
         assert app.state == "idle"
+        assert app.native_copy_mode is False
 
 
 @pytest.mark.asyncio
@@ -1906,6 +1909,49 @@ async def test_ctrl_c_does_not_cancel_running_turn(make_app, monkeypatch):
 
         gate.set()
         await _wait_until(pilot, lambda: app.state == "idle")
+
+
+@pytest.mark.asyncio
+async def test_ctrl_c_without_selection_toggles_native_copy_mode(make_app, monkeypatch):
+    mouse_calls: list[bool] = []
+    notifications: list[str] = []
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test() as pilot:
+        monkeypatch.setattr(
+            app._driver,
+            "_disable_mouse_support",
+            lambda: mouse_calls.append(False),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            app._driver,
+            "_enable_mouse_support",
+            lambda: mouse_calls.append(True),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            app, "notify", lambda message, **kwargs: notifications.append(message)
+        )
+        composer = app.query_one("#composer-input", TextArea)
+        composer.focus()
+        composer.load_text("无选区")
+        composer.move_cursor((0, 0))
+        await pilot.pause()
+
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+
+        assert app.native_copy_mode is True
+        assert mouse_calls == [False]
+        assert notifications[-1] == COPY_MODE_ON_NOTICE
+
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+
+        assert app.native_copy_mode is False
+        assert mouse_calls == [False, True]
+        assert notifications[-1] == COPY_MODE_OFF_NOTICE
+        assert app.state == "idle"
 
 
 @pytest.mark.asyncio
@@ -2175,12 +2221,9 @@ def test_run_tui_releases_runtime_when_run_raises(monkeypatch, tmp_path):
     assert provider.close_count == 1
 
 
-@pytest.mark.parametrize(
-    ("platform", "expected_mouse"),
-    [("darwin", False), ("linux", True), ("win32", True)],
-)
-def test_run_tui_mouse_capture_follows_platform(
-    monkeypatch, tmp_path, platform, expected_mouse
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_run_tui_enables_mouse_capture_on_all_platforms(
+    monkeypatch, tmp_path, platform
 ):
     provider = _ScriptedProvider([])
     monkeypatch.setattr(
@@ -2196,7 +2239,7 @@ def test_run_tui_mouse_capture_follows_platform(
     settings = Settings(_env_file=None, model="mock", workspace_root=tmp_path)
 
     assert run_tui(settings) == 0
-    assert captured_mouse == [expected_mouse]
+    assert captured_mouse == [True]
 
 
 @pytest.mark.asyncio
@@ -2271,7 +2314,7 @@ async def test_activity_line_covers_request_wait(make_app):
         _type(app, "在吗")
         await pilot.press("enter")
         await _wait_until(
-            pilot, lambda: any(e.startswith("请求中 · ") for e in _entries(app))
+            pilot, lambda: any(e.startswith("▸ 请求中 · ") for e in _entries(app))
         )
 
         gate.set()
@@ -2310,7 +2353,7 @@ async def test_activity_line_shows_tool_phase_while_executing(make_app):
         await pilot.press("enter")
         await _wait_until(
             pilot,
-            lambda: any(e.startswith("执行 slow_probe · ") for e in _entries(app)),
+            lambda: any(e.startswith("▸ 执行 slow_probe · ") for e in _entries(app)),
         )
 
         released.set()
@@ -2376,12 +2419,12 @@ async def test_activity_line_shows_thinking_and_tool_name(make_app):
         _type(app, "想一下")
         await pilot.press("enter")
         await _wait_until(
-            pilot, lambda: any(e.startswith("思考中 · ") for e in _entries(app))
+            pilot, lambda: any(e.startswith("▸ 思考中 · ") for e in _entries(app))
         )
 
         named.set()
         await _wait_until(
-            pilot, lambda: any(e.startswith("准备 probe · ") for e in _entries(app))
+            pilot, lambda: any(e.startswith("▸ 准备 probe · ") for e in _entries(app))
         )
 
         assembling.set()
