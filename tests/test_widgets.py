@@ -308,7 +308,7 @@ async def test_entry_prefixes_are_bold_without_changing_body_text():
         await pilot.pause()
 
         expected = {
-            "user": ("你：", "[bold]用户原文[/bold]"),
+            "user": ("> ", "[bold]用户原文[/bold]"),
             "assistant": ("助手：", "助手正文"),
             "error": ("[错误]", " 错误正文"),
             "notice": ("[提示]", " 提示正文"),
@@ -366,7 +366,7 @@ async def test_semantic_entry_styles_do_not_rely_on_color_alone():
             "CollapsibleTitle"
         ).styles.color
         assert _entries(transcript)[:4] == [
-            "你：用户消息",
+            "> 用户消息",
             "助手：助手消息",
             "[错误] 错误消息",
             "[提示] 提示消息",
@@ -509,7 +509,7 @@ async def test_transcript_streams_fragments_into_one_entry():
         transcript.end_assistant_message()
         transcript.add_error("出错了")
 
-        assert _entries(transcript) == ["你：在吗", "助手：你好", "[错误] 出错了"]
+        assert _entries(transcript) == ["> 在吗", "助手：你好", "[错误] 出错了"]
 
 
 @pytest.mark.asyncio
@@ -1026,13 +1026,13 @@ async def test_transcript_archives_old_entries_and_redacts_secrets(tmp_path):
             for line in archive_path.read_text(encoding="utf-8").splitlines()
         ]
         assert [record["body"] for record in records] == [
-            "你：消息 0 [已脱敏]",
-            *[f"你：消息 {index}" for index in range(1, 5)],
+            "> 消息 0 [已脱敏]",
+            *[f"> 消息 {index}" for index in range(1, 5)],
         ]
         assert "[已脱敏]" in records[0]["body"]
         assert "sk-test-123456789" not in archive_path.read_text(encoding="utf-8")
         assert transcript._archived_count == 5
-        assert _entries(transcript)[0] == "你：消息 5"
+        assert _entries(transcript)[0] == "> 消息 5"
         notice = transcript.query_one("#transcript-archive", Static)
         assert notice.display is True
         assert "已归档 5 条较早记录" in notice.content.plain
@@ -1476,7 +1476,8 @@ async def test_transcript_spacing_and_turn_divider_rules():
         assert assistant.styles.border_left[0] == "solid"
         assert assistant.styles.border_left[1].ansi == 2
         assert assistant.styles.padding.left == 1
-        assert reasoning.styles.margin.top == 0
+        assert reasoning.styles.margin.top == 1
+        assert reasoning.styles.margin.bottom == 1
         assert reasoning.styles.border_top[0] == ""
         assert reasoning.styles.background.a == 0
 
@@ -1509,6 +1510,8 @@ async def test_turn_divider_only_between_turns_not_between_tool_calls():
         collapsibles = list(transcript.query(Collapsible))
         assert len(collapsibles) == 3
         assert all(entry.styles.border_top[0] == "" for entry in collapsibles)
+        assert all(entry.styles.margin.top == 1 for entry in collapsibles)
+        assert all(entry.styles.margin.bottom == 1 for entry in collapsibles)
         lines = _rendered_lines(app)
         assert not any(
             line.strip() and set(line.strip()) == {"▔"} for line in lines
@@ -1522,7 +1525,7 @@ async def test_turn_divider_only_between_turns_not_between_tool_calls():
             line for line in lines if line.strip() and set(line.strip()) == {"▔"}
         ]
         assert len(dividers) == 1
-        second_user_row = lines.index(" 你：第二问")
+        second_user_row = lines.index(" > 第二问")
         assert lines[second_user_row - 1] == dividers[0]
 
         transcript.clear()
@@ -1554,7 +1557,7 @@ async def test_running_and_finished_turn_keep_common_left_edge_and_turn_spacing(
         lines = _rendered_lines(app)
         assert lines[0].startswith(" 状态：")
         assert lines[1] == ""
-        assert lines[2] == " 你：给我200字的诗歌"
+        assert lines[2] == " > 给我200字的诗歌"
         assert lines[3] == ""
         assert lines[4].startswith(" ▸ 思考中 · ")
         assert [len(line) - len(line.lstrip()) for line in lines[:5] if line] == [
@@ -1571,12 +1574,13 @@ async def test_running_and_finished_turn_keep_common_left_edge_and_turn_spacing(
         assistant = transcript.query_one(".assistant", AssistantEntry)
         assert (reasoning.region.x, assistant.region.x) == layout
         lines = _rendered_lines(app)
-        assert lines[2] == " 你：给我200字的诗歌"
+        assert lines[2] == " > 给我200字的诗歌"
         assert lines[3] == ""
         assert lines[4].startswith(" ▶ [思考] ")
-        assert lines[5] == " │ 助手："
-        assert lines[6] == " │ 春风又绿江南岸，明月何时照我还。"
-        assert [len(line) - len(line.lstrip()) for line in lines[2:7] if line] == [
+        assert lines[5] == ""
+        assert lines[6] == " │ 助手："
+        assert lines[7] == " │ 春风又绿江南岸，明月何时照我还。"
+        assert [len(line) - len(line.lstrip()) for line in lines[2:8] if line] == [
             1,
             1,
             1,
@@ -1587,24 +1591,25 @@ async def test_running_and_finished_turn_keep_common_left_edge_and_turn_spacing(
         await pilot.pause(0.8)
 
         lines = _rendered_lines(app)
-        assert lines[2:7] == [
-            " 你：给我200字的诗歌",
+        assert lines[2:8] == [
+            " > 给我200字的诗歌",
             "",
             " ▶ [思考] 先分析用户需要的诗歌主题和字数限制，再组织语言。",
+            "",
             " │ 助手：",
             " │ 春风又绿江南岸，明月何时照我还。",
         ]
-        assert lines[7] == ""
+        assert lines[8] == ""
 
         transcript.add_user_message("再来一首")
         await pilot.pause(0.3)
 
         lines = _rendered_lines(app)
-        assert lines[6] == " │ 春风又绿江南岸，明月何时照我还。"
-        assert lines[7] == ""
-        assert lines[8].startswith(" ▔")
-        assert set(lines[8].strip()) == {"▔"}
-        assert lines[9] == " 你：再来一首"
+        assert lines[7] == " │ 春风又绿江南岸，明月何时照我还。"
+        assert lines[8] == ""
+        assert lines[9].startswith(" ▔")
+        assert set(lines[9].strip()) == {"▔"}
+        assert lines[10] == " > 再来一首"
 
 
 @pytest.mark.asyncio

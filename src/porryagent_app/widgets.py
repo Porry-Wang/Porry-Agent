@@ -110,7 +110,7 @@ _TOKEN_PREFIX_RE = re.compile(
 ASCII_WORD_CHARS = frozenset(ascii_letters + digits + "_-")
 LINE_BREAK_TABLE = str.maketrans("\n\r\t\v\f", "     ")
 _ENTRY_PREFIXES = {
-    "user": ("你：",),
+    "user": ("> ",),
     "assistant": ("助手：", "助手（未完成）："),
     "error": ("[错误]",),
     "notice": ("[提示]",),
@@ -130,7 +130,8 @@ def _entry_text(content: str, entry_kind: str) -> Text:
     text = Text(content)
     for prefix in _ENTRY_PREFIXES.get(entry_kind, ()):
         if content.startswith(prefix):
-            text.stylize("bold", 0, len(prefix))
+            style = "bold green" if entry_kind == "user" else "bold"
+            text.stylize(style, 0, len(prefix))
             break
     return text
 
@@ -416,6 +417,11 @@ class Transcript(VerticalScroll):
     Transcript .notice {
         color: $text-muted;
     }
+    Transcript .reasoning,
+    Transcript .tool,
+    Transcript .tool-result {
+        margin: 1 0 1 0;
+    }
     Transcript .reasoning {
         color: ansi_bright_black;
     }
@@ -680,7 +686,7 @@ class Transcript(VerticalScroll):
             classes += " turn-start"
         self._has_user_message = True
         self._mount_entry(
-            Static(_entry_text(f"你：{text}", "user"), classes=classes)
+            Static(_entry_text(f"> {text}", "user"), classes=classes)
         )
 
     def begin_assistant_message(self) -> None:

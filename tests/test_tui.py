@@ -39,6 +39,7 @@ from porryagent_app.tui import (
     FAILED_TURN_NOTICE,
     RETRY_BUSY_NOTICE,
     RETRY_NONE_NOTICE,
+    SHORTCUT_HINT,
     UNKNOWN_COMMAND_NOTICE,
     PorryTui,
     _StreamEventBuffer,
@@ -450,10 +451,8 @@ async def test_startup_shows_model_and_idle_state(make_app):
         assert "状态：空闲" in bar
         assert app.state == "idle"
         assert app.query_one(StatusBar).has_class("state-idle")
-        assert "Enter 发送" in app.query_one("#shortcuts").content.plain
-        assert "Ctrl+J 换行" in app.query_one("#shortcuts").content.plain
-        assert "/clear 清空" in app.query_one("#shortcuts").content.plain
-        assert "/retry 重试" in app.query_one("#shortcuts").content.plain
+        assert app.query_one("#shortcuts").content.plain == SHORTCUT_HINT
+        assert SHORTCUT_HINT == "Enter 发送｜Ctrl+J 换行｜Ctrl+C 复制｜Ctrl+Q 退出"
         assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
 
 
@@ -610,7 +609,7 @@ async def test_retry_resubmits_last_input_without_duplicate_user_entry(make_app)
         assert [message.role for message in provider.requests[1]] == ["system", "user"]
         assert provider.requests[1][-1].content == "会失败的任务"
         entries = _entries(app)
-        assert sum(entry.startswith("你：") for entry in entries) == 1
+        assert sum(entry.startswith("> ") for entry in entries) == 1
         assert entries.count("助手（未完成）：未完成的输出") == 1
         assert entries[-1] == "助手：重试成功"
         assert app.query_one(Composer).text == ""
@@ -715,6 +714,7 @@ async def test_turn_timer_starts_and_ends_with_agent_turn(make_app):
         transcript = app.query_one(Transcript)
         assert transcript._turn_started is not None
         assert _entries(app)[-1].startswith("▸ 请求中 · ")
+        assert app.query_one("#shortcuts").content.plain == SHORTCUT_HINT
 
         gate.set()
         await _wait_until(pilot, lambda: app.state == "idle")
@@ -780,7 +780,7 @@ async def test_send_streams_reply_into_single_entry(make_app):
         await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
-        assert _entries(app) == ["你：在吗", "助手：你好世界"]
+        assert _entries(app) == ["> 在吗", "助手：你好世界"]
 
 
 @pytest.mark.asyncio
@@ -822,7 +822,7 @@ async def test_ctrl_j_inserts_newline_and_enter_submits(make_app):
         await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
-        assert _entries(app) == ["你：第一行\n第二行", "助手：收到"]
+        assert _entries(app) == ["> 第一行\n第二行", "助手：收到"]
 
 
 @pytest.mark.asyncio
@@ -845,7 +845,7 @@ async def test_shift_enter_inserts_newline_and_enter_submits(make_app):
         await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
-        assert _entries(app) == ["你：第一行\n第二行", "助手：收到"]
+        assert _entries(app) == ["> 第一行\n第二行", "助手：收到"]
 
 
 @pytest.mark.asyncio
@@ -908,7 +908,7 @@ async def test_tool_call_and_result_shown_without_empty_assistant_entry(make_app
         )
 
         entries = _entries(app)
-        assert entries[0] == "你：看看目录"
+        assert entries[0] == "> 看看目录"
         assert entries[1].startswith('[工具] list_directory {"path": "."}')
         assert entries[2] == "助手：目录已列出"
         assert len(entries) == 3
@@ -957,7 +957,7 @@ async def test_stream_buffer_flushes_before_tool_boundary(make_app):
         await _wait_typing_drained(app, pilot)
 
         entries = _entries(app)
-        assert entries[0] == "你：处理任务"
+        assert entries[0] == "> 处理任务"
         assert entries[1].startswith("[思考] 先想一下")
         assert entries[2] == "助手：处理中"
         assert entries[3].startswith('[工具] list_directory {"path": "."}')
@@ -998,7 +998,7 @@ async def test_long_tool_result_stays_collapsed_until_expanded(make_app, tmp_pat
         )
         assert "｜第 0 行内容" in result.title
         assert _entries(app) == [
-            "你：读文件",
+            "> 读文件",
             result.title,
             "助手：读完了",
         ]
@@ -1108,7 +1108,7 @@ async def test_busy_state_ignores_second_submit(make_app):
         await _wait_until(pilot, lambda: app.state == "idle")
         await _wait_typing_drained(app, pilot)
 
-        assert _entries(app) == ["你：第一条", "助手：好的"]
+        assert _entries(app) == ["> 第一条", "助手：好的"]
 
 
 @pytest.mark.asyncio
@@ -1121,7 +1121,7 @@ async def test_turn_failure_shows_error_and_keeps_history_clean(make_app):
         await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
 
         assert _entries(app) == [
-            "你：会失败",
+            "> 会失败",
             f"[提示] {FAILED_TURN_NOTICE}",
             "[错误] 模型请求失败：连接失败",
         ]
@@ -1163,7 +1163,7 @@ async def test_partial_failure_is_marked_and_kept_out_of_history(make_app):
         await _wait_typing_drained(app, pilot)
 
         assert _entries(app) == [
-            "你：会失败",
+            "> 会失败",
             "助手（未完成）：已经输出但未完成",
             f"[提示] {FAILED_TURN_NOTICE}",
             "[错误] 模型请求失败：连接中断",
@@ -2320,7 +2320,7 @@ async def test_activity_line_covers_request_wait(make_app):
         gate.set()
         await _wait_until(pilot, lambda: app.state == "idle")
         await _wait_typing_drained(app, pilot)
-        assert _entries(app) == ["你：在吗", "助手：好的"]
+        assert _entries(app) == ["> 在吗", "助手：好的"]
 
 
 @pytest.mark.asyncio

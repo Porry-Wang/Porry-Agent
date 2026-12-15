@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 import threading
 import time
 from collections.abc import Callable
@@ -48,28 +47,7 @@ STATE_LABELS: dict[TuiState, str] = {
     "exiting": "正在退出",
 }
 
-COPY_KEY = "Cmd+C" if sys.platform == "darwin" else "Ctrl+C"
-COPY_MODE_KEY = "Ctrl+C"
-COPY_HINT = (
-    f"{COPY_KEY} 复制｜{COPY_MODE_KEY} 复制模式"
-    if sys.platform == "darwin"
-    else f"{COPY_KEY} 复制/复制模式"
-)
-
-SHORTCUT_HINTS: dict[TuiState, str] = {
-    "idle": (
-        f"Enter 发送｜Shift+Enter/Ctrl+J 换行｜/clear 清空｜/retry 重试｜"
-        f"/copy 复制回复｜{COPY_HINT}｜Ctrl+Q 退出"
-    ),
-    "running": (
-        f"可继续输入草稿｜Esc 取消本轮｜{COPY_HINT}｜Ctrl+Q 请求退出"
-    ),
-    "awaiting_approval": (
-        f"Enter 触发当前按钮｜Esc 取消本轮｜{COPY_HINT}｜Ctrl+Q 请求退出"
-    ),
-    "cancelling": "正在取消当前轮次，等待工作线程收尾",
-    "exiting": "Ctrl+Q 再次按下将强制退出",
-}
+SHORTCUT_HINT = "Enter 发送｜Ctrl+J 换行｜Ctrl+C 复制｜Ctrl+Q 退出"
 
 EXIT_NOTICE = "已请求退出，正在取消当前操作。"
 CANCEL_NOTICE = "已取消当前轮次。"
@@ -334,7 +312,7 @@ class PorryTui(App[None]):
         )
         yield Transcript(archive_path=default_log_path().with_name("transcript.jsonl"))
         yield Composer()
-        yield Static(Text(SHORTCUT_HINTS["idle"]), id="shortcuts")
+        yield Static(Text(SHORTCUT_HINT), id="shortcuts")
 
     def on_mount(self) -> None:
         if self._runtime is not None and self._runtime.mock_notice:
@@ -519,16 +497,11 @@ class PorryTui(App[None]):
     def _composer(self) -> Composer:
         return self.query_one(Composer)
 
-    @property
-    def _shortcut_hint(self) -> Static:
-        return self.query_one("#shortcuts", Static)
-
     def _apply_state(self, state: TuiState) -> None:
         self._state = state
         self._status_bar.set_state(state, STATE_LABELS[state])
         if state == "idle":
             self._composer.focus_input()
-        self._shortcut_hint.update(Text(SHORTCUT_HINTS[state]))
 
     def _start_agent_turn(self, original_text: str, *, retry: bool = False) -> None:
         text = original_text.strip()
