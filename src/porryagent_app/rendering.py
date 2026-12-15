@@ -16,9 +16,10 @@ _DIFF_HEADER_RE = re.compile(
 
 
 def make_markdown_parser() -> MarkdownIt:
-    """创建只解析基础结构、保留链接图片 HTML 与表格原文的解析器。"""
+    """创建只解析基础结构与表格、保留链接图片 HTML 原文的解析器。"""
     parser = MarkdownIt("commonmark", {"html": False, "linkify": False})
     parser.disable(["image", "link"])
+    parser.enable("table")
     return parser
 
 

@@ -326,6 +326,10 @@ class AssistantEntry(Vertical):
     AssistantEntry Markdown {
         padding: 0;
     }
+    AssistantEntry Markdown MarkdownTableContent > .cell,
+    AssistantEntry Markdown MarkdownTableContent > .header {
+        text-overflow: fold;
+    }
     AssistantEntry Markdown > *:last-child {
         margin-bottom: 0;
     }

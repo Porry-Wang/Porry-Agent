@@ -240,6 +240,37 @@ async def test_assistant_markdown_renders_structure_after_finish():
 
 
 @pytest.mark.asyncio
+async def test_assistant_markdown_renders_table_without_truncating_cells():
+    class AnsiHost(_WidgetsHost):
+        theme = "ansi-dark"
+
+    source = (
+        "| 路径 | 内容 |\n"
+        "|---|---|\n"
+        "| VibeCoding/PlatformAI/ | 问题01-接口标准化、问题02-错误语义、"
+        "问题03-性能SLA.md，README 提出平台 API 的“AI 友好化改造”目标 |\n"
+    )
+    async with AnsiHost().run_test(size=(120, 24)) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.begin_assistant_message()
+        transcript.append_assistant_text(source)
+        entry = transcript.query_one(".assistant", AssistantEntry)
+        transcript.end_assistant_message()
+        tables = []
+        for _ in range(30):
+            await pilot.pause(0.1)
+            tables = entry.query(Markdown.BLOCKS["table_open"])
+            if tables:
+                break
+
+        assert tables
+        lines = _rendered_lines(pilot.app)
+        assert any("┌" in line for line in lines)
+        assert any("问题03-性能SLA.md" in line for line in lines)
+        assert not any("|---|---|" in line for line in lines)
+
+
+@pytest.mark.asyncio
 async def test_failed_assistant_keeps_partial_markdown_literal():
     async with _WidgetsHost().run_test() as pilot:
         transcript = pilot.app.query_one(Transcript)

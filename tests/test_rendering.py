@@ -36,7 +36,7 @@ def test_markdown_parser_renders_core_structure():
     assert {"code_inline", "strong_open"} <= inline_types
 
 
-def test_markdown_parser_keeps_links_images_html_and_tables_literal():
+def test_markdown_parser_renders_tables_and_keeps_links_images_html_literal():
     source = (
         "[链接](https://example.com) ![图片](https://example.com/a.png) <tag>\n\n"
         "| a | b |\n"
@@ -50,14 +50,14 @@ def test_markdown_parser_keeps_links_images_html_and_tables_literal():
     assert "link_open" not in token_types
     assert "image" not in token_types
     assert "html_inline" not in token_types
-    assert "table_open" not in token_types
+    assert "table_open" in token_types
     inline_contents = [token.content for token in tokens if token.type == "inline"]
     assert any("[链接](https://example.com)" in content for content in inline_contents)
     assert any(
         "![图片](https://example.com/a.png)" in content for content in inline_contents
     )
     assert any("<tag>" in content for content in inline_contents)
-    assert any("| a | b |" in content for content in inline_contents)
+    assert {"a", "b", "1", "2"} <= set(inline_contents)
 
 
 def test_diff_styles_only_when_hunk_header_exists():
