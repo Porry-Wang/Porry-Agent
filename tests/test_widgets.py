@@ -8,7 +8,7 @@ from textual.pilot import Pilot
 from textual.widgets import Button, Collapsible, Markdown, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest
-from porry_agent.tools import ToolResult
+from porry_agent.tools import ToolResult, WriteApprovalRequest
 from porryagent_app.transcript_archive import TranscriptArchive
 from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
@@ -29,6 +29,12 @@ from porryagent_app.widgets import (
 )
 
 REQUEST = CommandRequest(argv=("git", "status"), cwd=".")
+WRITE_REQUEST = WriteApprovalRequest(
+    argv=("write_file", "hello.txt"),
+    cwd=".",
+    summary="新建 hello.txt，共 19 字节。",
+    diff="--- /dev/null\n+++ hello.txt\n@@ -0,0 +1,2 @@\n+Hello World\n+second",
+)
 
 
 class _WidgetsHost(App):
@@ -1295,6 +1301,22 @@ async def test_approval_screen_shows_request_and_warning():
         assert "允许执行该命令？" in text
         assert "❯ 1. 拒绝" in text
         assert "2. 允许" in text
+
+
+@pytest.mark.asyncio
+async def test_approval_preview_numbers_diff_lines_by_file_position():
+    async with _ApprovalHost(WRITE_REQUEST).run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        screen = pilot.app.screen
+        diff = screen.query_one("#approval-diff", Static).content.plain
+
+        assert diff.split("\n")[-2:] == ["  1 +Hello World", "  2 +second"]
+        assert "文件：hello.txt" in _plain(screen.query_one("#approval-file", Static))
+        assert "允许应用该文件变更？" in _plain(
+            screen.query_one("#approval-question", Static)
+        )
+        options = screen.query_one("#approval-options")
+        assert options.region.bottom == screen.size.height
 
 
 @pytest.mark.asyncio

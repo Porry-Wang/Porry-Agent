@@ -26,7 +26,11 @@ from textual.widgets import Button, Collapsible, Markdown, Rule, Static, TextAre
 from porry_agent.command_runner import CommandRequest
 from porry_agent.tools import ToolResult, WriteApprovalRequest
 from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS
-from porryagent_app.rendering import make_markdown_parser, style_diff
+from porryagent_app.rendering import (
+    make_markdown_parser,
+    number_diff_lines,
+    style_diff,
+)
 from porryagent_app.transcript_archive import TranscriptArchive, TranscriptRecord
 
 EntryWidget = TypeVar("EntryWidget", bound=Widget)
@@ -1559,7 +1563,7 @@ class ApprovalScreen(ModalScreen[bool]):
                         Text(redact_text(request.summary)), id="approval-summary"
                     )
                     yield Static(
-                        Text(redact_text(request.diff).rstrip("\n")),
+                        Text(number_diff_lines(redact_text(request.diff).rstrip("\n"))),
                         id="approval-diff",
                     )
                 else:

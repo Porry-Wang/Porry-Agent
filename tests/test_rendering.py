@@ -1,7 +1,13 @@
+import difflib
+
 from rich.console import Console
 from rich.text import Text
 
-from porryagent_app.rendering import make_markdown_parser, style_diff
+from porryagent_app.rendering import (
+    make_markdown_parser,
+    number_diff_lines,
+    style_diff,
+)
 
 
 def _style_at(text: Text, offset: int):
@@ -122,3 +128,72 @@ def test_diff_respects_start_offset():
     assert (
         _style_at(text, len(prefix) + len("@@ -1 +1 @@\n-old\n")).color.name == "green"
     )
+
+
+def _unified(before: list[str], after: list[str], path: str = "hello.txt") -> str:
+    return "\n".join(
+        difflib.unified_diff(
+            before,
+            after,
+            fromfile="/dev/null" if not before else path,
+            tofile=path,
+            lineterm="",
+        )
+    )
+
+
+def test_number_diff_lines_labels_new_file_on_new_side_only():
+    diff = _unified([], ["Hello World", "second"])
+
+    assert number_diff_lines(diff).split("\n")[-2:] == [
+        "  1 +Hello World",
+        "  2 +second",
+    ]
+
+
+def test_number_diff_lines_tracks_both_sides_of_a_replacement():
+    diff = _unified(["first", "old line", "tail"], ["first", "new line", "tail"])
+
+    assert number_diff_lines(diff).split("\n")[-4:] == [
+        "1 1  first",
+        "2   -old line",
+        "  2 +new line",
+        "3 3  tail",
+    ]
+
+
+def test_number_diff_lines_pads_gutter_to_widest_line_number():
+    before = [f"line{index}" for index in range(1, 13)]
+    after = before.copy()
+    after[9] = "changed"
+
+    numbered = number_diff_lines(_unified(before, after))
+
+    assert "10    -line10" in numbered.split("\n")
+    assert "   10 +changed" in numbered.split("\n")
+    assert " 7  7  line7" in numbered.split("\n")
+
+
+def test_number_diff_lines_leaves_patch_without_hunk_numbers_untouched():
+    patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch"
+
+    assert number_diff_lines(patch) == patch
+
+
+def test_number_diff_lines_keeps_truncation_notice_unnumbered():
+    diff = _unified(["old"], ["new"]) + "\n[已截断] 差异预览超过 8000 字符。"
+
+    lines = number_diff_lines(diff).split("\n")
+
+    assert lines[-1] == "[已截断] 差异预览超过 8000 字符。"
+    assert lines[-3:-1] == ["1   -old", "  1 +new"]
+
+
+def test_number_diff_lines_restarts_numbering_per_file_and_skips_headers():
+    diff = _unified(["a"], ["b"], "one.txt") + "\n" + _unified(["c"], ["d"], "two.txt")
+
+    lines = number_diff_lines(diff).split("\n")
+
+    assert "--- two.txt" in lines
+    assert "+++ two.txt" in lines
+    assert lines[-2:] == ["1   -c", "  1 +d"]
