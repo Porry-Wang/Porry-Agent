@@ -228,6 +228,7 @@ class PorryTui(App[None]):
     DEFAULT_CSS = """
     PorryTui #shortcuts {
         height: 1;
+        color: ansi_bright_black;
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
