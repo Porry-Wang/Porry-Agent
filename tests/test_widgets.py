@@ -1299,8 +1299,8 @@ async def test_approval_screen_shows_request_and_warning():
         assert "('git', 'status')" not in text
         assert SANDBOX_WARNING in text
         assert "允许执行该命令？" in text
-        assert "❯ 1. 拒绝" in text
-        assert "2. 允许" in text
+        assert "❯ 1. 允许" in text
+        assert "2. 拒绝" in text
 
 
 @pytest.mark.asyncio
@@ -1331,23 +1331,12 @@ async def test_approval_screen_escape_denies():
 
 
 @pytest.mark.asyncio
-async def test_approval_screen_enter_denies_by_default():
-    app = _ApprovalHost()
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        assert not app.screen.query(Button)
-        await pilot.press("enter")
-        await pilot.pause()
-
-    assert app.result is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("keys", [["2"], ["down", "enter"]])
+@pytest.mark.parametrize("keys", [["enter"], ["1"]])
 async def test_approval_screen_allow_selection_approves(keys):
     app = _ApprovalHost()
     async with app.run_test() as pilot:
         await pilot.pause()
+        assert not app.screen.query(Button)
         for key in keys:
             await pilot.press(key)
             await pilot.pause()
@@ -1356,24 +1345,37 @@ async def test_approval_screen_allow_selection_approves(keys):
 
 
 @pytest.mark.asyncio
-async def test_approval_screen_selection_returns_to_deny():
+@pytest.mark.parametrize("keys", [["2"], ["down", "enter"]])
+async def test_approval_screen_deny_selection_denies(keys):
+    app = _ApprovalHost()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        for key in keys:
+            await pilot.press(key)
+            await pilot.pause()
+
+    assert app.result is False
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_selection_returns_to_allow():
     app = _ApprovalHost()
     async with app.run_test() as pilot:
         await pilot.pause()
         await pilot.press("down")
         await pilot.pause()
-        assert "❯ 2. 允许" in _plain(
+        assert "❯ 2. 拒绝" in _plain(
             app.screen.query_one("#approval-option-1", Static)
         )
         await pilot.press("up")
         await pilot.pause()
-        assert "❯ 1. 拒绝" in _plain(
+        assert "❯ 1. 允许" in _plain(
             app.screen.query_one("#approval-option-0", Static)
         )
         await pilot.press("enter")
         await pilot.pause()
 
-    assert app.result is False
+    assert app.result is True
 
 
 @pytest.mark.asyncio
@@ -1390,8 +1392,8 @@ async def test_approval_screen_keeps_command_and_options_visible_when_narrow(siz
             " ".join(line.strip().strip("│").split()) for line in lines
         )
         assert "rm -rf build && python -m build" in body
-        assert "❯ 1. 拒绝" in text
-        assert "2. 允许" in text
+        assert "❯ 1. 允许" in text
+        assert "2. 拒绝" in text
         dialog = pilot.app.screen.query_one("#approval-dialog")
         assert dialog.region.height <= size[1]
 
@@ -1405,8 +1407,8 @@ async def test_approval_options_stay_visible_on_short_terminal(height):
         options = screen.query_one("#approval-options")
         assert options.region.bottom == screen.size.height
         text = "\n".join(_rendered_lines(pilot.app))
-        assert "❯ 1. 拒绝" in text
-        assert "2. 允许" in text
+        assert "❯ 1. 允许" in text
+        assert "2. 拒绝" in text
         assert "git status" in text
 
 

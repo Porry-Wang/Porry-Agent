@@ -1270,7 +1270,7 @@ async def test_approval_allow_runs_tool(make_app):
         assert composer.display is False
         assert app.query_one("#shortcuts", Static).display is False
 
-        await pilot.press("2")
+        await pilot.press("1")
         await _wait_until(pilot, lambda: app.state == "idle")
         await _wait_process_children(app, pilot, ".tool", 1)
 
@@ -1333,7 +1333,7 @@ async def test_write_file_requires_approval_and_redacts_diff(make_app, tmp_path)
         assert secret not in diff
         assert not (tmp_path / "notes.txt").exists()
 
-        await pilot.press("2")
+        await pilot.press("1")
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
@@ -1378,7 +1378,7 @@ async def test_edit_file_requires_approval_and_shows_diff(make_app, tmp_path):
         assert "+hello agent" in diff
         assert target.read_text(encoding="utf-8") == "hello world\n"
 
-        await pilot.press("2")
+        await pilot.press("1")
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
@@ -1411,7 +1411,7 @@ async def test_write_file_denial_keeps_existing_content(make_app, tmp_path):
             "覆盖 notes.txt"
             in screen.query_one("#approval-summary", Static).content.plain
         )
-        await pilot.press("enter")
+        await pilot.press("2")
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert target.read_text(encoding="utf-8") == "before\n"
@@ -1443,7 +1443,7 @@ async def test_long_write_diff_stays_scrollable_and_deny_key_works(make_app, tmp
         preview.scroll_end(animate=False)
         await pilot.pause()
         assert preview.scroll_y > 0
-        await pilot.press("enter")
+        await pilot.press("2")
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert not (tmp_path / "large.txt").exists()
@@ -1509,7 +1509,7 @@ async def test_apply_patch_delete_and_add_require_batch_preview(make_app, tmp_pa
         assert old_file.exists()
         assert not (tmp_path / "new.txt").exists()
 
-        await pilot.press("2")
+        await pilot.press("1")
         await _wait_until(
             pilot, lambda: app.state == "idle" and len(provider.requests) == 2
         )
@@ -1579,7 +1579,7 @@ async def test_long_command_approval_is_quoted_scrollable_and_counted_down(make_
         await pilot.pause()
         assert preview.scroll_y > after_up
 
-        await pilot.press("enter")
+        await pilot.press("2")
         await _wait_until(pilot, lambda: app.state == "idle")
         assert decisions == [False]
 
@@ -1611,7 +1611,7 @@ async def test_command_approval_preview_is_redacted(make_app):
         assert secret not in command
         assert "[已脱敏]" in command
 
-        await pilot.press("enter")
+        await pilot.press("2")
         await _wait_until(pilot, lambda: app.state == "idle")
 
 
@@ -1725,7 +1725,7 @@ async def test_stale_approval_callback_keeps_next_request_state(make_app, monkey
             lambda: app.state == "awaiting_approval" and len(callbacks) == 1,
         )
 
-        await pilot.press("enter")
+        await pilot.press("2")
         await _wait_until(
             pilot,
             lambda: app.state == "awaiting_approval" and len(callbacks) == 2,
@@ -1741,7 +1741,7 @@ async def test_stale_approval_callback_keeps_next_request_state(make_app, monkey
         assert app._bridge.pending_ticket == second_ticket
         assert app.screen is second_screen
 
-        await pilot.press("enter")
+        await pilot.press("2")
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert decisions == [False, False]

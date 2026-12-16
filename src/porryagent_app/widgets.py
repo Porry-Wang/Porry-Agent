@@ -71,7 +71,7 @@ def _matching_slash_commands(text: str) -> tuple[tuple[str, str], ...]:
 
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 WRITE_WARNING = "文件变更会直接修改工作区；请确认路径、摘要与差异。"
-APPROVAL_OPTIONS: tuple[tuple[str, bool], ...] = (("拒绝", False), ("允许", True))
+APPROVAL_OPTIONS: tuple[tuple[str, bool], ...] = (("允许", True), ("拒绝", False))
 COMPACT_APPROVAL_HEIGHT = 10
 TINY_APPROVAL_HEIGHT = 6
 REDACTED = "[已脱敏]"
@@ -1414,15 +1414,15 @@ class Composer(Vertical):
 
 
 class ApprovalScreen(ModalScreen[bool]):
-    """命令或文件变更审批窗口：默认选中拒绝，Esc 只拒绝当次审批，超时按拒绝关闭。"""
+    """命令或文件变更审批窗口：默认选中允许，Esc 只拒绝当次审批，超时按拒绝关闭。"""
 
     BINDINGS = [
         Binding("escape", "deny", "拒绝"),
         Binding("enter", "confirm", "确认", show=False),
         Binding("up", "move_selection(-1)", "上移", show=False),
         Binding("down", "move_selection(1)", "下移", show=False),
-        Binding("1", "choose(0)", "拒绝", show=False),
-        Binding("2", "choose(1)", "允许", show=False),
+        Binding("1", "choose(0)", "允许", show=False),
+        Binding("2", "choose(1)", "拒绝", show=False),
     ]
 
     DEFAULT_CSS = """
