@@ -1415,7 +1415,7 @@ class Composer(Vertical):
 
 
 class ApprovalScreen(ModalScreen[bool]):
-    """命令或文件变更审批窗口：默认拒绝，超时自动关闭；在 PorryTui 中 Esc 取消整轮。"""
+    """命令或文件变更审批窗口：默认选中拒绝，Esc 只拒绝当次审批，超时按拒绝关闭。"""
 
     BINDINGS = [
         Binding("escape", "deny", "拒绝"),
