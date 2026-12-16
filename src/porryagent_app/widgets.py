@@ -50,9 +50,9 @@ ASSISTANT_CATCHUP_DIVISOR = 8
 FOLLOW_BOTTOM_TOLERANCE = 2
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
-    ("/clear", "清空当前会话"),
-    ("/retry", "重试上一轮失败任务"),
     ("/copy", "复制上次助手回复"),
+    ("/retry", "重试上一轮失败任务"),
+    ("/clear", "清空当前会话"),
 )
 
 
@@ -67,6 +67,7 @@ def _matching_slash_commands(text: str) -> tuple[tuple[str, str], ...]:
     if len(matches) == 1 and matches[0][0] == text:
         return ()
     return matches
+
 
 SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 WRITE_WARNING = "文件变更会直接修改工作区；请确认路径、摘要与差异。"
@@ -727,9 +728,7 @@ class Transcript(VerticalScroll):
         if self._has_user_message:
             classes += " turn-start"
         self._has_user_message = True
-        self._mount_entry(
-            Static(_entry_text(f"> {text}", "user"), classes=classes)
-        )
+        self._mount_entry(Static(_entry_text(f"> {text}", "user"), classes=classes))
 
     def begin_assistant_message(self) -> None:
         self._assistant = self._mount_entry(AssistantEntry())
