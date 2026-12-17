@@ -7,11 +7,11 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from porry_agent.cancellation import StopSignal
 from porry_agent.messages import Message, ToolCall
 from porry_agent.provider import (
     Provider,
     ProviderCancelled,
-    StopSignal,
     StreamProgressCallback,
     TextDeltaCallback,
 )

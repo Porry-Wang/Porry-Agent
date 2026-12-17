@@ -2,7 +2,7 @@ import pytest
 
 from porry_agent.command_runner import CommandRequest
 from porry_agent.config import Settings, load_settings
-from porry_agent.openai_provider import ProviderError
+from porry_agent.provider import ProviderError
 from porry_agent.provider import MockProvider
 from porry_agent.runtime import build_runtime, make_command_approval
 

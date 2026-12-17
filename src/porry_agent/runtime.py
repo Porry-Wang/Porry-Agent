@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from porry_agent.cancellation import StopSignal
 from porry_agent.command_runner import (
     CommandApproval,
     CommandRequest,
     CommandSessions,
-    CommandStopSignal,
 )
 from porry_agent.config import Settings
-from porry_agent.provider import MockProvider, Provider, build_provider
+from porry_agent.provider import MockProvider, Provider
+from porry_agent.provider_factory import build_provider
 from porry_agent.tools import ToolSpec, build_default_tools, render_system_prompt
 
 MOCK_NOTICE = (
@@ -94,7 +95,7 @@ def build_runtime(
     *,
     confirm_command: CommandApproval | None = None,
     confirm_write: CommandApproval | None = None,
-    should_stop: CommandStopSignal | None = None,
+    should_stop: StopSignal | None = None,
 ) -> Runtime:
     """按配置组装运行时；Provider 组装失败时先关闭命令会话再抛错。
 

@@ -7,13 +7,15 @@ import json
 import httpx2
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 from openai.types.chat import ChatCompletion
-from porry_agent.messages import Message, ReasoningDelta, ToolCall, ToolCallNamed
+from porry_agent.cancellation import StopSignal
+from porry_agent.messages import Message, ToolCall
 from porry_agent.provider import (
     ProviderCancelled,
-    StopSignal,
+    ProviderError,
     StreamProgressCallback,
     TextDeltaCallback,
 )
+from porry_agent.stream_events import ReasoningDelta, ToolCallNamed
 from porry_agent.tools import ToolSpec
 
 REQUEST_TIMEOUT_SECONDS = 60.0
@@ -26,10 +28,6 @@ _TRUNCATED_MESSAGE = (
 _FILTERED_MESSAGE = (
     "回复被内容过滤拦截（finish_reason=content_filter），未返回可用结果。"
 )
-
-
-class ProviderError(Exception):
-    """模型请求或连接配置错误。"""
 
 
 def _check_finish_reason(reason: str | None) -> None:

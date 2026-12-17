@@ -7,14 +7,10 @@ from openai import APIError
 from openai.types.chat import ChatCompletionChunk
 
 from porry_agent import openai_provider
-from porry_agent.messages import (
-    Message,
-    ReasoningDelta,
-    ToolCall,
-    ToolCallNamed,
-)
-from porry_agent.openai_provider import OpenAIProvider, ProviderError
-from porry_agent.provider import ProviderCancelled
+from porry_agent.messages import Message, ToolCall
+from porry_agent.openai_provider import OpenAIProvider
+from porry_agent.provider import ProviderCancelled, ProviderError
+from porry_agent.stream_events import ReasoningDelta, ToolCallNamed
 from porry_agent.tools import ToolResult, ToolSpec
 
 TEXT_REPLY = {"choices": [{"message": {"role": "assistant", "content": "你好"}}]}

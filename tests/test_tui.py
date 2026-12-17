@@ -16,8 +16,9 @@ from textual.widgets import Collapsible, Markdown, Static, TextArea
 
 from porry_agent.command_runner import CommandRequest, CommandSessions
 from porry_agent.config import Settings
-from porry_agent.messages import Message, ReasoningDelta, ToolCall, ToolCallNamed
-from porry_agent.openai_provider import ProviderError
+from porry_agent.messages import Message, ToolCall
+from porry_agent.provider import ProviderError
+from porry_agent.stream_events import ReasoningDelta, ToolCallNamed
 from porry_agent.runtime import build_runtime
 from porry_agent.tools import (
     ToolResult,

@@ -15,6 +15,7 @@ from typing import TypeVar
 from pydantic import BaseModel
 
 from porry_agent.atomic_write import AtomicWriteError
+from porry_agent.cancellation import StopSignal
 from porry_agent.command_runner import (
     DEFAULT_COMMAND_TIMEOUT_SECONDS,
     DEFAULT_COMMAND_YIELD_SECONDS,
@@ -27,7 +28,6 @@ from porry_agent.command_runner import (
     CommandRequest,
     CommandResult,
     CommandSessions,
-    CommandStopSignal,
     render_command_result,
     run_workspace_command,
 )
@@ -547,7 +547,7 @@ def build_default_tools(
     approve_command: CommandApproval | None = None,
     approve_write: CommandApproval | None = None,
     command_sessions: CommandSessions | None = None,
-    should_stop: CommandStopSignal | None = None,
+    should_stop: StopSignal | None = None,
 ) -> dict[str, ToolSpec]:
     """构造默认工具集；handler 绑定工作目录，写审批回调缺省时直接执行。"""
     root = workspace_root.resolve()
@@ -1455,7 +1455,7 @@ def build_default_tools(
 def make_executor(
     tools: dict[str, ToolSpec],
     *,
-    should_stop: CommandStopSignal | None = None,
+    should_stop: StopSignal | None = None,
     on_result: Callable[[ToolCall, ToolResult], None] | None = None,
 ) -> Callable[[ToolCall], str]:
     """把工具集包装成主循环执行回调；结构化回执可选交给展示层，模型仍接收文本。"""

@@ -2,8 +2,9 @@ import pytest
 
 from porry_agent.config import load_settings
 from porry_agent.messages import Message
-from porry_agent.openai_provider import OpenAIProvider, ProviderError
-from porry_agent.provider import MockProvider, build_provider
+from porry_agent.openai_provider import OpenAIProvider
+from porry_agent.provider import MockProvider, ProviderError
+from porry_agent.provider_factory import build_provider
 from porry_agent.tools import build_default_tools
 
 
@@ -60,7 +61,8 @@ def test_same_name_two_vendors_coexist(tmp_path, monkeypatch):
     assert relay._model == official._model == "qwen3.8-flash"
     assert str(relay._client.base_url) == "https://api.openlux.ai/v1/"
     assert str(official._client.base_url) == (
-        "https://dashscope.aliyuncs.com/compatible-mode/v1/")
+        "https://dashscope.aliyuncs.com/compatible-mode/v1/"
+    )
 
 
 def test_unknown_vendor_lists_known(tmp_path):

@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+from porry_agent.cancellation import StopSignal
+
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 60.0
 MAX_COMMAND_TIMEOUT_SECONDS = 600.0
 MAX_COMMAND_ARGUMENTS = 128
@@ -83,7 +85,6 @@ class CommandResult:
 
 
 CommandApproval = Callable[[CommandRequest], bool]
-CommandStopSignal = Callable[[], bool]
 
 
 @dataclass
@@ -421,7 +422,7 @@ class CommandSessions:
         session_id: object,
         chars: object = "",
         yield_time_seconds: object = DEFAULT_COMMAND_YIELD_SECONDS,
-        should_stop: CommandStopSignal | None = None,
+        should_stop: StopSignal | None = None,
     ) -> CommandResult:
         if not isinstance(session_id, str) or not session_id:
             raise CommandError("invalid_args", "session_id 必须是非空字符串。")
@@ -614,7 +615,7 @@ def run_workspace_command(
     approve: CommandApproval | None = None,
     background: object = False,
     sessions: CommandSessions | None = None,
-    should_stop: CommandStopSignal | None = None,
+    should_stop: StopSignal | None = None,
 ) -> CommandResult:
     """在工作区内执行 argv 命令；后台模式由 sessions 管理生命周期。"""
     is_background = _validate_background_flag(background)

@@ -7,7 +7,7 @@ import sys
 
 from porry_agent.config import ConfigError, Settings, load_settings
 from porry_agent.logging_setup import default_log_path, setup_logging
-from porry_agent.openai_provider import ProviderError
+from porry_agent.provider import ProviderError
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -10,7 +10,7 @@ from porry_agent.config import ConfigError, Settings, load_settings
 from porry_agent.logging_setup import setup_logging
 from porry_agent.loop import LoopError, run_loop
 from porry_agent.messages import ToolCall
-from porry_agent.openai_provider import ProviderError
+from porry_agent.provider import ProviderError
 from porry_agent.runtime import build_runtime
 from porry_agent.tools import make_executor
 

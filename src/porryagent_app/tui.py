@@ -19,9 +19,10 @@ from porry_agent.command_runner import CommandRequest
 from porry_agent.config import Settings
 from porry_agent.logging_setup import default_log_path
 from porry_agent.loop import LoopError, LoopResult, run_loop
-from porry_agent.messages import Message, ReasoningDelta, StreamProgress, ToolCall
-from porry_agent.openai_provider import ProviderError
+from porry_agent.messages import Message, ToolCall
+from porry_agent.provider import ProviderError
 from porry_agent.runtime import Runtime, build_runtime
+from porry_agent.stream_events import ReasoningDelta, StreamProgress
 from porry_agent.tools import ToolResult, make_executor
 from porryagent_app.approval import (
     DEFAULT_APPROVAL_TIMEOUT_SECONDS,

@@ -2,7 +2,8 @@ import json
 
 import pytest
 
-from porry_agent.messages import Message, ReasoningDelta, ToolCall, ToolCallNamed
+from porry_agent.messages import Message, ToolCall
+from porry_agent.stream_events import ReasoningDelta, ToolCallNamed
 from porry_agent.provider import MockProvider, ProviderCancelled
 from porry_agent.loop import CANCELLED_TOOL_RESULT, LoopError, run_loop
 from porry_agent.tools import build_default_tools, make_executor, render_system_prompt
