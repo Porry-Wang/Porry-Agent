@@ -1,4 +1,5 @@
 import shlex
+import shutil
 import time
 
 import pytest
@@ -102,13 +103,41 @@ def test_bash_inherits_host_environment(bash, monkeypatch):
     assert result.preview == "inherited-value"
 
 
+def test_bash_sets_shell_and_git_editor_environment(
+    bash, tmp_path, monkeypatch
+):
+    bash_path = shutil.which("bash")
+    if bash_path is None:
+        pytest.skip("需要 bash")
+    home = tmp_path / "empty-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SHELL", bash_path)
+
+    result = bash.run(
+        BashRequest(
+            command=(
+                "printf '%s\\n%s\\n%s' \"$SHELL\" \"$GIT_EDITOR\" "
+                "\"$PORRY_BASH_ENV_TEST\""
+            )
+        )
+    )
+
+    assert result.exit_code == 0
+    assert result.preview == f"{bash_path}\ntrue\n"
+
+
 def test_bash_loads_user_login_profile(bash, tmp_path, monkeypatch):
+    bash_path = shutil.which("bash")
+    if bash_path is None:
+        pytest.skip("需要 bash")
     home = tmp_path / "home"
     home.mkdir()
     (home / ".bash_profile").write_text(
         "export PORRY_BASH_PROFILE_TEST='from-profile'\n"
     )
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SHELL", bash_path)
 
     result = bash.run(
         BashRequest(command="printf '%s' \"$PORRY_BASH_PROFILE_TEST\"")
@@ -116,6 +145,157 @@ def test_bash_loads_user_login_profile(bash, tmp_path, monkeypatch):
 
     assert result.exit_code == 0
     assert result.preview == "from-profile"
+
+
+def test_bash_selects_zsh_from_shell_environment(bash, tmp_path, monkeypatch):
+    zsh_path = shutil.which("zsh")
+    if zsh_path is None:
+        pytest.skip("需要 zsh")
+    home = tmp_path / "zsh-home"
+    home.mkdir()
+    (home / ".zprofile").write_text(
+        "export PORRY_ZSH_PROFILE_TEST='from-zsh-profile'\n"
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SHELL", zsh_path)
+
+    result = bash.run(
+        BashRequest(
+            command=(
+                "printf '%s|%s' \"${ZSH_VERSION:+zsh}\" "
+                "\"$PORRY_ZSH_PROFILE_TEST\""
+            )
+        )
+    )
+
+    assert result.exit_code == 0
+    assert result.preview == "zsh|from-zsh-profile"
+
+
+def test_bash_persists_physical_cwd_between_commands(bash, tmp_path):
+    target = tmp_path / "sub"
+    target.mkdir()
+
+    changed = bash.run(
+        BashRequest(command=f"cd {shlex.quote(str(target))}")
+    )
+    assert changed.exit_code == 0
+    assert bash.cwd == target.resolve()
+
+    checked = bash.run(BashRequest(command="pwd -P"))
+    assert checked.exit_code == 0
+    assert checked.preview.strip() == str(target.resolve())
+
+
+def test_bash_persists_cwd_outside_workspace(
+    bash, tmp_path, tmp_path_factory
+):
+    outside = tmp_path_factory.mktemp("outside-workspace")
+
+    changed = bash.run(
+        BashRequest(command=f"cd {shlex.quote(str(outside))}")
+    )
+    assert changed.exit_code == 0
+    assert bash.cwd == outside.resolve()
+
+    checked = bash.run(BashRequest(command="pwd -P"))
+    assert checked.preview.strip() == str(outside.resolve())
+
+
+def test_bash_failed_command_does_not_persist_cwd(bash, tmp_path):
+    target = tmp_path / "sub"
+    target.mkdir()
+
+    result = bash.run(
+        BashRequest(command=f"cd {shlex.quote(str(target))}; exit 3")
+    )
+
+    assert result.exit_code == 3
+    assert bash.cwd == tmp_path.resolve()
+
+
+def test_bash_background_command_does_not_persist_cwd(bash, tmp_path):
+    target = tmp_path / "sub"
+    target.mkdir()
+
+    started = bash.run(
+        BashRequest(
+            command=f"cd {shlex.quote(str(target))}",
+            run_in_background=True,
+        )
+    )
+    assert started.task_id is not None
+    wait_for_task_status(bash, started.task_id, {"completed", "failed", "stopped"})
+    assert bash.cwd == tmp_path.resolve()
+
+
+def test_bash_timeout_background_does_not_persist_cwd(bash, tmp_path):
+    target = tmp_path / "sub"
+    target.mkdir()
+
+    result = bash.run(
+        BashRequest(
+            command=f"cd {shlex.quote(str(target))}; sleep 30",
+            timeout_ms=100,
+        )
+    )
+    assert result.status == "backgrounded"
+    assert result.task_id is not None
+    bash.stop(result.task_id)
+
+    assert bash.cwd == tmp_path.resolve()
+
+
+def test_bash_recovers_when_cwd_directory_disappears(bash, tmp_path):
+    target = tmp_path / "ephemeral"
+    target.mkdir()
+    changed = bash.run(
+        BashRequest(command=f"cd {shlex.quote(str(target))}")
+    )
+    assert changed.exit_code == 0
+    assert bash.cwd == target.resolve()
+
+    target.rmdir()
+
+    result = bash.run(BashRequest(command="pwd -P"))
+
+    assert result.exit_code == 0
+    assert result.preview.strip() == str(tmp_path.resolve())
+    assert bash.cwd == tmp_path.resolve()
+
+
+def test_bash_reads_timeout_limits_from_environment(bash, monkeypatch):
+    monkeypatch.setenv("BASH_DEFAULT_TIMEOUT_MS", "1234")
+    monkeypatch.setenv("BASH_MAX_TIMEOUT_MS", "2345")
+
+    with pytest.raises(BashError) as raised:
+        bash.run(BashRequest(command="echo hi", timeout_ms=2346))
+    assert raised.value.error_type == "invalid_args"
+
+    result = bash.run(BashRequest(command="echo hi", timeout_ms=2345))
+    assert result.exit_code == 0
+
+
+def test_bash_default_timeout_comes_from_environment(bash, monkeypatch):
+    monkeypatch.setenv("BASH_DEFAULT_TIMEOUT_MS", "100")
+
+    result = bash.run(BashRequest(command="sleep 30"))
+    try:
+        assert result.status == "backgrounded"
+        assert result.task_id is not None
+    finally:
+        if result.task_id is not None:
+            bash.stop(result.task_id)
+
+
+def test_bash_max_timeout_is_at_least_default(bash, monkeypatch):
+    monkeypatch.setenv("BASH_DEFAULT_TIMEOUT_MS", "700000")
+    monkeypatch.setenv("BASH_MAX_TIMEOUT_MS", "600000")
+
+    result = bash.run(BashRequest(command="echo ok", timeout_ms=650000))
+
+    assert result.exit_code == 0
+    assert result.preview.strip() == "ok"
 
 
 def test_bash_keeps_full_output_and_returns_tail_preview(bash):
@@ -254,6 +434,7 @@ def test_bash_rejects_symlinked_output_directory(
 
 
 def test_bash_reports_missing_executable(bash, monkeypatch):
+    monkeypatch.delenv("SHELL", raising=False)
     monkeypatch.setattr("porry_agent.bash.shutil.which", lambda _: None)
 
     with pytest.raises(BashError, match="bash") as raised:

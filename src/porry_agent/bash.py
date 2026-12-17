@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -74,6 +76,7 @@ class BashTask:
     status: BashStatus = "running"
     finished_at: float | None = None
     error: str | None = None
+    cwd_file: Path | None = None
 
 
 def _build_popen_options() -> dict[str, object]:
@@ -148,14 +151,80 @@ def _terminate_process_tree(
         pass
 
 
-def _resolve_bash() -> str:
-    path = shutil.which("bash")
+def _read_positive_int_env(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if not raw:
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _get_default_timeout_ms() -> int:
+    return _read_positive_int_env("BASH_DEFAULT_TIMEOUT_MS") or DEFAULT_TIMEOUT_MS
+
+
+def _get_max_timeout_ms() -> int:
+    default = _get_default_timeout_ms()
+    configured = _read_positive_int_env("BASH_MAX_TIMEOUT_MS")
+    if configured is not None:
+        return max(configured, default)
+    return max(MAX_TIMEOUT_MS, default)
+
+
+def _is_executable(path: str) -> bool:
+    if not path:
+        return False
+    candidate = path if os.sep in path else shutil.which(path)
+    if not candidate:
+        return False
+    try:
+        return os.path.isfile(candidate) and os.access(candidate, os.X_OK)
+    except OSError:
+        return False
+
+
+def _resolve_shell() -> str:
+    env_shell = os.environ.get("SHELL", "")
+    shell_name = Path(env_shell).name if env_shell else ""
+    if env_shell and ("bash" in shell_name or "zsh" in shell_name):
+        if _is_executable(env_shell):
+            return env_shell
+    order = ("bash", "zsh") if "bash" in shell_name else ("zsh", "bash")
+    for name in order:
+        candidate = shutil.which(name)
+        if candidate and _is_executable(candidate):
+            return candidate
+    raise BashError(
+        "bash_unavailable",
+        "未找到可用的 shell（bash 或 zsh），请先安装并确保它在 PATH 中。",
+    )
+
+
+def _create_cwd_file() -> Path:
+    try:
+        handle, raw_path = tempfile.mkstemp(prefix="porry-agent-cwd-")
+        os.close(handle)
+    except OSError as exc:
+        raise BashError("io_error", f"无法创建 cwd 跟踪文件：{exc}") from exc
+    return Path(raw_path)
+
+
+def _remove_cwd_file(path: Path | None) -> None:
     if path is None:
-        raise BashError(
-            "bash_unavailable",
-            "未找到 bash 可执行文件，请先安装 bash 并确保它在 PATH 中。",
-        )
-    return path
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _wrap_command(command: str, cwd_file: Path) -> str:
+    quoted_command = shlex.quote(command)
+    quoted_cwd = shlex.quote(str(cwd_file))
+    return f"eval {quoted_command} && pwd -P >| {quoted_cwd}"
 
 
 def _validate_request(request: object) -> BashRequest:
@@ -170,17 +239,18 @@ def _validate_request(request: object) -> BashRequest:
         raise BashError("invalid_args", "description 必须是字符串。")
     raw_timeout = request.timeout_ms
     if raw_timeout is None:
-        timeout_ms: float = DEFAULT_TIMEOUT_MS
+        timeout_ms: float = _get_default_timeout_ms()
     elif isinstance(raw_timeout, bool) or not isinstance(
         raw_timeout, (int, float)
     ):
         raise BashError("invalid_args", "timeout_ms 必须是数字。")
     else:
         timeout_ms = float(raw_timeout)
-        if not 0 < timeout_ms <= MAX_TIMEOUT_MS:
+        max_timeout_ms = _get_max_timeout_ms()
+        if not 0 < timeout_ms <= max_timeout_ms:
             raise BashError(
                 "invalid_args",
-                f"timeout_ms 必须在 (0, {MAX_TIMEOUT_MS}] 之间。",
+                f"timeout_ms 必须在 (0, {max_timeout_ms}] 之间。",
             )
     if not isinstance(request.run_in_background, bool):
         raise BashError("invalid_args", "run_in_background 必须是布尔值。")
@@ -256,7 +326,12 @@ class Bash:
         self._ensure_open()
         output_path = self._create_output_path()
         started = time.monotonic()
-        process = self._spawn(normalized.command, output_path)
+        cwd_file = None if normalized.run_in_background else _create_cwd_file()
+        try:
+            process = self._spawn(normalized.command, output_path, cwd_file=cwd_file)
+        except BaseException:
+            _remove_cwd_file(cwd_file)
+            raise
         if normalized.run_in_background:
             task = self._register_task(process, output_path, started)
             if self._should_stop is not None and self._should_stop():
@@ -274,16 +349,26 @@ class Bash:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    task = self._register_task(process, output_path, started)
+                    task = self._register_task(
+                        process,
+                        output_path,
+                        started,
+                        cwd_file=cwd_file,
+                    )
+                    cwd_file = None
                     return self._build_task_result(task, initial=True)
                 time.sleep(min(POLL_INTERVAL_SECONDS, remaining))
         except BaseException:
+            _remove_cwd_file(cwd_file)
             _terminate_process_tree(process)
             raise
         try:
             process.wait(timeout=POLL_INTERVAL_SECONDS)
         except subprocess.TimeoutExpired:
             pass
+        if not stopped and process.returncode == 0:
+            self._update_cwd_from_file(cwd_file)
+        _remove_cwd_file(cwd_file)
         status: BashStatus = "stopped" if stopped else "completed"
         return self._build_result(
             status=status,
@@ -322,6 +407,7 @@ class Bash:
                 task.finished_at = time.monotonic()
         if should_terminate:
             _terminate_process_tree(task.process)
+        self._discard_task_cwd(task)
         return self._build_task_result(task)
 
     def close(self) -> None:
@@ -346,6 +432,8 @@ class Bash:
             remaining = max(0.0, deadline - time.monotonic())
             budget = remaining / (len(running) - index)
             _terminate_process_tree(task.process, timeout_seconds=budget)
+        for task in tasks:
+            self._discard_task_cwd(task)
 
     def _ensure_open(self) -> None:
         with self._lock:
@@ -377,14 +465,27 @@ class Bash:
             raise BashError("outside_workspace", "Bash 输出目录越界：不在工作区内。")
         return path
 
-    def _spawn(self, command: str, output_path: Path) -> subprocess.Popen[bytes]:
-        executable = _resolve_bash()
+    def _spawn(
+        self,
+        command: str,
+        output_path: Path,
+        *,
+        cwd_file: Path | None = None,
+    ) -> subprocess.Popen[bytes]:
+        executable = _resolve_shell()
+        shell_command = (
+            _wrap_command(command, cwd_file) if cwd_file is not None else command
+        )
+        env = os.environ.copy()
+        env["SHELL"] = executable
+        env["GIT_EDITOR"] = "true"
+        cwd = self._current_cwd()
         try:
             with output_path.open("xb") as stream:
                 return subprocess.Popen(
-                    [executable, "-lc", command],
-                    cwd=self._cwd,
-                    env=os.environ.copy(),
+                    [executable, "-lc", shell_command],
+                    cwd=cwd,
+                    env=env,
                     stdin=subprocess.DEVNULL,
                     stdout=stream,
                     stderr=subprocess.STDOUT,
@@ -393,19 +494,52 @@ class Bash:
                     **_build_popen_options(),
                 )
         except OSError as exc:
-            raise BashError("io_error", f"无法启动 bash：{exc}") from exc
+            raise BashError("io_error", f"无法启动 shell：{exc}") from exc
+
+    def _current_cwd(self) -> Path:
+        with self._lock:
+            if not self._cwd.is_dir():
+                self._cwd = self._root
+            return self._cwd
+
+    def _update_cwd_from_file(self, cwd_file: Path | None) -> None:
+        if cwd_file is None:
+            return
+        try:
+            raw_cwd = cwd_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if not raw_cwd:
+            return
+        try:
+            resolved = Path(raw_cwd).resolve(strict=True)
+        except (OSError, RuntimeError):
+            return
+        if not resolved.is_dir():
+            return
+        with self._lock:
+            self._cwd = resolved
+
+    def _discard_task_cwd(self, task: BashTask) -> None:
+        with self._lock:
+            cwd_file = task.cwd_file
+            task.cwd_file = None
+        _remove_cwd_file(cwd_file)
 
     def _register_task(
         self,
         process: subprocess.Popen[bytes],
         output_path: Path,
         started: float,
+        *,
+        cwd_file: Path | None = None,
     ) -> BashTask:
         task = BashTask(
             task_id=uuid.uuid4().hex[:12],
             process=process,
             output_path=output_path,
             started=started,
+            cwd_file=cwd_file,
         )
         with self._lock:
             if self._closed:
@@ -426,6 +560,7 @@ class Bash:
         return task
 
     def _refresh_task(self, task: BashTask) -> None:
+        cwd_file = None
         with self._lock:
             if task.status != "running":
                 return
@@ -435,11 +570,16 @@ class Bash:
                 task.status = "failed"
                 task.error = str(exc)
                 task.finished_at = time.monotonic()
-                return
-            if exit_code is None:
-                return
-            task.status = "completed"
-            task.finished_at = time.monotonic()
+                cwd_file = task.cwd_file
+                task.cwd_file = None
+            else:
+                if exit_code is None:
+                    return
+                task.status = "completed"
+                task.finished_at = time.monotonic()
+                cwd_file = task.cwd_file
+                task.cwd_file = None
+        _remove_cwd_file(cwd_file)
 
     def _build_task_result(
         self, task: BashTask, *, initial: bool = False
