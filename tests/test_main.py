@@ -74,13 +74,14 @@ def test_empty_cli_model_rejected(capsys):
     assert "启动失败" in capsys.readouterr().err
 
 
-def test_no_task_enters_repl(monkeypatch, capsys):
-    inputs = iter(["你好", "exit"])
-    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
-    assert main([]) == 0
-    out = capsys.readouterr()
-    assert "mock: 你好" in out.out
-    assert "[done] turns=1 stop=completed" in out.out
+def test_no_task_points_to_tui(monkeypatch, capsys):
+    def fail_input(_prompt=""):
+        raise AssertionError("无任务参数不应读取 stdin")
+    monkeypatch.setattr("builtins.input", fail_input)
+    assert main([]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "请提供任务描述；交互模式请运行 porryagent。" in captured.err
 
 
 def test_task_arg_one_shot_does_not_read_stdin(monkeypatch, capsys):
