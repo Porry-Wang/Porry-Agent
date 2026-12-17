@@ -1,14 +1,14 @@
 import json
 import os
-import sys
+import shlex
+import time
 from pathlib import Path
 
 import pytest
 
-import porry_agent.command_runner as command_module
 import porry_agent.patch as patch_module
 import porry_agent.tools as tools_module
-from porry_agent.command_runner import CommandResult, CommandSessions
+from porry_agent.bash import Bash
 from porry_agent.messages import ToolCall
 from porry_agent.tools import (
     CANCELLED_TOOL_RESULT,
@@ -33,19 +33,19 @@ def executor(workspace):
 
 
 @pytest.fixture()
-def command_sessions(workspace):
-    sessions = CommandSessions(workspace)
-    yield sessions
-    sessions.close()
+def bash_runtime(workspace):
+    instance = Bash(workspace)
+    yield instance
+    instance.close()
 
 
 @pytest.fixture()
-def command_executor(workspace, command_sessions):
+def bash_executor(workspace, bash_runtime):
     return make_executor(
         build_default_tools(
             workspace,
             approve_command=lambda request: True,
-            command_sessions=command_sessions,
+            bash=bash_runtime,
         )
     )
 
@@ -1490,35 +1490,100 @@ def test_search_tool_requires_query(workspace):
     assert tools["search_content"].parameters["required"] == ["query"]
 
 
-def test_run_command_tool_declares_execution_boundary(workspace):
+def test_bash_tool_declares_execution_contract(workspace):
     tools = build_default_tools(workspace)
-    spec = tools["run_command"]
+    spec = tools["bash"]
 
-    assert "run_tests" not in tools
     assert spec.read_only is False
     assert spec.parameters["required"] == ["command"]
     assert set(spec.parameters["properties"]) == {
         "command",
-        "cwd",
-        "timeout_seconds",
-        "background",
+        "description",
+        "timeout_ms",
+        "run_in_background",
     }
-    assert "不是操作系统沙箱" in spec.description
-    assert "read_file" in spec.description
-    assert "write_stdin" in spec.description
-    assert "stop_command" in spec.description
+    assert "bash_output" in spec.description
+    assert "bash_stop" in spec.description
+    assert "完整继承当前进程环境" in spec.description
+    assert "不受工作区路径限制" in spec.description
+    assert tools["bash_output"].parameters["required"] == ["task_id"]
+    assert tools["bash_stop"].parameters["required"] == ["task_id"]
+    assert "run_command" not in tools
+    assert "write_stdin" not in tools
+    assert "stop_command" not in tools
 
 
-def test_run_command_executes_argv(command_executor):
+def test_bash_executes_shell_command(bash_executor):
     out = call(
-        command_executor,
-        "run_command",
-        command=[sys.executable, "-c", "print('hello')"],
+        bash_executor,
+        "bash",
+        command="printf 'hello\\n' | tr a-z A-Z",
+    )
+
+    assert "[bash] status=completed exit_code=0" in out
+    assert "HELLO" in out
+    assert "output_path=.porry_agent/bash/" in out
+
+
+def test_bash_returns_nonzero_exit_code(bash_executor):
+    out = call(bash_executor, "bash", command="exit 3")
+
+    assert "[bash] status=completed exit_code=3" in out
+    assert "[工具错误" not in out
+
+
+def test_bash_inherits_host_environment(bash_executor, monkeypatch):
+    monkeypatch.setenv("PORRY_TOOL_ENV_TEST", "inherited-value")
+
+    out = call(
+        bash_executor,
+        "bash",
+        command="printf '%s' \"$PORRY_TOOL_ENV_TEST\"",
     )
 
     assert "status=completed exit_code=0" in out
-    assert "hello" in out
-    assert "output_path=.porry_agent/commands/" in out
+    assert "inherited-value" in out
+
+
+def test_bash_requires_approval(workspace):
+    requests = []
+
+    def deny(request):
+        requests.append(request)
+        return False
+
+    executor = make_executor(build_default_tools(workspace, approve_command=deny))
+
+    out = call(executor, "bash", command="echo must-not-run")
+
+    assert "[工具错误 permission_denied]" in out
+    assert len(requests) == 1
+    assert requests[0].argv == ("bash", "-lc", "echo must-not-run")
+    assert requests[0].cwd == "."
+    assert not (workspace / ".porry_agent").exists()
+
+
+def test_bash_without_approval_callback_is_denied(workspace):
+    executor = make_executor(build_default_tools(workspace))
+
+    out = call(executor, "bash", command="echo must-not-run")
+
+    assert "[工具错误 permission_denied]" in out
+    assert not (workspace / ".porry_agent").exists()
+
+
+def test_bash_rejects_invalid_command_before_approval(workspace):
+    requests = []
+    executor = make_executor(
+        build_default_tools(
+            workspace, approve_command=lambda request: requests.append(request) or True
+        )
+    )
+
+    out = call(executor, "bash", command="   ")
+
+    assert "[工具错误 invalid_args]" in out
+    assert requests == []
 
 
 def test_make_executor_skips_tool_when_stop_requested():
@@ -1542,333 +1607,124 @@ def test_make_executor_skips_tool_when_stop_requested():
     assert calls == []
 
 
-def test_run_command_cancellation_returns_stopped(workspace):
+def _extract_task_id(output: str) -> str:
+    return output.split("task_id=", 1)[1].split()[0]
+
+
+def test_bash_cancellation_returns_stopped(workspace):
     marker = workspace / "started"
-    stop = marker.exists
     executor = make_executor(
         build_default_tools(
             workspace,
             approve_command=lambda request: True,
-            should_stop=stop,
+            should_stop=marker.exists,
         )
     )
 
     out = call(
         executor,
-        "run_command",
-        command=[
-            sys.executable,
-            "-u",
-            "-c",
-            "import time; from pathlib import Path; "
-            f"print('started', flush=True); Path({str(marker)!r}).write_text('x'); "
-            "time.sleep(30)",
-        ],
+        "bash",
+        command=(
+            "printf 'started\\n'; "
+            f"touch {shlex.quote(str(marker))}; "
+            "sleep 30"
+        ),
     )
 
-    assert "status=stopped" in out
+    assert "[bash] status=stopped" in out
     assert "started" in out
     assert "[工具错误" not in out
 
 
-def test_write_stdin_cancellation_returns_stopped(workspace, command_sessions):
-    marker = workspace / "ready"
-    stop = {"armed": False}
-
-    def should_stop():
-        return stop["armed"] and marker.exists()
-
-    executor = make_executor(
-        build_default_tools(
-            workspace,
-            approve_command=lambda request: True,
-            command_sessions=command_sessions,
-            should_stop=should_stop,
-        )
-    )
+def test_bash_background_task_can_be_polled_and_stopped(bash_executor):
     started = call(
-        executor,
-        "run_command",
-        command=[
-            sys.executable,
-            "-u",
-            "-c",
-            "import time; from pathlib import Path; "
-            f"print('ready', flush=True); Path({str(marker)!r}).write_text('x'); "
-            "time.sleep(30)",
-        ],
-        background=True,
+        bash_executor,
+        "bash",
+        command="printf 'bg-ready\\n'; sleep 30",
+        run_in_background=True,
     )
-    session_id = started.split("session_id=", 1)[1].split()[0]
-    stop["armed"] = True
+    task_id = _extract_task_id(started)
 
+    assert "[bash] status=backgrounded" in started
+
+    polled = ""
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        polled = call(bash_executor, "bash_output", task_id=task_id, wait_ms=50)
+        if "bg-ready" in polled:
+            break
+    assert "[bash_output] status=running" in polled
+    assert "bg-ready" in polled
+
+    stopped = call(bash_executor, "bash_stop", task_id=task_id)
+    repeated = call(bash_executor, "bash_stop", task_id=task_id)
+
+    assert "[bash_stop] status=stopped" in stopped
+    assert "[bash_stop] status=stopped" in repeated
+    assert f"task_id={task_id}" in stopped
+
+
+def test_bash_background_task_completion_is_reported(bash_executor):
+    started = call(
+        bash_executor,
+        "bash",
+        command="printf 'done\\n'",
+        run_in_background=True,
+    )
+    task_id = _extract_task_id(started)
+
+    completed = call(bash_executor, "bash_output", task_id=task_id, wait_ms=3000)
+
+    assert "[bash_output] status=completed exit_code=0" in completed
+    assert "done" in completed
+
+
+def test_bash_foreground_timeout_moves_to_background(bash_executor):
     out = call(
-        executor,
-        "write_stdin",
-        session_id=session_id,
-        yield_time_seconds=30,
+        bash_executor,
+        "bash",
+        command="printf 'before\\n'; sleep 30",
+        timeout_ms=100,
     )
 
-    assert "status=stopped" in out
-    assert "ready" in out
-    assert "[工具错误" not in out
+    assert "[bash] status=backgrounded" in out
+    task_id = _extract_task_id(out)
+    assert "before" in out
+
+    stopped = call(bash_executor, "bash_stop", task_id=task_id)
+    assert "[bash_stop] status=stopped" in stopped
 
 
-def test_background_command_accepts_stdin_and_polls(command_executor):
-    started = call(
-        command_executor,
-        "run_command",
-        command=[
-            sys.executable,
-            "-u",
-            "-c",
-            "import sys; print('ready', flush=True); "
-            "print('echo=' + sys.stdin.readline().strip(), flush=True)",
-        ],
-        background=True,
-    )
-    session_id = started.split("session_id=", 1)[1].split()[0]
-
-    written = call(
-        command_executor,
-        "write_stdin",
-        session_id=session_id,
-        chars="hello\n",
-        yield_time_seconds=0.2,
-    )
-    completed = call(
-        command_executor,
-        "write_stdin",
-        session_id=session_id,
-        yield_time_seconds=0.2,
-    )
-
-    assert "status=running" in started or "status=completed" in started
-    assert f"session_id={session_id}" in written
-    assert "status=completed exit_code=0" in completed
-    assert "ready" in completed
-    assert "echo=hello" in completed
-
-
-def test_stop_command_terminates_background_process(command_executor):
-    started = call(
-        command_executor,
-        "run_command",
-        command=[
-            sys.executable,
-            "-u",
-            "-c",
-            "import time; print('started', flush=True); time.sleep(30)",
-        ],
-        background=True,
-    )
-    session_id = started.split("session_id=", 1)[1].split()[0]
-
-    stopped = call(command_executor, "stop_command", session_id=session_id)
-    repeated = call(command_executor, "stop_command", session_id=session_id)
-
-    assert "status=stopped" in stopped
-    assert "status=stopped" in repeated
-
-
-def test_background_session_tools_reject_unknown_session(command_executor):
-    polled = call(command_executor, "write_stdin", session_id="missing")
-    stopped = call(command_executor, "stop_command", session_id="missing")
+def test_bash_background_tools_reject_unknown_task(bash_executor):
+    polled = call(bash_executor, "bash_output", task_id="missing")
+    stopped = call(bash_executor, "bash_stop", task_id="missing")
 
     assert "[工具错误 not_found]" in polled
     assert "[工具错误 not_found]" in stopped
 
 
-def test_write_stdin_rejects_input_after_session_completion(command_executor):
-    started = call(
-        command_executor,
-        "run_command",
-        command=[sys.executable, "-c", "print('done')"],
-        background=True,
-    )
-    session_id = started.split("session_id=", 1)[1].split()[0]
-    call(
-        command_executor,
-        "write_stdin",
-        session_id=session_id,
-        yield_time_seconds=0.2,
-    )
+def test_bash_maps_invalid_timeout(bash_executor):
+    out = call(bash_executor, "bash", command="echo hi", timeout_ms=0)
 
+    assert "[工具错误 invalid_args]" in out
+
+
+def test_bash_writes_large_output_to_artifact(bash_executor, workspace):
     out = call(
-        command_executor,
-        "write_stdin",
-        session_id=session_id,
-        chars="late input",
-    )
-
-    assert "[工具错误 session_closed]" in out
-
-
-def test_run_command_returns_nonzero_exit_code(command_executor):
-    out = call(
-        command_executor,
-        "run_command",
-        command=[sys.executable, "-c", "raise SystemExit(3)"],
-    )
-
-    assert "status=completed exit_code=3" in out
-    assert "[工具错误" not in out
-
-
-def test_run_command_maps_missing_cwd(command_executor):
-    out = call(
-        command_executor,
-        "run_command",
-        command=[sys.executable, "-c", "pass"],
-        cwd="missing",
-    )
-
-    assert "[工具错误 not_found]" in out
-
-
-def test_run_command_rejects_cwd_escape(command_executor):
-    out = call(
-        command_executor,
-        "run_command",
-        command=[sys.executable, "-c", "pass"],
-        cwd="../outside",
-    )
-
-    assert "[工具错误 outside_workspace]" in out
-
-
-def test_run_command_requires_approval(workspace):
-    requests = []
-
-    def deny(request):
-        requests.append(request)
-        return False
-
-    executor = make_executor(build_default_tools(workspace, approve_command=deny))
-
-    out = call(
-        executor,
-        "run_command",
-        command=[sys.executable, "-c", "print('must not run')"],
-    )
-
-    assert "[工具错误 permission_denied]" in out
-    assert len(requests) == 1
-    assert requests[0].argv[0] == sys.executable
-    assert not (workspace / ".porry_agent").exists()
-
-
-def test_run_command_writes_large_output_to_artifact(command_executor, workspace):
-    out = call(
-        command_executor,
-        "run_command",
-        command=[sys.executable, "-c", "print('x' * 100000)"],
+        bash_executor,
+        "bash",
+        command="yes x | head -n 20000",
     )
 
     output_path = out.split("output_path=", 1)[1].split()[0]
     artifact = workspace / output_path
 
     assert artifact.is_file()
-    assert artifact.stat().st_size == 100_001
+    assert artifact.stat().st_size > 16 * 1024
     assert len(out) < 20_000
     assert "preview=tail" in out
-    description = build_default_tools(workspace)["run_command"].description
-    assert "UTF-8 文本日志可用 read_file 分页续读" in description
-
-
-def test_command_output_budget_does_not_exceed_read_file_budget():
-    assert (
-        command_module.MAX_COMMAND_OUTPUT_BYTES
-        <= tools_module.MAX_READ_FILE_BYTES
-    )
-
-
-def test_run_command_filters_environment(command_executor, monkeypatch):
-    monkeypatch.setenv("OPENLUX_API_KEY", "not-real")
-    monkeypatch.setenv("PORRY_AGENT_SECRET_TEST_VALUE", "do-not-inherit")
-
-    out = call(
-        command_executor,
-        "run_command",
-        command=[
-            sys.executable,
-            "-c",
-            "import os; print('OPENLUX_API_KEY' in os.environ); "
-            "print('PORRY_AGENT_SECRET_TEST_VALUE' in os.environ)",
-        ],
-    )
-
-    assert "status=completed exit_code=0" in out
-    assert "False\nFalse" in out
-
-
-def test_run_command_times_out_and_returns_partial_output(command_executor):
-    out = call(
-        command_executor,
-        "run_command",
-        command=[
-            sys.executable,
-            "-c",
-            "import time; print('started', flush=True); time.sleep(5)",
-        ],
-        timeout_seconds=0.1,
-    )
-
-    assert "[工具错误 command_timeout]" in out
-    assert "status=timeout" in out
-    assert "started" in out
-
-
-def test_run_command_limits_output_on_disk(command_executor, workspace, monkeypatch):
-    monkeypatch.setattr(command_module, "MAX_COMMAND_OUTPUT_BYTES", 1024)
-    monkeypatch.setattr(tools_module, "MAX_READ_FILE_BYTES", 1024)
-
-    out = call(
-        command_executor,
-        "run_command",
-        command=[sys.executable, "-c", "print('x' * 10000)"],
-    )
-
-    output_path = out.split("output_path=", 1)[1].split()[0]
-    assert "[工具错误 output_limit]" in out
-    assert "output_truncated=true" in out
-    assert (workspace / output_path).stat().st_size == 1024
-    content = call(command_executor, "read_file", path=output_path)
-    assert content == "x" * 1024
-
-
-def test_run_command_maps_timeout(workspace, monkeypatch):
-    output_path = workspace / ".porry_agent" / "commands" / "timeout.log"
-
-    def timeout_result(root, **kwargs):
-        return CommandResult(None, 0.1, "timeout", output_path, 7, "partial")
-
-    monkeypatch.setattr(tools_module, "run_workspace_command", timeout_result)
-    executor = make_executor(
-        build_default_tools(workspace, approve_command=lambda request: True)
-    )
-
-    out = call(executor, "run_command", command=["anything"])
-
-    assert "[工具错误 command_timeout]" in out
-    assert "status=timeout" in out
-
-
-def test_run_command_maps_output_limit(workspace, monkeypatch):
-    output_path = workspace / ".porry_agent" / "commands" / "limited.log"
-
-    def limited_result(root, **kwargs):
-        return CommandResult(-15, 0.1, "output_limit", output_path, 7, "partial")
-
-    monkeypatch.setattr(tools_module, "run_workspace_command", limited_result)
-    executor = make_executor(
-        build_default_tools(workspace, approve_command=lambda request: True)
-    )
-
-    out = call(executor, "run_command", command=["anything"])
-
-    assert "[工具错误 output_limit]" in out
-    assert "output_truncated=true" in out
+    description = build_default_tools(workspace)["bash"].description
+    assert "完整输出可用 read_file 分页读取" in description
 
 
 def test_system_prompt_defines_capability_contract(workspace):
@@ -1930,9 +1786,9 @@ def test_tool_registration_order_prefers_search_over_listing(workspace):
         "edit_file",
         "write_file",
         "apply_patch",
-        "run_command",
-        "write_stdin",
-        "stop_command",
+        "bash",
+        "bash_output",
+        "bash_stop",
     ]
 
 

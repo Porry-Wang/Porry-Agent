@@ -4,12 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from porry_agent.bash import Bash
 from porry_agent.cancellation import StopSignal
-from porry_agent.command_runner import (
-    CommandApproval,
-    CommandRequest,
-    CommandSessions,
-)
+from porry_agent.command_runner import CommandApproval, CommandRequest
 from porry_agent.config import Settings
 from porry_agent.provider import MockProvider, Provider
 from porry_agent.provider_factory import build_provider
@@ -58,7 +55,7 @@ def make_write_approval(
 @dataclass
 class Runtime:
     settings: Settings
-    sessions: CommandSessions
+    bash: Bash
     tools: dict[str, ToolSpec]
     provider: Provider
     system: str
@@ -76,7 +73,7 @@ class Runtime:
         return MOCK_NOTICE
 
     def close(self) -> None:
-        """关闭命令会话与 Provider；重复调用只生效一次。
+        """关闭 Bash 执行环境与 Provider；重复调用只生效一次。
 
         任一资源关闭失败不影响另一方；首个异常照常抛出。
         """
@@ -85,7 +82,7 @@ class Runtime:
         self._closed = True
 
         try:
-            self.sessions.close()
+            self.bash.close()
         finally:
             self.provider.close()
 
@@ -97,29 +94,32 @@ def build_runtime(
     confirm_write: CommandApproval | None = None,
     should_stop: StopSignal | None = None,
 ) -> Runtime:
-    """按配置组装运行时；Provider 组装失败时先关闭命令会话再抛错。
+    """按配置组装运行时；Provider 组装失败时先关闭 Bash 环境再抛错。
 
     不配置日志：日志归入口层负责，库不改动调用方的日志器。
     """
-    sessions = CommandSessions(settings.resolved_workspace_root)
-    tools = build_default_tools(
+    bash = Bash(
         settings.resolved_workspace_root,
-        approve_command=make_command_approval(settings, confirm_command),
-        approve_write=make_write_approval(
-            settings,
-            confirm_write if confirm_write is not None else confirm_command,
-        ),
-        command_sessions=sessions,
         should_stop=should_stop,
     )
     try:
+        tools = build_default_tools(
+            settings.resolved_workspace_root,
+            approve_command=make_command_approval(settings, confirm_command),
+            approve_write=make_write_approval(
+                settings,
+                confirm_write if confirm_write is not None else confirm_command,
+            ),
+            bash=bash,
+            should_stop=should_stop,
+        )
         provider = build_provider(settings, tools)
     except Exception:
-        sessions.close()
+        bash.close()
         raise
     return Runtime(
         settings=settings,
-        sessions=sessions,
+        bash=bash,
         tools=tools,
         provider=provider,
         system=render_system_prompt(

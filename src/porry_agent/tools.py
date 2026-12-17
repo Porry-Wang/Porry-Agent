@@ -15,22 +15,17 @@ from typing import TypeVar
 from pydantic import BaseModel
 
 from porry_agent.atomic_write import AtomicWriteError
-from porry_agent.cancellation import StopSignal
-from porry_agent.command_runner import (
-    DEFAULT_COMMAND_TIMEOUT_SECONDS,
-    DEFAULT_COMMAND_YIELD_SECONDS,
-    MAX_COMMAND_ARGUMENTS,
-    MAX_COMMAND_INPUT_BYTES,
-    MAX_COMMAND_TIMEOUT_SECONDS,
-    MAX_COMMAND_YIELD_SECONDS,
-    CommandApproval,
-    CommandError,
-    CommandRequest,
-    CommandResult,
-    CommandSessions,
-    render_command_result,
-    run_workspace_command,
+from porry_agent.bash import (
+    DEFAULT_TIMEOUT_MS,
+    MAX_TIMEOUT_MS,
+    MAX_WAIT_MS,
+    Bash,
+    BashError,
+    BashRequest,
+    BashResult,
 )
+from porry_agent.cancellation import StopSignal
+from porry_agent.command_runner import CommandApproval, CommandRequest
 from porry_agent.file_state import ReadLedger
 from porry_agent.messages import ToolCall
 from porry_agent.patch import (
@@ -546,13 +541,13 @@ def build_default_tools(
     *,
     approve_command: CommandApproval | None = None,
     approve_write: CommandApproval | None = None,
-    command_sessions: CommandSessions | None = None,
+    bash: Bash | None = None,
     should_stop: StopSignal | None = None,
 ) -> dict[str, ToolSpec]:
     """构造默认工具集；handler 绑定工作目录，写审批回调缺省时直接执行。"""
     root = workspace_root.resolve()
     read_ledger = ReadLedger()
-    sessions = command_sessions or CommandSessions(root)
+    bash_runtime = bash or Bash(root, should_stop=should_stop)
 
     def require_write_approval(request: WriteApprovalRequest) -> None:
         if approve_write is not None and not approve_write(request):
@@ -1086,64 +1081,64 @@ def build_default_tools(
                 lines.append(f"- {item.path}（{item.hunk_count} 个 hunk）")
         return ToolResult(ok=True, content="\n".join(lines))
 
-    def render_command_tool_result(result: CommandResult) -> ToolResult:
-        content = render_command_result(result, root)
-        tool_result = ToolResult(
-            ok=True,
+    def render_bash_tool_result(
+        result: BashResult, *, tool_name: str = "bash"
+    ) -> ToolResult:
+        content = render_bash_result(result, root, tool_name=tool_name)
+        ok = result.status != "failed"
+        return ToolResult(
+            ok=ok,
             content=content,
+            error_type=None if ok else "bash_failed",
             truncated=result.output_bytes > len(result.preview.encode("utf-8")),
             output_path=str(result.output_path),
         )
-        if result.stop_reason == "timeout":
-            tool_result.ok = False
-            tool_result.error_type = "command_timeout"
-        elif result.stop_reason == "output_limit":
-            tool_result.ok = False
-            tool_result.error_type = "output_limit"
-            tool_result.truncated = True
-        return tool_result
 
-    def run_command(args: dict) -> ToolResult:
-        """执行一个获批准的 argv 命令，并返回内联预览与完整输出路径。"""
+    def bash_tool(args: dict) -> ToolResult:
+        """执行一条获批准的 shell 命令，并返回内联预览与完整输出路径。"""
+        raw_command = args.get("command")
+        if not isinstance(raw_command, str) or not raw_command.strip():
+            raise ToolError("invalid_args", "command 必须是非空字符串。")
+        if "\x00" in raw_command:
+            raise ToolError("invalid_args", "command 不能包含 NUL 字符。")
         try:
-            result = run_workspace_command(
-                root,
-                command=args.get("command"),
-                cwd=args.get("cwd", "."),
-                timeout_seconds=args.get(
-                    "timeout_seconds", DEFAULT_COMMAND_TIMEOUT_SECONDS
-                ),
-                approve=approve_command,
-                background=args.get("background", False),
-                sessions=sessions,
-                should_stop=should_stop,
+            cwd = bash_runtime.cwd.relative_to(root).as_posix() or "."
+        except ValueError:
+            cwd = str(bash_runtime.cwd)
+        approval_request = CommandRequest(
+            argv=("bash", "-lc", raw_command), cwd=cwd
+        )
+        if approve_command is None or not approve_command(approval_request):
+            raise ToolError("permission_denied", "命令未获批准，未执行。")
+        request = BashRequest(
+            command=raw_command,
+            description=args.get("description", ""),
+            timeout_ms=args.get("timeout_ms", DEFAULT_TIMEOUT_MS),
+            run_in_background=args.get("run_in_background", False),
+        )
+        try:
+            result = bash_runtime.run(request)
+        except BashError as exc:
+            raise ToolError(exc.error_type, str(exc)) from exc
+        return render_bash_tool_result(result)
+
+    def bash_output(args: dict) -> ToolResult:
+        """查询后台 Bash 任务的状态与输出，可短暂等待任务结束。"""
+        try:
+            result = bash_runtime.output(
+                args.get("task_id"), wait_ms=args.get("wait_ms", 0)
             )
-        except CommandError as exc:
+        except BashError as exc:
             raise ToolError(exc.error_type, str(exc)) from exc
-        return render_command_tool_result(result)
+        return render_bash_tool_result(result, tool_name="bash_output")
 
-    def write_stdin(args: dict) -> ToolResult:
-        """向后台命令会话写入 stdin，或轮询当前状态与输出。"""
+    def bash_stop(args: dict) -> ToolResult:
+        """停止一个仍在运行的后台 Bash 任务。"""
         try:
-            result = sessions.write_stdin(
-                session_id=args.get("session_id"),
-                chars=args.get("chars", ""),
-                yield_time_seconds=args.get(
-                    "yield_time_seconds", DEFAULT_COMMAND_YIELD_SECONDS
-                ),
-                should_stop=should_stop,
-            )
-        except CommandError as exc:
+            result = bash_runtime.stop(args.get("task_id"))
+        except BashError as exc:
             raise ToolError(exc.error_type, str(exc)) from exc
-        return render_command_tool_result(result)
-
-    def stop_command(args: dict) -> ToolResult:
-        """停止一个仍在运行的后台命令会话。"""
-        try:
-            result = sessions.stop_session(session_id=args.get("session_id"))
-        except CommandError as exc:
-            raise ToolError(exc.error_type, str(exc)) from exc
-        return render_command_tool_result(result)
+        return render_bash_tool_result(result, tool_name="bash_stop")
 
     return {
         "find_files": ToolSpec(
@@ -1354,102 +1349,112 @@ def build_default_tools(
             },
             handler=apply_patch,
         ),
-        "run_command": ToolSpec(
-            name="run_command",
+        "bash": ToolSpec(
+            name="bash",
             description=(
-                "在工作区内执行 argv 命令；command 是参数数组，不是 shell 字符串；"
-                "需要管道、重定向或 shell 语法时，显式把 bash 或 powershell 作为命令；"
-                "命令可能修改文件、启动子进程和访问网络，不是操作系统沙箱；"
-                "只继承 PATH、HOME、TEMP 等基础环境变量，不继承供应商密钥或代理；"
-                "执行前按当前权限策略审批；stdout 与 stderr 合并写入工作区输出文件；"
-                "只返回最多 16KiB 的尾部预览和 output_path，"
-                "UTF-8 文本日志可用 read_file 分页续读；"
-                f"默认超时 {int(DEFAULT_COMMAND_TIMEOUT_SECONDS)} 秒，"
-                f"最大 {int(MAX_COMMAND_TIMEOUT_SECONDS)} 秒；"
-                "background=true 时返回 session_id，用 write_stdin 轮询或输入、"
-                "用 stop_command 停止；非零退出码是正常执行结果"
+                "使用 bash 执行 shell 命令字符串；支持管道、重定向、变量展开、"
+                "&&、命令替换等 shell 语法；完整继承当前进程环境并加载用户登录 "
+                "shell profile；命令可能修改文件、启动子进程和访问网络，"
+                "不受工作区路径限制；执行前按当前权限策略审批；"
+                "stdout 与 stderr 合并写入工作区输出文件；返回尾部预览和 "
+                "output_path，完整输出可用 read_file 分页读取；"
+                f"默认超时 {DEFAULT_TIMEOUT_MS} 毫秒，最大 {MAX_TIMEOUT_MS} 毫秒；"
+                "前台超时自动转后台并返回 task_id；run_in_background=true 时"
+                "立即返回 task_id，用 bash_output 查询状态和输出、"
+                "用 bash_stop 停止；非零退出码是正常执行结果"
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "command": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "minItems": 1,
-                        "maxItems": MAX_COMMAND_ARGUMENTS,
-                        "description": '可执行文件及其参数，例如 ["uv", "run", "pytest"]',
-                    },
-                    "cwd": {
                         "type": "string",
-                        "description": "相对工作目录的命令工作目录，默认当前工作目录",
-                        "default": ".",
+                        "description": "交给 bash 执行的完整 shell 命令文本",
                     },
-                    "timeout_seconds": {
+                    "description": {
+                        "type": "string",
+                        "description": "命令目的说明，用于审批与展示",
+                        "default": "",
+                    },
+                    "timeout_ms": {
                         "type": "number",
-                        "description": "超时秒数，超过后终止整个进程组",
-                        "default": DEFAULT_COMMAND_TIMEOUT_SECONDS,
+                        "description": "前台等待毫秒数，超时后自动转入后台",
+                        "default": DEFAULT_TIMEOUT_MS,
                         "exclusiveMinimum": 0,
-                        "maximum": MAX_COMMAND_TIMEOUT_SECONDS,
+                        "maximum": MAX_TIMEOUT_MS,
                     },
-                    "background": {
+                    "run_in_background": {
                         "type": "boolean",
-                        "description": "是否后台运行；后台模式返回 session_id",
+                        "description": "是否立即后台运行；后台模式返回 task_id",
                         "default": False,
                     },
                 },
                 "required": ["command"],
             },
-            handler=run_command,
+            handler=bash_tool,
         ),
-        "write_stdin": ToolSpec(
-            name="write_stdin",
+        "bash_output": ToolSpec(
+            name="bash_output",
             description=(
-                "向后台命令会话写入 stdin；chars 为空时只轮询状态；"
-                f"chars 最多 {MAX_COMMAND_INPUT_BYTES} 字节；"
-                "需要按行读取时 chars 应自行包含换行符；"
-                "返回当前状态、尾部预览和 output_path；会话结束后不能写入非空 chars"
+                "查询 bash 后台任务状态并返回尾部预览与 output_path；"
+                "wait_ms 控制等待任务结束的最长毫秒数，默认 0 立即返回"
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "session_id": {
+                    "task_id": {
                         "type": "string",
-                        "description": "run_command 后台模式返回的会话 ID",
+                        "description": "bash 后台模式或超时转后台返回的任务 ID",
                     },
-                    "chars": {
-                        "type": "string",
-                        "description": "要写入的原始文本，默认空字符串表示只轮询；"
-                        "按行读取时需自行包含换行符",
-                        "default": "",
-                    },
-                    "yield_time_seconds": {
+                    "wait_ms": {
                         "type": "number",
-                        "description": "写入后等待多少秒再返回，默认 0.1",
-                        "default": DEFAULT_COMMAND_YIELD_SECONDS,
+                        "description": "等待任务结束的最长毫秒数，默认 0",
+                        "default": 0,
                         "minimum": 0,
-                        "maximum": MAX_COMMAND_YIELD_SECONDS,
+                        "maximum": MAX_WAIT_MS,
                     },
                 },
-                "required": ["session_id"],
+                "required": ["task_id"],
             },
-            handler=write_stdin,
+            handler=bash_output,
         ),
-        "stop_command": ToolSpec(
-            name="stop_command",
-            description="停止一个仍在运行的后台命令会话；已结束的会话可重复调用",
+        "bash_stop": ToolSpec(
+            name="bash_stop",
+            description="停止一个仍在运行的后台 Bash 任务；已结束的任务可重复调用",
             parameters={
                 "type": "object",
                 "properties": {
-                    "session_id": {
+                    "task_id": {
                         "type": "string",
-                        "description": "run_command 后台模式返回的会话 ID",
+                        "description": "bash 后台模式或超时转后台返回的任务 ID",
                     }
                 },
-                "required": ["session_id"],
+                "required": ["task_id"],
             },
-            handler=stop_command,
+            handler=bash_stop,
         ),
     }
+
+
+def render_bash_result(
+    result: BashResult, root: Path, *, tool_name: str = "bash"
+) -> str:
+    """把 Bash 回执渲染为稳定的工具观察文本。"""
+    exit_code = "none" if result.exit_code is None else str(result.exit_code)
+    try:
+        relative_output = result.output_path.relative_to(root.resolve()).as_posix()
+    except ValueError:
+        relative_output = result.output_path.as_posix()
+    header = (
+        f"[{tool_name}] status={result.status} exit_code={exit_code} "
+        f"duration_seconds={result.duration_seconds:.2f} "
+        f"output_path={relative_output} output_bytes={result.output_bytes} "
+        "preview=tail"
+    )
+    if result.task_id is not None:
+        header += f" task_id={result.task_id}"
+    if not result.preview:
+        return header
+    return header + "\n" + result.preview.rstrip("\n")
 
 
 def make_executor(

@@ -14,7 +14,8 @@ from textual.containers import VerticalScroll
 from textual.events import Paste
 from textual.widgets import Collapsible, Markdown, Static, TextArea
 
-from porry_agent.command_runner import CommandRequest, CommandSessions
+from porry_agent.bash import Bash
+from porry_agent.command_runner import CommandRequest
 from porry_agent.config import Settings
 from porry_agent.messages import Message, ToolCall
 from porry_agent.provider import ProviderError
@@ -258,27 +259,25 @@ def test_executor_reports_full_structured_result_before_text_truncation():
 
 
 def test_command_executor_reports_output_artifact(tmp_path):
-    sessions = CommandSessions(tmp_path)
+    bash = Bash(tmp_path)
     try:
         tools = build_default_tools(
             tmp_path,
             approve_command=lambda request: True,
-            command_sessions=sessions,
+            bash=bash,
         )
         seen: list[ToolResult] = []
         call = ToolCall(
             id="c1",
-            name="run_command",
-            arguments=json.dumps(
-                {"command": [sys.executable, "-c", "print('x' * 100000)"]}
-            ),
+            name="bash",
+            arguments=json.dumps({"command": "printf 'x%.0s' {1..100000}"}),
         )
 
         output = make_executor(
             tools, on_result=lambda current, result: seen.append(result)
         )(call)
     finally:
-        sessions.close()
+        bash.close()
 
     result = seen[0]
     assert result.ok is True
@@ -1863,18 +1862,14 @@ async def test_escape_cancels_running_command(make_app, tmp_path):
                 tool_calls=[
                     ToolCall(
                         id="c1",
-                        name="run_command",
+                        name="bash",
                         arguments=json.dumps(
                             {
-                                "command": [
-                                    sys.executable,
-                                    "-u",
-                                    "-c",
-                                    "import time; from pathlib import Path; "
-                                    f"print('started', flush=True); "
-                                    f"Path({str(marker)!r}).write_text('x'); "
-                                    "time.sleep(30)",
-                                ]
+                                "command": (
+                                    "printf 'started\\n'; "
+                                    f"touch {shlex.quote(str(marker))}; "
+                                    "sleep 30"
+                                )
                             }
                         ),
                     )
