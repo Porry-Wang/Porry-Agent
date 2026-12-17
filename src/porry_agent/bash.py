@@ -1,0 +1,486 @@
+"""Bash 执行环境：shell 命令、完整环境继承、输出产物与后台任务。"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
+
+from porry_agent.cancellation import StopSignal
+
+DEFAULT_TIMEOUT_MS = 120_000
+MAX_TIMEOUT_MS = 600_000
+OUTPUT_PREVIEW_BYTES = 16 * 1024
+MAX_WAIT_MS = 30_000
+TERMINATION_GRACE_SECONDS = 2.0
+POLL_INTERVAL_SECONDS = 0.05
+
+BashStatus = Literal[
+    "running",
+    "completed",
+    "backgrounded",
+    "stopped",
+    "failed",
+]
+
+
+class BashError(Exception):
+    """Bash 请求校验或执行失败，携带工具层需要的错误分类。"""
+
+    def __init__(self, error_type: str, message: str):
+        super().__init__(message)
+        self.error_type = error_type
+
+
+@dataclass(frozen=True)
+class BashRequest:
+    """一次 Bash 命令的不可变描述。"""
+
+    command: str
+    description: str = ""
+    timeout_ms: int | float | None = None
+    run_in_background: bool = False
+
+
+@dataclass(frozen=True)
+class BashResult:
+    """一次 Bash 调用的确定性回执；完整输出保存在 output_path。"""
+
+    status: BashStatus
+    exit_code: int | None
+    duration_seconds: float
+    output_path: Path
+    output_bytes: int
+    preview: str
+    task_id: str | None = None
+
+
+@dataclass
+class BashTask:
+    """后台 Bash 任务的运行状态；输出持续写入 output_path。"""
+
+    task_id: str
+    process: subprocess.Popen[bytes]
+    output_path: Path
+    started: float
+    status: BashStatus = "running"
+    finished_at: float | None = None
+    error: str | None = None
+
+
+def _build_popen_options() -> dict[str, object]:
+    if os.name == "posix":
+        return {"start_new_session": True}
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {}
+
+
+def _signal_process_tree(
+    process: subprocess.Popen[bytes],
+    *,
+    force: bool,
+    timeout_seconds: float = TERMINATION_GRACE_SECONDS,
+) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            # 已退出的子进程在回收前是僵尸态，macOS 此时发信号返回 EPERM；pid 被复用后
+            # 进程组也可能属于别人。两种情况都不该由本进程继续发信号。
+            pass
+        return
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        command = ["taskkill", "/PID", str(process.pid), "/T"]
+        if force:
+            command.append("/F")
+        try:
+            subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=max(0.01, timeout_seconds),
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if force:
+        process.kill()
+    else:
+        process.terminate()
+
+
+def _terminate_process_tree(
+    process: subprocess.Popen[bytes], *, timeout_seconds: float | None = None
+) -> None:
+    """终止进程树；显式给出预算时，在优雅停止与强制停止之间分摊。"""
+    if timeout_seconds is not None:
+        if timeout_seconds <= 0:
+            _signal_process_tree(process, force=True, timeout_seconds=0)
+            return
+        graceful_timeout = timeout_seconds / 2
+        force_timeout = timeout_seconds - graceful_timeout
+    else:
+        graceful_timeout = TERMINATION_GRACE_SECONDS
+        force_timeout = TERMINATION_GRACE_SECONDS
+    _signal_process_tree(process, force=False, timeout_seconds=graceful_timeout)
+    try:
+        process.wait(timeout=graceful_timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    _signal_process_tree(process, force=True, timeout_seconds=force_timeout)
+    try:
+        process.wait(timeout=force_timeout)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _resolve_bash() -> str:
+    path = shutil.which("bash")
+    if path is None:
+        raise BashError(
+            "bash_unavailable",
+            "未找到 bash 可执行文件，请先安装 bash 并确保它在 PATH 中。",
+        )
+    return path
+
+
+def _validate_request(request: object) -> BashRequest:
+    if not isinstance(request, BashRequest):
+        raise BashError("invalid_args", "request 必须是 BashRequest。")
+    command = request.command
+    if not isinstance(command, str) or not command.strip():
+        raise BashError("invalid_args", "command 必须是非空字符串。")
+    if "\x00" in command:
+        raise BashError("invalid_args", "command 不能包含 NUL 字符。")
+    if not isinstance(request.description, str):
+        raise BashError("invalid_args", "description 必须是字符串。")
+    raw_timeout = request.timeout_ms
+    if raw_timeout is None:
+        timeout_ms: float = DEFAULT_TIMEOUT_MS
+    elif isinstance(raw_timeout, bool) or not isinstance(
+        raw_timeout, (int, float)
+    ):
+        raise BashError("invalid_args", "timeout_ms 必须是数字。")
+    else:
+        timeout_ms = float(raw_timeout)
+        if not 0 < timeout_ms <= MAX_TIMEOUT_MS:
+            raise BashError(
+                "invalid_args",
+                f"timeout_ms 必须在 (0, {MAX_TIMEOUT_MS}] 之间。",
+            )
+    if not isinstance(request.run_in_background, bool):
+        raise BashError("invalid_args", "run_in_background 必须是布尔值。")
+    return BashRequest(
+        command=command,
+        description=request.description,
+        timeout_ms=timeout_ms,
+        run_in_background=request.run_in_background,
+    )
+
+
+def _validate_task_id(task_id: object) -> str:
+    if not isinstance(task_id, str) or not task_id:
+        raise BashError("invalid_args", "task_id 必须是非空字符串。")
+    return task_id
+
+
+def _validate_wait_ms(raw_wait: object) -> float:
+    if isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)):
+        raise BashError("invalid_args", "wait_ms 必须是数字。")
+    wait_ms = float(raw_wait)
+    if not 0 <= wait_ms <= MAX_WAIT_MS:
+        raise BashError(
+            "invalid_args", f"wait_ms 必须在 [0, {MAX_WAIT_MS}] 之间。"
+        )
+    return wait_ms
+
+
+def _get_output_file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError as exc:
+        raise BashError("io_error", f"无法检查 Bash 输出文件：{exc}") from exc
+
+
+def _read_output_preview(path: Path, output_bytes: int) -> str:
+    if output_bytes <= 0:
+        return ""
+    start = max(0, output_bytes - OUTPUT_PREVIEW_BYTES)
+    try:
+        with path.open("rb") as stream:
+            stream.seek(start)
+            data = stream.read(OUTPUT_PREVIEW_BYTES)
+    except OSError as exc:
+        raise BashError("io_error", f"无法读取 Bash 输出预览：{exc}") from exc
+    return data.decode("utf-8", errors="replace")
+
+
+class Bash:
+    """有状态的 Bash 执行环境：执行命令、管理后台任务与输出产物。"""
+
+    def __init__(self, workspace_root: Path, *, should_stop: StopSignal | None = None):
+        root = Path(workspace_root)
+        try:
+            resolved = root.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise BashError("not_found", f"无法解析工作目录：{workspace_root}") from exc
+        if not resolved.is_dir():
+            raise BashError("not_directory", f"工作目录不是目录：{workspace_root}")
+        self._root = resolved
+        self._cwd = resolved
+        self._should_stop = should_stop
+        self._tasks: dict[str, BashTask] = {}
+        self._lock = threading.RLock()
+        self._closed = False
+
+    @property
+    def cwd(self) -> Path:
+        return self._cwd
+
+    def run(self, request: BashRequest) -> BashResult:
+        normalized = _validate_request(request)
+        self._ensure_open()
+        output_path = self._create_output_path()
+        started = time.monotonic()
+        process = self._spawn(normalized.command, output_path)
+        if normalized.run_in_background:
+            task = self._register_task(process, output_path, started)
+            if self._should_stop is not None and self._should_stop():
+                return self.stop(task.task_id)
+            return self._build_task_result(task, initial=True)
+
+        assert normalized.timeout_ms is not None
+        deadline = started + float(normalized.timeout_ms) / 1000.0
+        stopped = False
+        try:
+            while process.poll() is None:
+                if self._should_stop is not None and self._should_stop():
+                    stopped = True
+                    _terminate_process_tree(process)
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    task = self._register_task(process, output_path, started)
+                    return self._build_task_result(task, initial=True)
+                time.sleep(min(POLL_INTERVAL_SECONDS, remaining))
+        except BaseException:
+            _terminate_process_tree(process)
+            raise
+        try:
+            process.wait(timeout=POLL_INTERVAL_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        status: BashStatus = "stopped" if stopped else "completed"
+        return self._build_result(
+            status=status,
+            process=process,
+            output_path=output_path,
+            started=started,
+        )
+
+    def output(self, task_id: object, *, wait_ms: object = 0) -> BashResult:
+        self._ensure_open()
+        task = self._get_task(_validate_task_id(task_id))
+        wait = _validate_wait_ms(wait_ms)
+        deadline = time.monotonic() + wait / 1000.0
+        while True:
+            self._refresh_task(task)
+            with self._lock:
+                running = task.status == "running"
+            if not running:
+                break
+            if self._should_stop is not None and self._should_stop():
+                return self.stop(task.task_id)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(POLL_INTERVAL_SECONDS, remaining))
+        return self._build_task_result(task)
+
+    def stop(self, task_id: object) -> BashResult:
+        self._ensure_open()
+        task = self._get_task(_validate_task_id(task_id))
+        self._refresh_task(task)
+        with self._lock:
+            should_terminate = task.status == "running"
+            if should_terminate:
+                task.status = "stopped"
+                task.finished_at = time.monotonic()
+        if should_terminate:
+            _terminate_process_tree(task.process)
+        return self._build_task_result(task)
+
+    def close(self) -> None:
+        """停止所有后台任务并拒绝新的命令；重复调用只生效一次。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            tasks = list(self._tasks.values())
+            self._tasks.clear()
+
+        running: list[BashTask] = []
+        for task in tasks:
+            self._refresh_task(task)
+            with self._lock:
+                if task.status == "running":
+                    task.status = "stopped"
+                    task.finished_at = time.monotonic()
+                    running.append(task)
+        deadline = time.monotonic() + TERMINATION_GRACE_SECONDS
+        for index, task in enumerate(running):
+            remaining = max(0.0, deadline - time.monotonic())
+            budget = remaining / (len(running) - index)
+            _terminate_process_tree(task.process, timeout_seconds=budget)
+
+    def _ensure_open(self) -> None:
+        with self._lock:
+            if self._closed:
+                raise BashError("bash_closed", "Bash 执行环境已关闭。")
+
+    def _create_output_path(self) -> Path:
+        directory = self._root / ".porry_agent" / "bash"
+        current = self._root
+        for part in (".porry_agent", "bash"):
+            current = current / part
+            try:
+                is_symlink = current.is_symlink()
+            except OSError as exc:
+                raise BashError("io_error", f"无法检查 Bash 输出目录：{exc}") from exc
+            if is_symlink:
+                raise BashError(
+                    "outside_workspace",
+                    f"Bash 输出目录不能包含符号链接：{current.relative_to(self._root)}。",
+                )
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = directory / f"{stamp}-{uuid.uuid4().hex[:8]}.log"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            resolved_directory = directory.resolve(strict=True)
+        except OSError as exc:
+            raise BashError("io_error", f"无法创建 Bash 输出目录：{exc}") from exc
+        if not resolved_directory.is_relative_to(self._root):
+            raise BashError("outside_workspace", "Bash 输出目录越界：不在工作区内。")
+        return path
+
+    def _spawn(self, command: str, output_path: Path) -> subprocess.Popen[bytes]:
+        executable = _resolve_bash()
+        try:
+            with output_path.open("xb") as stream:
+                return subprocess.Popen(
+                    [executable, "-lc", command],
+                    cwd=self._cwd,
+                    env=os.environ.copy(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    bufsize=0,
+                    shell=False,
+                    **_build_popen_options(),
+                )
+        except OSError as exc:
+            raise BashError("io_error", f"无法启动 bash：{exc}") from exc
+
+    def _register_task(
+        self,
+        process: subprocess.Popen[bytes],
+        output_path: Path,
+        started: float,
+    ) -> BashTask:
+        task = BashTask(
+            task_id=uuid.uuid4().hex[:12],
+            process=process,
+            output_path=output_path,
+            started=started,
+        )
+        with self._lock:
+            if self._closed:
+                closed = True
+            else:
+                self._tasks[task.task_id] = task
+                closed = False
+        if closed:
+            _terminate_process_tree(process)
+            raise BashError("bash_closed", "Bash 执行环境已关闭。")
+        return task
+
+    def _get_task(self, task_id: str) -> BashTask:
+        with self._lock:
+            task = self._tasks.get(task_id)
+        if task is None:
+            raise BashError("not_found", f"后台任务不存在：{task_id}")
+        return task
+
+    def _refresh_task(self, task: BashTask) -> None:
+        with self._lock:
+            if task.status != "running":
+                return
+            try:
+                exit_code = task.process.poll()
+            except OSError as exc:
+                task.status = "failed"
+                task.error = str(exc)
+                task.finished_at = time.monotonic()
+                return
+            if exit_code is None:
+                return
+            task.status = "completed"
+            task.finished_at = time.monotonic()
+
+    def _build_task_result(
+        self, task: BashTask, *, initial: bool = False
+    ) -> BashResult:
+        self._refresh_task(task)
+        with self._lock:
+            if task.error is not None:
+                raise BashError("io_error", task.error)
+            status: BashStatus = "backgrounded" if initial else task.status
+            finished_at = task.finished_at
+        return self._build_result(
+            status=status,
+            process=task.process,
+            output_path=task.output_path,
+            started=task.started,
+            finished_at=finished_at,
+            task_id=task.task_id,
+        )
+
+    def _build_result(
+        self,
+        *,
+        status: BashStatus,
+        process: subprocess.Popen[bytes],
+        output_path: Path,
+        started: float,
+        finished_at: float | None = None,
+        task_id: str | None = None,
+    ) -> BashResult:
+        output_bytes = _get_output_file_size(output_path)
+        exit_code = (
+            None
+            if status in ("running", "backgrounded")
+            else process.returncode
+        )
+        return BashResult(
+            status=status,
+            exit_code=exit_code,
+            duration_seconds=(finished_at or time.monotonic()) - started,
+            output_path=output_path,
+            output_bytes=output_bytes,
+            preview=_read_output_preview(output_path, output_bytes),
+            task_id=task_id,
+        )
