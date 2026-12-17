@@ -8,7 +8,7 @@ import pytest
 
 import porry_agent.patch as patch_module
 import porry_agent.tools as tools_module
-from porry_agent.bash import Bash
+from porry_agent.bash import BASH_MAX_OUTPUT_DEFAULT, Bash
 from porry_agent.messages import ToolCall
 from porry_agent.tools import (
     CANCELLED_TOOL_RESULT,
@@ -1720,10 +1720,11 @@ def test_bash_writes_large_output_to_artifact(bash_executor, workspace):
     artifact = workspace / output_path
 
     assert artifact.is_file()
-    assert artifact.stat().st_size > 16 * 1024
-    assert len(out) < 20_000
-    assert "preview=tail" in out
+    assert artifact.stat().st_size > BASH_MAX_OUTPUT_DEFAULT
+    assert len(out) < BASH_MAX_OUTPUT_DEFAULT + 2_000
+    assert "preview=head" in out
     description = build_default_tools(workspace)["bash"].description
+    assert "头部预览" in description
     assert "完整输出可用 read_file 分页读取" in description
 
 

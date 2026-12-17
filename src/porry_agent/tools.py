@@ -1356,7 +1356,7 @@ def build_default_tools(
                 "&&、命令替换等 shell 语法；完整继承当前进程环境并加载用户登录 "
                 "shell profile；命令可能修改文件、启动子进程和访问网络，"
                 "不受工作区路径限制；执行前按当前权限策略审批；"
-                "stdout 与 stderr 合并写入工作区输出文件；返回尾部预览和 "
+                "stdout 与 stderr 合并写入工作区输出文件；返回头部预览和 "
                 "output_path，完整输出可用 read_file 分页读取；"
                 f"默认超时 {DEFAULT_TIMEOUT_MS} 毫秒，最大 {MAX_TIMEOUT_MS} 毫秒；"
                 "前台超时自动转后台并返回 task_id；run_in_background=true 时"
@@ -1395,7 +1395,7 @@ def build_default_tools(
         "bash_output": ToolSpec(
             name="bash_output",
             description=(
-                "查询 bash 后台任务状态并返回尾部预览与 output_path；"
+                "查询 bash 后台任务状态并返回头部预览与 output_path；"
                 "wait_ms 控制等待任务结束的最长毫秒数，默认 0 立即返回"
             ),
             parameters={
@@ -1448,10 +1448,12 @@ def render_bash_result(
         f"[{tool_name}] status={result.status} exit_code={exit_code} "
         f"duration_seconds={result.duration_seconds:.2f} "
         f"output_path={relative_output} output_bytes={result.output_bytes} "
-        "preview=tail"
+        "preview=head"
     )
     if result.task_id is not None:
         header += f" task_id={result.task_id}"
+    if result.message is not None:
+        header += "\n" + result.message
     if not result.preview:
         return header
     return header + "\n" + result.preview.rstrip("\n")

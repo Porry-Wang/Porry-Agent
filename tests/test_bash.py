@@ -5,9 +5,12 @@ import time
 import pytest
 
 from porry_agent.bash import (
+    BASH_MAX_OUTPUT_DEFAULT,
+    BASH_MAX_OUTPUT_UPPER_LIMIT,
     DEFAULT_TIMEOUT_MS,
+    MAX_TASK_OUTPUT_BYTES,
     MAX_TIMEOUT_MS,
-    OUTPUT_PREVIEW_BYTES,
+    SIZE_WATCHDOG_INTERVAL_SECONDS,
     Bash,
     BashError,
     BashRequest,
@@ -298,17 +301,96 @@ def test_bash_max_timeout_is_at_least_default(bash, monkeypatch):
     assert result.preview.strip() == "ok"
 
 
-def test_bash_keeps_full_output_and_returns_tail_preview(bash):
+def test_bash_keeps_full_output_and_returns_head_preview(bash):
     result = bash.run(
-        BashRequest(command="yes x | head -n 20000")
+        BashRequest(
+            command="printf 'FIRST\\n'; yes x | head -n 20000; printf 'TAIL\\n'"
+        )
     )
 
     assert result.status == "completed"
     assert result.exit_code == 0
-    assert result.output_bytes > OUTPUT_PREVIEW_BYTES
+    assert result.output_bytes > BASH_MAX_OUTPUT_DEFAULT
     assert result.output_path.stat().st_size == result.output_bytes
-    assert len(result.preview.encode("utf-8")) <= OUTPUT_PREVIEW_BYTES
-    assert "x" in result.preview
+    assert len(result.preview.encode("utf-8")) <= BASH_MAX_OUTPUT_DEFAULT
+    assert result.preview.startswith("FIRST\n")
+    assert "TAIL" not in result.preview
+
+
+def test_bash_reads_max_output_length_from_environment(bash, monkeypatch):
+    monkeypatch.setenv("BASH_MAX_OUTPUT_LENGTH", "100")
+
+    result = bash.run(
+        BashRequest(command="yes A | tr -d '\\n' | head -c 200")
+    )
+
+    assert result.exit_code == 0
+    assert result.output_bytes == 200
+    assert result.preview == "A" * 100
+
+
+def test_bash_caps_max_output_length_at_upper_limit(bash, monkeypatch):
+    monkeypatch.setenv(
+        "BASH_MAX_OUTPUT_LENGTH", str(BASH_MAX_OUTPUT_UPPER_LIMIT + 1)
+    )
+
+    result = bash.run(
+        BashRequest(command="yes A | tr -d '\\n' | head -c 160000")
+    )
+
+    assert result.exit_code == 0
+    assert result.output_bytes == 160_000
+    assert len(result.preview) == BASH_MAX_OUTPUT_UPPER_LIMIT
+
+
+@pytest.mark.parametrize("raw_value", ["invalid", "0", "-5"])
+def test_bash_invalid_max_output_length_falls_back_to_default(
+    bash, monkeypatch, raw_value
+):
+    monkeypatch.setenv("BASH_MAX_OUTPUT_LENGTH", raw_value)
+
+    result = bash.run(
+        BashRequest(command="yes A | tr -d '\\n' | head -c 40000")
+    )
+
+    assert result.exit_code == 0
+    assert result.output_bytes == 40_000
+    assert len(result.preview) == BASH_MAX_OUTPUT_DEFAULT
+
+
+def test_bash_output_limits_use_cc_defaults():
+    assert BASH_MAX_OUTPUT_DEFAULT == 30_000
+    assert BASH_MAX_OUTPUT_UPPER_LIMIT == 150_000
+    assert MAX_TASK_OUTPUT_BYTES == 5 * 1024 * 1024 * 1024
+    assert SIZE_WATCHDOG_INTERVAL_SECONDS == 5.0
+
+
+def test_bash_background_output_watchdog_kills_on_disk_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr("porry_agent.bash.MAX_TASK_OUTPUT_BYTES", 10_000)
+    monkeypatch.setattr(
+        "porry_agent.bash.SIZE_WATCHDOG_INTERVAL_SECONDS", 0.05
+    )
+    instance = Bash(tmp_path)
+    try:
+        started = instance.run(
+            BashRequest(
+                command="yes x | head -c 100000; sleep 30",
+                run_in_background=True,
+            )
+        )
+        assert started.task_id is not None
+
+        completed = wait_for_task_status(
+            instance, started.task_id, {"failed", "completed", "stopped"}
+        )
+
+        assert completed.status == "failed"
+        assert completed.message is not None
+        assert "5GB" in completed.message
+        assert completed.output_bytes > 10_000
+        assert instance._tasks[started.task_id].process.poll() is not None
+    finally:
+        instance.close()
 
 
 def test_bash_foreground_cancellation_stops_process_tree(tmp_path):

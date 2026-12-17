@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -20,7 +20,11 @@ from porry_agent.cancellation import StopSignal
 
 DEFAULT_TIMEOUT_MS = 120_000
 MAX_TIMEOUT_MS = 600_000
-OUTPUT_PREVIEW_BYTES = 16 * 1024
+BASH_MAX_OUTPUT_DEFAULT = 30_000
+BASH_MAX_OUTPUT_UPPER_LIMIT = 150_000
+MAX_TASK_OUTPUT_BYTES = 5 * 1024 * 1024 * 1024
+MAX_TASK_OUTPUT_BYTES_DISPLAY = "5GB"
+SIZE_WATCHDOG_INTERVAL_SECONDS = 5.0
 MAX_WAIT_MS = 30_000
 TERMINATION_GRACE_SECONDS = 2.0
 POLL_INTERVAL_SECONDS = 0.05
@@ -63,6 +67,7 @@ class BashResult:
     output_bytes: int
     preview: str
     task_id: str | None = None
+    message: str | None = None
 
 
 @dataclass
@@ -77,6 +82,8 @@ class BashTask:
     finished_at: float | None = None
     error: str | None = None
     cwd_file: Path | None = None
+    size_limit_exceeded: bool = False
+    watchdog_stop: threading.Event = field(default_factory=threading.Event)
 
 
 def _build_popen_options() -> dict[str, object]:
@@ -172,6 +179,13 @@ def _get_max_timeout_ms() -> int:
     if configured is not None:
         return max(configured, default)
     return max(MAX_TIMEOUT_MS, default)
+
+
+def _get_max_output_length() -> int:
+    configured = _read_positive_int_env("BASH_MAX_OUTPUT_LENGTH")
+    if configured is None:
+        return BASH_MAX_OUTPUT_DEFAULT
+    return min(configured, BASH_MAX_OUTPUT_UPPER_LIMIT)
 
 
 def _is_executable(path: str) -> bool:
@@ -289,11 +303,10 @@ def _get_output_file_size(path: Path) -> int:
 def _read_output_preview(path: Path, output_bytes: int) -> str:
     if output_bytes <= 0:
         return ""
-    start = max(0, output_bytes - OUTPUT_PREVIEW_BYTES)
+    max_bytes = _get_max_output_length()
     try:
         with path.open("rb") as stream:
-            stream.seek(start)
-            data = stream.read(OUTPUT_PREVIEW_BYTES)
+            data = stream.read(max_bytes)
     except OSError as exc:
         raise BashError("io_error", f"无法读取 Bash 输出预览：{exc}") from exc
     return data.decode("utf-8", errors="replace")
@@ -405,6 +418,7 @@ class Bash:
             if should_terminate:
                 task.status = "stopped"
                 task.finished_at = time.monotonic()
+        task.watchdog_stop.set()
         if should_terminate:
             _terminate_process_tree(task.process)
         self._discard_task_cwd(task)
@@ -418,6 +432,8 @@ class Bash:
             self._closed = True
             tasks = list(self._tasks.values())
             self._tasks.clear()
+            for task in tasks:
+                task.watchdog_stop.set()
 
         running: list[BashTask] = []
         for task in tasks:
@@ -433,6 +449,7 @@ class Bash:
             budget = remaining / (len(running) - index)
             _terminate_process_tree(task.process, timeout_seconds=budget)
         for task in tasks:
+            task.watchdog_stop.set()
             self._discard_task_cwd(task)
 
     def _ensure_open(self) -> None:
@@ -550,7 +567,34 @@ class Bash:
         if closed:
             _terminate_process_tree(process)
             raise BashError("bash_closed", "Bash 执行环境已关闭。")
+        thread = threading.Thread(
+            target=self._watch_output_size,
+            args=(task,),
+            name=f"porry-bash-watchdog-{task.task_id}",
+            daemon=True,
+        )
+        thread.start()
         return task
+
+    def _watch_output_size(self, task: BashTask) -> None:
+        while not task.watchdog_stop.wait(SIZE_WATCHDOG_INTERVAL_SECONDS):
+            with self._lock:
+                if self._closed or task.status != "running":
+                    return
+            try:
+                size = task.output_path.stat().st_size
+            except OSError:
+                continue
+            if size <= MAX_TASK_OUTPUT_BYTES:
+                continue
+            with self._lock:
+                if self._closed or task.status != "running":
+                    return
+                if task.process.poll() is not None:
+                    return
+                task.size_limit_exceeded = True
+            _signal_process_tree(task.process, force=True)
+            return
 
     def _get_task(self, task_id: str) -> BashTask:
         with self._lock:
@@ -563,6 +607,7 @@ class Bash:
         cwd_file = None
         with self._lock:
             if task.status != "running":
+                task.watchdog_stop.set()
                 return
             try:
                 exit_code = task.process.poll()
@@ -572,13 +617,17 @@ class Bash:
                 task.finished_at = time.monotonic()
                 cwd_file = task.cwd_file
                 task.cwd_file = None
+                task.watchdog_stop.set()
             else:
                 if exit_code is None:
                     return
-                task.status = "completed"
+                task.status = (
+                    "failed" if task.size_limit_exceeded else "completed"
+                )
                 task.finished_at = time.monotonic()
                 cwd_file = task.cwd_file
                 task.cwd_file = None
+                task.watchdog_stop.set()
         _remove_cwd_file(cwd_file)
 
     def _build_task_result(
@@ -590,6 +639,7 @@ class Bash:
                 raise BashError("io_error", task.error)
             status: BashStatus = "backgrounded" if initial else task.status
             finished_at = task.finished_at
+            size_limit_exceeded = task.size_limit_exceeded
         return self._build_result(
             status=status,
             process=task.process,
@@ -597,6 +647,7 @@ class Bash:
             started=task.started,
             finished_at=finished_at,
             task_id=task.task_id,
+            size_limit_exceeded=size_limit_exceeded,
         )
 
     def _build_result(
@@ -608,12 +659,18 @@ class Bash:
         started: float,
         finished_at: float | None = None,
         task_id: str | None = None,
+        size_limit_exceeded: bool = False,
     ) -> BashResult:
         output_bytes = _get_output_file_size(output_path)
         exit_code = (
             None
             if status in ("running", "backgrounded")
             else process.returncode
+        )
+        message = (
+            f"后台命令输出超过 {MAX_TASK_OUTPUT_BYTES_DISPLAY}，已强制终止。"
+            if size_limit_exceeded
+            else None
         )
         return BashResult(
             status=status,
@@ -623,4 +680,5 @@ class Bash:
             output_bytes=output_bytes,
             preview=_read_output_preview(output_path, output_bytes),
             task_id=task_id,
+            message=message,
         )
