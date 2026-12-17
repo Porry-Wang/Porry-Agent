@@ -11,6 +11,8 @@ from porry_agent.bash import (
     MAX_TASK_OUTPUT_BYTES,
     MAX_TIMEOUT_MS,
     SIZE_WATCHDOG_INTERVAL_SECONDS,
+    TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
+    TASK_OUTPUT_MAX_TIMEOUT_MS,
     Bash,
     BashError,
     BashRequest,
@@ -28,9 +30,10 @@ def wait_for_output(bash, task_id, needle, *, timeout=3):
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
-        last = bash.output(task_id, wait_ms=50)
+        last = bash.output(task_id, block=False).result
         if needle in last.preview:
             return last
+        time.sleep(0.01)
     raise AssertionError(f"后台任务输出中没有出现 {needle!r}：{last!r}")
 
 
@@ -38,9 +41,10 @@ def wait_for_task_status(bash, task_id, statuses, *, timeout=3):
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
-        last = bash.output(task_id, wait_ms=50)
+        last = bash.output(task_id, block=False).result
         if last.status in statuses:
             return last
+        time.sleep(0.01)
     raise AssertionError(f"后台任务没有进入状态 {statuses!r}：{last!r}")
 
 
@@ -282,7 +286,9 @@ def test_bash_reads_timeout_limits_from_environment(bash, monkeypatch):
 def test_bash_default_timeout_comes_from_environment(bash, monkeypatch):
     monkeypatch.setenv("BASH_DEFAULT_TIMEOUT_MS", "100")
 
-    result = bash.run(BashRequest(command="sleep 30"))
+    result = bash.run(
+        BashRequest(command="printf 'waiting\\n'; sleep 30")
+    )
     try:
         assert result.status == "backgrounded"
         assert result.task_id is not None
@@ -429,6 +435,27 @@ def test_bash_foreground_timeout_moves_command_to_background(bash):
     assert stopped.task_id == result.task_id
 
 
+def test_bash_sleep_timeout_is_terminated_not_auto_backgrounded(bash):
+    result = bash.run(BashRequest(command="sleep 30", timeout_ms=100))
+
+    assert result.status == "failed"
+    assert result.task_id is None
+    assert result.exit_code is not None
+    assert result.exit_code != 0
+    assert result.message is not None
+    assert "超时" in result.message
+
+
+def test_bash_explicit_background_sleep_is_allowed(bash):
+    started = bash.run(
+        BashRequest(command="sleep 30", run_in_background=True)
+    )
+
+    assert started.status == "backgrounded"
+    assert started.task_id is not None
+    bash.stop(started.task_id)
+
+
 def test_bash_background_task_can_be_polled_and_stopped(bash):
     started = bash.run(
         BashRequest(
@@ -447,10 +474,117 @@ def test_bash_background_task_can_be_polled_and_stopped(bash):
     assert running.task_id == started.task_id
 
     stopped = bash.stop(started.task_id)
-    repeated = bash.stop(started.task_id)
+    with pytest.raises(BashError) as repeated:
+        bash.stop(started.task_id)
     assert stopped.status == "stopped"
-    assert repeated.status == "stopped"
+    assert repeated.value.error_type == "not_running"
     assert bash._tasks[started.task_id].process.poll() is not None
+
+
+def test_bash_output_non_blocking_reports_running_and_completed(bash):
+    started = bash.run(
+        BashRequest(command="sleep 30", run_in_background=True)
+    )
+    assert started.task_id is not None
+
+    running = bash.output(started.task_id, block=False)
+    assert running.retrieval_status == "not_ready"
+    assert running.result.status == "running"
+
+    bash.stop(started.task_id)
+    completed = bash.output(started.task_id, block=False)
+    assert completed.retrieval_status == "success"
+    assert completed.result.status == "stopped"
+
+
+def test_bash_output_block_waits_for_completion(bash):
+    started = bash.run(
+        BashRequest(
+            command="sleep 0.2; printf 'late\\n'",
+            run_in_background=True,
+        )
+    )
+    assert started.task_id is not None
+
+    retrieved = bash.output(started.task_id, block=True, timeout_ms=3000)
+
+    assert retrieved.retrieval_status == "success"
+    assert retrieved.result.status == "completed"
+    assert "late" in retrieved.result.preview
+
+
+def test_bash_output_block_times_out_while_task_running(bash):
+    started = bash.run(
+        BashRequest(command="sleep 30", run_in_background=True)
+    )
+    assert started.task_id is not None
+    started_at = time.monotonic()
+
+    retrieved = bash.output(started.task_id, block=True, timeout_ms=100)
+
+    elapsed = time.monotonic() - started_at
+    assert retrieved.retrieval_status == "timeout"
+    assert retrieved.result.status == "running"
+    assert elapsed < 2
+    bash.stop(started.task_id)
+
+
+def test_bash_background_nonzero_exit_marks_failed(bash):
+    started = bash.run(
+        BashRequest(
+            command="printf 'bad\\n'; exit 5",
+            run_in_background=True,
+        )
+    )
+    assert started.task_id is not None
+
+    retrieved = bash.output(started.task_id, block=True, timeout_ms=3000)
+
+    assert retrieved.retrieval_status == "success"
+    assert retrieved.result.status == "failed"
+    assert retrieved.result.exit_code == 5
+    assert "bad" in retrieved.result.preview
+
+
+def test_bash_stop_completed_task_reports_not_running(bash):
+    started = bash.run(
+        BashRequest(command="printf 'done\\n'", run_in_background=True)
+    )
+    assert started.task_id is not None
+    wait_for_task_status(bash, started.task_id, {"completed"})
+
+    with pytest.raises(BashError) as raised:
+        bash.stop(started.task_id)
+
+    assert raised.value.error_type == "not_running"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"timeout_ms": -1},
+        {"timeout_ms": TASK_OUTPUT_MAX_TIMEOUT_MS + 1},
+        {"timeout_ms": True},
+        {"timeout_ms": "10"},
+        {"block": "yes"},
+    ],
+)
+def test_bash_output_rejects_invalid_options(bash, kwargs):
+    started = bash.run(
+        BashRequest(command="sleep 30", run_in_background=True)
+    )
+    assert started.task_id is not None
+    try:
+        with pytest.raises(BashError) as raised:
+            bash.output(started.task_id, **kwargs)
+        assert raised.value.error_type == "invalid_args"
+    finally:
+        bash.stop(started.task_id)
+
+
+def test_task_output_defaults_match_values():
+    assert TASK_OUTPUT_DEFAULT_TIMEOUT_MS == 30_000
+    assert TASK_OUTPUT_MAX_TIMEOUT_MS == 600_000
 
 
 def test_bash_background_task_completion_is_reported(bash):

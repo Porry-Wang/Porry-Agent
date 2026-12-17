@@ -25,7 +25,10 @@ BASH_MAX_OUTPUT_UPPER_LIMIT = 150_000
 MAX_TASK_OUTPUT_BYTES = 5 * 1024 * 1024 * 1024
 MAX_TASK_OUTPUT_BYTES_DISPLAY = "5GB"
 SIZE_WATCHDOG_INTERVAL_SECONDS = 5.0
-MAX_WAIT_MS = 30_000
+TASK_OUTPUT_DEFAULT_TIMEOUT_MS = 30_000
+TASK_OUTPUT_MAX_TIMEOUT_MS = 600_000
+TASK_OUTPUT_POLL_INTERVAL_SECONDS = 0.1
+DISALLOWED_AUTO_BACKGROUND_COMMANDS = ("sleep",)
 TERMINATION_GRACE_SECONDS = 2.0
 POLL_INTERVAL_SECONDS = 0.05
 
@@ -36,6 +39,7 @@ BashStatus = Literal[
     "stopped",
     "failed",
 ]
+TaskRetrievalStatus = Literal["success", "timeout", "not_ready"]
 
 
 class BashError(Exception):
@@ -68,6 +72,14 @@ class BashResult:
     preview: str
     task_id: str | None = None
     message: str | None = None
+
+
+@dataclass(frozen=True)
+class BashOutput:
+    """TaskOutput 查询结果：检索状态与对应时刻的任务快照。"""
+
+    retrieval_status: TaskRetrievalStatus
+    result: BashResult
 
 
 @dataclass
@@ -282,15 +294,48 @@ def _validate_task_id(task_id: object) -> str:
     return task_id
 
 
-def _validate_wait_ms(raw_wait: object) -> float:
-    if isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)):
-        raise BashError("invalid_args", "wait_ms 必须是数字。")
-    wait_ms = float(raw_wait)
-    if not 0 <= wait_ms <= MAX_WAIT_MS:
+def _validate_block(raw_block: object) -> bool:
+    if not isinstance(raw_block, bool):
+        raise BashError("invalid_args", "block 必须是布尔值。")
+    return raw_block
+
+
+def _validate_task_timeout_ms(raw_timeout: object) -> float:
+    if isinstance(raw_timeout, bool) or not isinstance(
+        raw_timeout, (int, float)
+    ):
+        raise BashError("invalid_args", "timeout 必须是数字。")
+    timeout_ms = float(raw_timeout)
+    if not 0 <= timeout_ms <= TASK_OUTPUT_MAX_TIMEOUT_MS:
         raise BashError(
-            "invalid_args", f"wait_ms 必须在 [0, {MAX_WAIT_MS}] 之间。"
+            "invalid_args",
+            f"timeout 必须在 [0, {TASK_OUTPUT_MAX_TIMEOUT_MS}] 之间。",
         )
-    return wait_ms
+    return timeout_ms
+
+
+def _first_shell_word(command: str) -> str | None:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        for token in lexer:
+            if token and any(char not in ";&|()\n" for char in token):
+                return token
+    except ValueError:
+        pass
+    stripped = command.lstrip()
+    for index, char in enumerate(stripped):
+        if char.isspace() or char in ";&|()":
+            return stripped[:index] or None
+    return stripped or None
+
+
+def _should_auto_background(command: str) -> bool:
+    first_word = _first_shell_word(command)
+    if first_word is None:
+        return True
+    return first_word not in DISALLOWED_AUTO_BACKGROUND_COMMANDS
 
 
 def _get_output_file_size(path: Path) -> int:
@@ -348,12 +393,19 @@ class Bash:
         if normalized.run_in_background:
             task = self._register_task(process, output_path, started)
             if self._should_stop is not None and self._should_stop():
-                return self.stop(task.task_id)
+                self._refresh_task(task)
+                with self._lock:
+                    running = task.status == "running"
+                if running:
+                    return self.stop(task.task_id)
+                return self._build_task_result(task)
             return self._build_task_result(task, initial=True)
 
         assert normalized.timeout_ms is not None
-        deadline = started + float(normalized.timeout_ms) / 1000.0
+        timeout_ms = float(normalized.timeout_ms)
+        deadline = started + timeout_ms / 1000.0
         stopped = False
+        timed_out = False
         try:
             while process.poll() is None:
                 if self._should_stop is not None and self._should_stop():
@@ -362,14 +414,18 @@ class Bash:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    task = self._register_task(
-                        process,
-                        output_path,
-                        started,
-                        cwd_file=cwd_file,
-                    )
-                    cwd_file = None
-                    return self._build_task_result(task, initial=True)
+                    if _should_auto_background(normalized.command):
+                        task = self._register_task(
+                            process,
+                            output_path,
+                            started,
+                            cwd_file=cwd_file,
+                        )
+                        cwd_file = None
+                        return self._build_task_result(task, initial=True)
+                    timed_out = True
+                    _terminate_process_tree(process)
+                    break
                 time.sleep(min(POLL_INTERVAL_SECONDS, remaining))
         except BaseException:
             _remove_cwd_file(cwd_file)
@@ -379,48 +435,97 @@ class Bash:
             process.wait(timeout=POLL_INTERVAL_SECONDS)
         except subprocess.TimeoutExpired:
             pass
-        if not stopped and process.returncode == 0:
+        if not stopped and not timed_out and process.returncode == 0:
             self._update_cwd_from_file(cwd_file)
         _remove_cwd_file(cwd_file)
-        status: BashStatus = "stopped" if stopped else "completed"
+        status: BashStatus
+        if stopped:
+            status = "stopped"
+        elif timed_out:
+            status = "failed"
+        else:
+            status = "completed"
         return self._build_result(
             status=status,
             process=process,
             output_path=output_path,
             started=started,
+            message=(
+                f"命令执行超时（超过 {timeout_ms:g} 毫秒），已终止。"
+                if timed_out
+                else None
+            ),
         )
 
-    def output(self, task_id: object, *, wait_ms: object = 0) -> BashResult:
+    def output(
+        self,
+        task_id: object,
+        *,
+        block: object = True,
+        timeout_ms: object = TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
+    ) -> BashOutput:
         self._ensure_open()
-        task = self._get_task(_validate_task_id(task_id))
-        wait = _validate_wait_ms(wait_ms)
-        deadline = time.monotonic() + wait / 1000.0
+        validated_task_id = _validate_task_id(task_id)
+        should_block = _validate_block(block)
+        timeout = _validate_task_timeout_ms(timeout_ms)
+        task = self._get_task(validated_task_id)
+        if not should_block:
+            self._refresh_task(task)
+            with self._lock:
+                running = task.status == "running"
+            retrieval_status: TaskRetrievalStatus = (
+                "not_ready" if running else "success"
+            )
+            return BashOutput(retrieval_status, self._build_task_result(task))
+
+        deadline = time.monotonic() + timeout / 1000.0
         while True:
             self._refresh_task(task)
             with self._lock:
                 running = task.status == "running"
             if not running:
-                break
+                return BashOutput("success", self._build_task_result(task))
             if self._should_stop is not None and self._should_stop():
-                return self.stop(task.task_id)
+                with self._lock:
+                    still_running = task.status == "running"
+                if still_running:
+                    try:
+                        self.stop(task.task_id)
+                    except BashError as exc:
+                        if exc.error_type != "not_running":
+                            raise
+                continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                break
-            time.sleep(min(POLL_INTERVAL_SECONDS, remaining))
-        return self._build_task_result(task)
+                self._refresh_task(task)
+                with self._lock:
+                    running = task.status == "running"
+                retrieval_status = "timeout" if running else "success"
+                return BashOutput(
+                    retrieval_status, self._build_task_result(task)
+                )
+            time.sleep(min(TASK_OUTPUT_POLL_INTERVAL_SECONDS, remaining))
 
     def stop(self, task_id: object) -> BashResult:
         self._ensure_open()
         task = self._get_task(_validate_task_id(task_id))
         self._refresh_task(task)
         with self._lock:
-            should_terminate = task.status == "running"
-            if should_terminate:
+            if task.status != "running":
+                status = task.status
+                stopped_task_id = task.task_id
+            else:
                 task.status = "stopped"
                 task.finished_at = time.monotonic()
+                status = None
+                stopped_task_id = task.task_id
+        if status is not None:
+            raise BashError(
+                "not_running",
+                f"后台任务不在运行中：{stopped_task_id}（当前状态：{status}）。",
+            )
         task.watchdog_stop.set()
-        if should_terminate:
-            _terminate_process_tree(task.process)
+        _terminate_process_tree(task.process)
         self._discard_task_cwd(task)
         return self._build_task_result(task)
 
@@ -621,9 +726,12 @@ class Bash:
             else:
                 if exit_code is None:
                     return
-                task.status = (
-                    "failed" if task.size_limit_exceeded else "completed"
-                )
+                if task.size_limit_exceeded:
+                    task.status = "failed"
+                elif exit_code == 0:
+                    task.status = "completed"
+                else:
+                    task.status = "failed"
                 task.finished_at = time.monotonic()
                 cwd_file = task.cwd_file
                 task.cwd_file = None
@@ -660,6 +768,7 @@ class Bash:
         finished_at: float | None = None,
         task_id: str | None = None,
         size_limit_exceeded: bool = False,
+        message: str | None = None,
     ) -> BashResult:
         output_bytes = _get_output_file_size(output_path)
         exit_code = (
@@ -667,11 +776,10 @@ class Bash:
             if status in ("running", "backgrounded")
             else process.returncode
         )
-        message = (
-            f"后台命令输出超过 {MAX_TASK_OUTPUT_BYTES_DISPLAY}，已强制终止。"
-            if size_limit_exceeded
-            else None
-        )
+        if message is None and size_limit_exceeded:
+            message = (
+                f"后台命令输出超过 {MAX_TASK_OUTPUT_BYTES_DISPLAY}，已强制终止。"
+            )
         return BashResult(
             status=status,
             exit_code=exit_code,

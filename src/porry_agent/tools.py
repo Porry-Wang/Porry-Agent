@@ -18,7 +18,7 @@ from porry_agent.atomic_write import AtomicWriteError
 from porry_agent.bash import (
     DEFAULT_TIMEOUT_MS,
     MAX_TIMEOUT_MS,
-    MAX_WAIT_MS,
+    TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
     Bash,
     BashError,
     BashRequest,
@@ -1124,13 +1124,23 @@ def build_default_tools(
 
     def bash_output(args: dict) -> ToolResult:
         """查询后台 Bash 任务的状态与输出，可短暂等待任务结束。"""
+        raw_wait = args.get("wait_ms", 0)
+        should_block = not (
+            not isinstance(raw_wait, bool)
+            and isinstance(raw_wait, (int, float))
+            and raw_wait == 0
+        )
         try:
-            result = bash_runtime.output(
-                args.get("task_id"), wait_ms=args.get("wait_ms", 0)
+            retrieved = bash_runtime.output(
+                args.get("task_id"),
+                block=should_block,
+                timeout_ms=raw_wait,
             )
         except BashError as exc:
             raise ToolError(exc.error_type, str(exc)) from exc
-        return render_bash_tool_result(result, tool_name="bash_output")
+        return render_bash_tool_result(
+            retrieved.result, tool_name="bash_output"
+        )
 
     def bash_stop(args: dict) -> ToolResult:
         """停止一个仍在运行的后台 Bash 任务。"""
@@ -1359,7 +1369,7 @@ def build_default_tools(
                 "stdout 与 stderr 合并写入工作区输出文件；返回头部预览和 "
                 "output_path，完整输出可用 read_file 分页读取；"
                 f"默认超时 {DEFAULT_TIMEOUT_MS} 毫秒，最大 {MAX_TIMEOUT_MS} 毫秒；"
-                "前台超时自动转后台并返回 task_id；run_in_background=true 时"
+                "前台超时除 sleep 命令外自动转后台并返回 task_id；run_in_background=true 时"
                 "立即返回 task_id，用 bash_output 查询状态和输出、"
                 "用 bash_stop 停止；非零退出码是正常执行结果"
             ),
@@ -1410,7 +1420,7 @@ def build_default_tools(
                         "description": "等待任务结束的最长毫秒数，默认 0",
                         "default": 0,
                         "minimum": 0,
-                        "maximum": MAX_WAIT_MS,
+                        "maximum": TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
                     },
                 },
                 "required": ["task_id"],
@@ -1419,7 +1429,7 @@ def build_default_tools(
         ),
         "bash_stop": ToolSpec(
             name="bash_stop",
-            description="停止一个仍在运行的后台 Bash 任务；已结束的任务可重复调用",
+            description="停止一个仍在运行的后台 Bash 任务；任务不在运行时会报错",
             parameters={
                 "type": "object",
                 "properties": {

@@ -1660,7 +1660,7 @@ def test_bash_background_task_can_be_polled_and_stopped(bash_executor):
     repeated = call(bash_executor, "bash_stop", task_id=task_id)
 
     assert "[bash_stop] status=stopped" in stopped
-    assert "[bash_stop] status=stopped" in repeated
+    assert "[工具错误 not_running]" in repeated
     assert f"task_id={task_id}" in stopped
 
 
