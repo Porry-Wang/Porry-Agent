@@ -13,6 +13,8 @@ from porry_agent.messages import Message, StreamProgress
 from porry_agent.tools import ToolSpec
 
 StopSignal = Callable[[], bool]
+TextDeltaCallback = Callable[[str], None]
+StreamProgressCallback = Callable[[StreamProgress], None]
 
 
 class ProviderCancelled(Exception):
@@ -30,8 +32,8 @@ class Provider(Protocol):
         self,
         messages: list[Message],
         *,
-        on_text: Callable[[str], None],
-        on_progress: Callable[[StreamProgress], None] | None = None,
+        on_text_delta: TextDeltaCallback,
+        on_progress: StreamProgressCallback | None = None,
         should_stop: StopSignal | None = None,
     ) -> Message: ...
 
@@ -51,8 +53,8 @@ class MockProvider:
         self,
         messages: list[Message],
         *,
-        on_text: Callable[[str], None],
-        on_progress: Callable[[StreamProgress], None] | None = None,
+        on_text_delta: TextDeltaCallback,
+        on_progress: StreamProgressCallback | None = None,
         should_stop: StopSignal | None = None,
     ) -> Message:
         """退化流式：整段一次当一个碎片吐出；没有思考与工具信号可发。"""
@@ -61,7 +63,7 @@ class MockProvider:
         reply = self.complete(messages)
         if should_stop is not None and should_stop():
             raise ProviderCancelled(reply.content)
-        on_text(reply.content)
+        on_text_delta(reply.content)
         return reply
 
     def close(self) -> None:

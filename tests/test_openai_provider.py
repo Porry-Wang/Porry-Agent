@@ -352,7 +352,7 @@ def test_stream_content_and_callback():
 
     fragments = []
     reply = make_provider(handler).stream_complete(
-        [Message(role="user", content="hi")], on_text=fragments.append
+        [Message(role="user", content="hi")], on_text_delta=fragments.append
     )
     assert seen["payload"]["stream"] is True
     assert fragments == ["你", "好"]
@@ -378,7 +378,7 @@ def test_stream_tool_calls_silent():
     ]
     fragments = []
     reply = make_provider(lambda request: _sse_response(chunks)).stream_complete(
-        [Message(role="user", content="读")], on_text=fragments.append
+        [Message(role="user", content="读")], on_text_delta=fragments.append
     )
     assert fragments == []
     assert reply.tool_calls[0].arguments == '{"path": "a.txt"}'
@@ -390,7 +390,7 @@ def test_stream_truncation_raises():
     )
     with pytest.raises(ProviderError, match="截断"):
         provider.stream_complete(
-            [Message(role="user", content="hi")], on_text=lambda t: None
+            [Message(role="user", content="hi")], on_text_delta=lambda t: None
         )
 
 
@@ -403,7 +403,7 @@ def test_stream_content_filter_raises_without_retry():
 
     with pytest.raises(ProviderError, match="内容过滤"):
         make_provider(handler).stream_complete(
-            [Message(role="user", content="hi")], on_text=lambda t: None
+            [Message(role="user", content="hi")], on_text_delta=lambda t: None
         )
     assert calls["n"] == 1
 
@@ -422,7 +422,7 @@ def test_stream_break_after_text_no_retry():
     fragments = []
     with pytest.raises(ProviderError, match="中断"):
         make_provider(handler).stream_complete(
-            [Message(role="user", content="hi")], on_text=fragments.append
+            [Message(role="user", content="hi")], on_text_delta=fragments.append
         )
     assert fragments == ["你"]
     assert calls["n"] == 1
@@ -438,7 +438,7 @@ def test_stream_create_api_error_translated(monkeypatch):
     monkeypatch.setattr(provider._client.chat.completions, "create", fail)
     with pytest.raises(ProviderError, match="模型服务错误"):
         provider.stream_complete(
-            [Message(role="user", content="hi")], on_text=lambda text: None
+            [Message(role="user", content="hi")], on_text_delta=lambda text: None
         )
 
 
@@ -471,7 +471,7 @@ def test_stream_iteration_api_error_translated(monkeypatch):
     fragments = []
     with pytest.raises(ProviderError, match="流式回复中断"):
         provider.stream_complete(
-            [Message(role="user", content="hi")], on_text=fragments.append
+            [Message(role="user", content="hi")], on_text_delta=fragments.append
         )
     assert fragments == ["你"]
     assert calls["n"] == 1
@@ -487,7 +487,7 @@ def test_stream_connect_error_retries(no_sleep):
         return _sse_response([_sse_chunk(content="你好", finish="stop")])
 
     reply = make_provider(handler).stream_complete(
-        [Message(role="user", content="hi")], on_text=lambda t: None
+        [Message(role="user", content="hi")], on_text_delta=lambda t: None
     )
     assert reply.content == "你好"
     assert calls["n"] == 2
@@ -499,7 +499,7 @@ def test_stream_invalid_json_raises():
     )
     with pytest.raises(ProviderError, match="JSON"):
         provider.stream_complete(
-            [Message(role="user", content="hi")], on_text=lambda t: None
+            [Message(role="user", content="hi")], on_text_delta=lambda t: None
         )
 
 
@@ -509,7 +509,7 @@ def test_stream_without_finish_marker_completes():
         lambda request: _sse_response([_sse_chunk(content="你好")])
     )
     reply = provider.stream_complete(
-        [Message(role="user", content="hi")], on_text=lambda t: None
+        [Message(role="user", content="hi")], on_text_delta=lambda t: None
     )
     assert reply.content == "你好"
 
@@ -525,7 +525,7 @@ def test_stream_empty_choices_skipped():
         )
     )
     reply = provider.stream_complete(
-        [Message(role="user", content="hi")], on_text=lambda t: None
+        [Message(role="user", content="hi")], on_text_delta=lambda t: None
     )
     assert reply.content == "你好"
 
@@ -539,13 +539,13 @@ def test_stream_permanent_error_no_retry():
 
     with pytest.raises(ProviderError, match="401"):
         make_provider(handler).stream_complete(
-            [Message(role="user", content="hi")], on_text=lambda t: None
+            [Message(role="user", content="hi")], on_text_delta=lambda t: None
         )
     assert calls["n"] == 1
 
 
 def test_stream_reasoning_forwarded_not_stored():
-    """思考增量按序交给 on_progress，但不进正文、不进 on_text。"""
+    """思考增量按序交给 on_progress，但不进正文、不进 on_text_delta。"""
     chunks = [
         _sse_chunk(reasoning="先想"),
         _sse_chunk(reasoning="清楚"),
@@ -556,7 +556,7 @@ def test_stream_reasoning_forwarded_not_stored():
     fragments, progress = [], []
     reply = make_provider(lambda request: _sse_response(chunks)).stream_complete(
         [Message(role="user", content="想")],
-        on_text=fragments.append,
+        on_text_delta=fragments.append,
         on_progress=progress.append,
     )
     assert progress == [ReasoningDelta(text="先想"), ReasoningDelta(text="清楚")]
@@ -593,7 +593,7 @@ def test_stream_tool_name_emitted_once_before_args_complete():
     fragments, progress = [], []
     reply = make_provider(lambda request: _sse_response(chunks)).stream_complete(
         [Message(role="user", content="写")],
-        on_text=fragments.append,
+        on_text_delta=fragments.append,
         on_progress=progress.append,
     )
     assert progress == [
@@ -622,7 +622,7 @@ def test_stream_progress_optional_keeps_old_behavior():
     ]
     fragments = []
     reply = make_provider(lambda request: _sse_response(chunks)).stream_complete(
-        [Message(role="user", content="读")], on_text=fragments.append
+        [Message(role="user", content="读")], on_text_delta=fragments.append
     )
     assert fragments == ["好"]
     assert reply.content == "好"
@@ -656,7 +656,7 @@ def test_stream_cancelled_before_request_does_not_create_stream(monkeypatch):
     with pytest.raises(ProviderCancelled) as exc_info:
         provider.stream_complete(
             [Message(role="user", content="hi")],
-            on_text=lambda text: None,
+            on_text_delta=lambda text: None,
             should_stop=lambda: True,
         )
 
@@ -699,7 +699,7 @@ def test_stream_cancellation_closes_once_and_keeps_partial_content(monkeypatch):
     with pytest.raises(ProviderCancelled) as exc_info:
         provider.stream_complete(
             [Message(role="user", content="hi")],
-            on_text=record_text,
+            on_text_delta=record_text,
             should_stop=lambda: stopped["value"],
         )
 
@@ -737,7 +737,7 @@ def test_stream_terminal_failure_closes_once_without_retry(monkeypatch):
     with pytest.raises(ProviderError, match="流式回复中断"):
         provider.stream_complete(
             [Message(role="user", content="hi")],
-            on_text=fragments.append,
+            on_text_delta=fragments.append,
         )
 
     assert fragments == ["你"]

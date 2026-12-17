@@ -75,15 +75,15 @@ class _ScriptedProvider:
         self,
         messages: list[Message],
         *,
-        on_text,
+        on_text_delta,
         on_progress=None,
         should_stop=None,
     ) -> Message:
         reply = self._next(messages)
         if reply.content:
             cut = max(1, len(reply.content) // 2)
-            on_text(reply.content[:cut])
-            on_text(reply.content[cut:])
+            on_text_delta(reply.content[:cut])
+            on_text_delta(reply.content[cut:])
         return reply
 
     def close(self) -> None:
@@ -105,7 +105,7 @@ class _FailingProvider(_ScriptedProvider):
         self,
         messages: list[Message],
         *,
-        on_text,
+        on_text_delta,
         on_progress=None,
         should_stop=None,
     ) -> Message:
@@ -574,7 +574,7 @@ async def test_failed_turn_does_not_overwrite_existing_draft(make_app):
             self,
             messages,
             *,
-            on_text,
+            on_text_delta,
             on_progress=None,
             should_stop=None,
         ) -> Message:
@@ -604,15 +604,15 @@ async def test_retry_resubmits_last_input_without_duplicate_user_entry(make_app)
             self,
             messages,
             *,
-            on_text,
+            on_text_delta,
             on_progress=None,
             should_stop=None,
         ) -> Message:
             self.requests.append(list(messages))
             if len(self.requests) == 1:
-                on_text("未完成的输出")
+                on_text_delta("未完成的输出")
                 raise ProviderError("首次失败")
-            on_text("重试成功")
+            on_text_delta("重试成功")
             return Message(role="assistant", content="重试成功")
 
     provider = FailThenSucceedProvider([])
@@ -949,7 +949,7 @@ async def test_stream_buffer_flushes_before_tool_boundary(make_app):
             self,
             messages,
             *,
-            on_text,
+            on_text_delta,
             on_progress=None,
             should_stop=None,
         ) -> Message:
@@ -957,10 +957,10 @@ async def test_stream_buffer_flushes_before_tool_boundary(make_app):
             if reply.tool_calls:
                 on_progress(ReasoningDelta(text="先想"))
                 on_progress(ReasoningDelta(text="一下"))
-                on_text("处理")
-                on_text("中")
+                on_text_delta("处理")
+                on_text_delta("中")
             else:
-                on_text("完成")
+                on_text_delta("完成")
             return reply
 
     provider = BoundaryProvider(
@@ -1184,12 +1184,12 @@ async def test_partial_failure_is_marked_and_kept_out_of_history(make_app):
             self,
             messages: list[Message],
             *,
-            on_text,
+            on_text_delta,
             on_progress=None,
             should_stop=None,
         ) -> Message:
             self.requests.append(list(messages))
-            on_text("已经输出但未完成")
+            on_text_delta("已经输出但未完成")
             raise ProviderError("连接中断")
 
     provider = PartialFailingProvider([])
@@ -1934,9 +1934,7 @@ async def test_ctrl_c_does_not_cancel_running_turn(make_app, monkeypatch):
         lambda text: copied.append(text) or True,
     )
     gate = threading.Event()
-    provider = _ScriptedProvider(
-        [Message(role="assistant", content="完成")], gate=gate
-    )
+    provider = _ScriptedProvider([Message(role="assistant", content="完成")], gate=gate)
     app, _ = make_app(provider)
     async with app.run_test() as pilot:
         _type(app, "第一问")
@@ -2059,9 +2057,7 @@ async def test_copy_command_copies_last_assistant_source(make_app, monkeypatch):
         "porryagent_app.tui.copy_to_system_clipboard",
         lambda text: copied.append(text) or True,
     )
-    provider = _ScriptedProvider(
-        [Message(role="assistant", content="**原始回复**")]
-    )
+    provider = _ScriptedProvider([Message(role="assistant", content="**原始回复**")])
     app, _ = make_app(provider)
     async with app.run_test() as pilot:
         _type(app, "问一句")
@@ -2439,7 +2435,7 @@ async def test_activity_line_shows_thinking_and_tool_name(make_app):
             raise AssertionError("不应走非流式路径")
 
         def stream_complete(
-            self, messages, *, on_text, on_progress=None, should_stop=None
+            self, messages, *, on_text_delta, on_progress=None, should_stop=None
         ):
             self.turn += 1
             if self.turn == 1:
@@ -2452,7 +2448,7 @@ async def test_activity_line_shows_thinking_and_tool_name(make_app):
                     content="",
                     tool_calls=[ToolCall(id="c1", name="probe", arguments="{}")],
                 )
-            on_text("完成")
+            on_text_delta("完成")
             return Message(role="assistant", content="完成")
 
         def close(self) -> None:
@@ -2494,13 +2490,13 @@ async def test_activity_line_shows_clipped_reasoning_tail(make_app):
             raise AssertionError("不应走非流式路径")
 
         def stream_complete(
-            self, messages, *, on_text, on_progress=None, should_stop=None
+            self, messages, *, on_text_delta, on_progress=None, should_stop=None
         ):
             on_progress(ReasoningDelta(text="这段开头会被截掉" + "尾" * 30))
             first.wait(timeout=5)
             on_progress(ReasoningDelta(text="新"))
             second.wait(timeout=5)
-            on_text("结论")
+            on_text_delta("结论")
             return Message(role="assistant", content="结论")
 
         def close(self) -> None:
@@ -2541,9 +2537,7 @@ async def test_activity_line_shows_clipped_reasoning_tail(make_app):
 @pytest.mark.asyncio
 async def test_escape_dismisses_slash_suggestions_before_cancelling(make_app):
     gate = threading.Event()
-    provider = _ScriptedProvider(
-        [Message(role="assistant", content="完成")], gate=gate
-    )
+    provider = _ScriptedProvider([Message(role="assistant", content="完成")], gate=gate)
     app, _ = make_app(provider)
     async with app.run_test() as pilot:
         _type(app, "当前任务")

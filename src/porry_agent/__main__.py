@@ -87,8 +87,8 @@ def main(argv: list[str] | None = None) -> int:
             runtime.provider,
             args.task,
             max_turns=settings.max_turns,
-            system=runtime.system,
-            execute_tool=traced,
+            system_prompt=runtime.system,
+            tool_executor=traced,
         )
     except (ProviderError, LoopError) as exc:
         print(f"运行失败：{exc}", file=sys.stderr)

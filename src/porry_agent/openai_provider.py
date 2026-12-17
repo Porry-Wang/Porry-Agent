@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 
 import httpx2
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 from openai.types.chat import ChatCompletion
-from porry_agent.messages import (
-    Message,
-    ReasoningDelta,
-    StreamProgress,
-    ToolCall,
-    ToolCallNamed,
+from porry_agent.messages import Message, ReasoningDelta, ToolCall, ToolCallNamed
+from porry_agent.provider import (
+    ProviderCancelled,
+    StopSignal,
+    StreamProgressCallback,
+    TextDeltaCallback,
 )
-from porry_agent.provider import ProviderCancelled, StopSignal
 from porry_agent.tools import ToolSpec
 
 REQUEST_TIMEOUT_SECONDS = 60.0
@@ -180,11 +178,11 @@ class OpenAIProvider:
         self,
         messages: list[Message],
         *,
-        on_text: Callable[[str], None],
-        on_progress: Callable[[StreamProgress], None] | None = None,
+        on_text_delta: TextDeltaCallback,
+        on_progress: StreamProgressCallback | None = None,
         should_stop: StopSignal | None = None,
     ) -> Message:
-        """流式拿一条回复：content 碎片实时交给 on_text，拼完返回完整 Message。
+        """流式拿一条回复：content 碎片实时交给 on_text_delta，拼完返回完整 Message。
 
         on_progress 只承载显示信号（思考增量、工具名首现），不参与拼装与历史。
         建立期错误由 SDK 重试；迭代期错误一律抛 ProviderError，不重试；用户取消抛 ProviderCancelled。
@@ -224,7 +222,7 @@ class OpenAIProvider:
                     on_progress(ReasoningDelta(text=reasoning))
                 if delta.content:
                     content_parts.append(delta.content)
-                    on_text(delta.content)
+                    on_text_delta(delta.content)
                 for tc in delta.tool_calls or []:
                     slot = calls.setdefault(
                         tc.index, {"id": "", "name": "", "arguments": ""}

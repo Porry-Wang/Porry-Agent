@@ -239,7 +239,9 @@ class PorryTui(App[None]):
         Binding("ctrl+q", "request_exit", "退出", priority=True),
         Binding("ctrl+c", "toggle_copy_mode", "复制模式", show=False, priority=True),
         Binding("super+c", "copy_selection", "复制", show=False, priority=True),
-        Binding("pageup", "scroll_transcript_up", "对话上翻", show=False, priority=True),
+        Binding(
+            "pageup", "scroll_transcript_up", "对话上翻", show=False, priority=True
+        ),
         Binding(
             "pagedown", "scroll_transcript_down", "对话下翻", show=False, priority=True
         ),
@@ -592,7 +594,7 @@ class PorryTui(App[None]):
                     call, executor, transcript, buffer
                 )
 
-            def on_assistant_text(fragment: str) -> None:
+            def on_assistant_text_delta(fragment: str) -> None:
                 self._post_assistant_text(fragment, buffer)
 
             def on_progress(event: StreamProgress) -> None:
@@ -608,10 +610,10 @@ class PorryTui(App[None]):
                 runtime.provider,
                 text,
                 max_turns=runtime.settings.max_turns,
-                system=runtime.system,
-                execute_tool=execute_tool_with_transcript_updates,
+                system_prompt=runtime.system,
+                tool_executor=execute_tool_with_transcript_updates,
                 history=self._history,
-                on_text=on_assistant_text,
+                on_text_delta=on_assistant_text_delta,
                 on_progress=on_progress,
                 should_stop=self._stop.is_set,
             )
@@ -644,7 +646,7 @@ class PorryTui(App[None]):
     ) -> str:
         """执行一个工具调用，并在执行前后把调用、阶段与结果写入对话区。
 
-        这是 run_loop 的 execute_tool 回调：run_loop 决定「何时调」，
+        这是 run_loop 的 tool_executor 回调：run_loop 决定「何时调」，
         本方法负责「调的时候怎么展示」。
         """
         buffer.flush()
@@ -663,7 +665,7 @@ class PorryTui(App[None]):
     ) -> None:
         """把模型流式片段交给工作线程缓冲，按时间窗口合并后上屏。
 
-        这是 run_loop 的 on_text 回调：run_loop 决定「何时吐片段」，
+        这是 run_loop 的 on_text_delta 回调：run_loop 决定「何时吐片段」，
         本方法负责「吐出来之后怎么展示」。
         """
         buffer.append_assistant(fragment)
