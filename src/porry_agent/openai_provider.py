@@ -6,8 +6,8 @@ import json
 from dataclasses import dataclass
 
 import httpx2
-from openai import APIConnectionError, APIError, APIStatusError, OpenAI
-from openai.types.chat import ChatCompletion
+from openai import APIConnectionError, APIError, APIStatusError, OpenAI, Stream
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import ChoiceDeltaToolCall
 from porry_agent.cancellation import StopSignal
 from porry_agent.messages import Message, ToolCall
@@ -186,12 +186,11 @@ class OpenAIProvider:
             kwargs["tools"] = self._tools
         return kwargs
 
-    def complete(self, messages: list[Message]) -> Message:
-        """发一轮请求拿下一条回复；瞬时错误由 SDK 退避重试，永久错误与截断抛 ProviderError。"""
+    def _create_completion(
+        self, kwargs: dict
+    ) -> ChatCompletion | Stream[ChatCompletionChunk]:
         try:
-            completion = self._client.chat.completions.create(
-                **self._request_kwargs(messages)
-            )
+            return self._client.chat.completions.create(**kwargs)
         except APIStatusError as exc:
             raise ProviderError(_status_message(exc)) from None
         except APIConnectionError as exc:
@@ -200,6 +199,10 @@ class OpenAIProvider:
             ) from None
         except APIError as exc:
             raise ProviderError(f"模型服务错误：{exc}") from None
+
+    def complete(self, messages: list[Message]) -> Message:
+        """发一轮请求拿下一条回复；瞬时错误由 SDK 退避重试，永久错误与截断抛 ProviderError。"""
+        completion = self._create_completion(self._request_kwargs(messages))
         return _parse_reply(completion)
 
     def stream_complete(
@@ -219,16 +222,7 @@ class OpenAIProvider:
             raise ProviderCancelled()
         kwargs = self._request_kwargs(messages)
         kwargs["stream"] = True
-        try:
-            stream = self._client.chat.completions.create(**kwargs)
-        except APIStatusError as exc:
-            raise ProviderError(_status_message(exc)) from None
-        except APIConnectionError as exc:
-            raise ProviderError(
-                f"网络错误（已重试 {MAX_RETRIES} 次）：{exc.__cause__ or exc}"
-            ) from None
-        except APIError as exc:
-            raise ProviderError(f"模型服务错误：{exc}") from None
+        stream = self._create_completion(kwargs)
 
         content_parts: list[str] = []
         calls: dict[int, _ToolCallBuffer] = {}
