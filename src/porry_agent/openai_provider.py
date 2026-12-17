@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 import httpx2
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 from openai.types.chat import ChatCompletion
+from openai.types.chat.chat_completion_chunk import ChoiceDeltaToolCall
 from porry_agent.cancellation import StopSignal
 from porry_agent.messages import Message, ToolCall
 from porry_agent.provider import (
@@ -86,6 +88,34 @@ def _normalized_arguments(arguments: object) -> str:
     if isinstance(arguments, dict):
         return json.dumps(arguments, ensure_ascii=False)
     return arguments if isinstance(arguments, str) else ""
+
+
+@dataclass
+class _ToolCallBuffer:
+    """按 index 归并一条工具调用的流式片段；约定 function.name 首次到达即完整。"""
+
+    id: str = ""
+    name: str = ""
+    arguments: str = ""
+
+    def merge(self, tc: ChoiceDeltaToolCall) -> ToolCallNamed | None:
+        if tc.id:
+            self.id = tc.id
+        function = tc.function
+        if function is None:
+            return None
+
+        named: ToolCallNamed | None = None
+        if function.name:
+            first_name = not self.name
+            self.name = function.name
+            if first_name:
+                named = ToolCallNamed(index=tc.index, name=function.name)
+
+        chunk_arguments = _normalized_arguments(function.arguments)
+        if chunk_arguments:
+            self.arguments += chunk_arguments
+        return named
 
 
 def _parse_reply(completion: ChatCompletion) -> Message:
@@ -201,7 +231,7 @@ class OpenAIProvider:
             raise ProviderError(f"模型服务错误：{exc}") from None
 
         content_parts: list[str] = []
-        calls: dict[int, dict[str, str]] = {}
+        calls: dict[int, _ToolCallBuffer] = {}
         finish_reason: str | None = None
         try:
             for chunk in stream:
@@ -222,21 +252,10 @@ class OpenAIProvider:
                     content_parts.append(delta.content)
                     on_text_delta(delta.content)
                 for tc in delta.tool_calls or []:
-                    slot = calls.setdefault(
-                        tc.index, {"id": "", "name": "", "arguments": ""}
-                    )
-                    if tc.id:
-                        slot["id"] = tc.id
-                    if tc.function is None:
-                        continue
-                    if tc.function.name:
-                        first_name = not slot["name"]
-                        slot["name"] = tc.function.name
-                        if first_name and on_progress is not None:
-                            on_progress(
-                                ToolCallNamed(index=tc.index, name=tc.function.name)
-                            )
-                    slot["arguments"] += _normalized_arguments(tc.function.arguments)
+                    buffer = calls.setdefault(tc.index, _ToolCallBuffer())
+                    named = buffer.merge(tc)
+                    if named is not None and on_progress is not None:
+                        on_progress(named)
         except APIConnectionError as exc:
             raise ProviderError(
                 f"流式回复中断：{exc.__cause__ or exc}。"
@@ -255,8 +274,8 @@ class OpenAIProvider:
             raise ProviderCancelled("".join(content_parts))
         _check_finish_reason(finish_reason)
         tool_calls = [
-            ToolCall(id=slot["id"], name=slot["name"], arguments=slot["arguments"])
-            for _, slot in sorted(calls.items())
+            ToolCall(id=buffer.id, name=buffer.name, arguments=buffer.arguments)
+            for _, buffer in sorted(calls.items())
         ]
         return Message(
             role="assistant", content="".join(content_parts), tool_calls=tool_calls
