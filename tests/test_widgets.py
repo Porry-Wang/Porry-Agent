@@ -1896,9 +1896,9 @@ async def test_composer_slash_suggestions_filter_and_hide_exact_command():
         await pilot.pause()
         menu = _plain(suggestions)
         assert suggestions.display is True
-        assert "› /clear  清空当前会话" in menu
+        assert "› /copy  复制上次助手回复" in menu
         assert "/retry  重试上一轮失败任务" in menu
-        assert "/copy  复制上次助手回复" in menu
+        assert "/clear  清空当前会话" in menu
 
         area.load_text("/c")
         await pilot.pause()
@@ -1936,12 +1936,12 @@ async def test_composer_slash_suggestions_navigate_and_complete_with_tab():
 
         await pilot.press("up")
         await pilot.pause()
-        assert "› /clear" in _plain(suggestions)
+        assert "› /copy" in _plain(suggestions)
 
         await pilot.press("tab")
         await pilot.pause()
-        assert area.text == "/clear"
-        assert area.cursor_location == (0, len("/clear"))
+        assert area.text == "/copy"
+        assert area.cursor_location == (0, len("/copy"))
         assert suggestions.display is False
         assert area.has_focus
 
