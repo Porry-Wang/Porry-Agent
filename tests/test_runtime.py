@@ -49,9 +49,9 @@ def test_build_runtime_assembles_tools_provider_and_system():
     runtime = build_runtime(load_settings(model="mock"))
 
     assert "read_file" in runtime.tools
-    assert "bash" in runtime.tools
-    assert "bash_output" in runtime.tools
-    assert "bash_stop" in runtime.tools
+    assert "Bash" in runtime.tools
+    assert "TaskOutput" in runtime.tools
+    assert "TaskStop" in runtime.tools
     assert "run_command" not in runtime.tools
     assert runtime.system
     assert "启动时工作区顶层快照" in runtime.system

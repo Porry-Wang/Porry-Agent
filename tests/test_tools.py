@@ -8,7 +8,13 @@ import pytest
 
 import porry_agent.patch as patch_module
 import porry_agent.tools as tools_module
-from porry_agent.bash import BASH_MAX_OUTPUT_DEFAULT, Bash
+from porry_agent.bash import (
+    BASH_MAX_OUTPUT_DEFAULT,
+    TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
+    TASK_OUTPUT_MAX_TIMEOUT_MS,
+    Bash,
+)
+from porry_agent.bash_semantics import interpret_command_result
 from porry_agent.messages import ToolCall
 from porry_agent.tools import (
     CANCELLED_TOOL_RESULT,
@@ -1492,44 +1498,128 @@ def test_search_tool_requires_query(workspace):
 
 def test_bash_tool_declares_execution_contract(workspace):
     tools = build_default_tools(workspace)
-    spec = tools["bash"]
+    spec = tools["Bash"]
 
     assert spec.read_only is False
     assert spec.parameters["required"] == ["command"]
     assert set(spec.parameters["properties"]) == {
         "command",
         "description",
-        "timeout_ms",
+        "timeout",
         "run_in_background",
     }
-    assert "bash_output" in spec.description
-    assert "bash_stop" in spec.description
+    assert "TaskOutput" in spec.description
+    assert "TaskStop" in spec.description
     assert "完整继承当前进程环境" in spec.description
     assert "不受工作区路径限制" in spec.description
-    assert tools["bash_output"].parameters["required"] == ["task_id"]
-    assert tools["bash_stop"].parameters["required"] == ["task_id"]
+    task_output = tools["TaskOutput"]
+    assert task_output.read_only is True
+    assert task_output.parameters["required"] == ["task_id"]
+    assert set(task_output.parameters["properties"]) == {
+        "task_id",
+        "block",
+        "timeout",
+    }
+    assert task_output.parameters["properties"]["block"]["default"] is True
+    assert (
+        task_output.parameters["properties"]["timeout"]["default"]
+        == TASK_OUTPUT_DEFAULT_TIMEOUT_MS
+    )
+    assert task_output.parameters["properties"]["timeout"]["minimum"] == 0
+    assert (
+        task_output.parameters["properties"]["timeout"]["maximum"]
+        == TASK_OUTPUT_MAX_TIMEOUT_MS
+    )
+    assert tools["TaskStop"].parameters["required"] == ["task_id"]
     assert "run_command" not in tools
     assert "write_stdin" not in tools
     assert "stop_command" not in tools
+    assert "bash" not in tools
+    assert "bash_output" not in tools
+    assert "bash_stop" not in tools
 
 
 def test_bash_executes_shell_command(bash_executor):
     out = call(
         bash_executor,
-        "bash",
+        "Bash",
         command="printf 'hello\\n' | tr a-z A-Z",
     )
 
-    assert "[bash] status=completed exit_code=0" in out
+    assert "[Bash] status=completed exit_code=0" in out
     assert "HELLO" in out
     assert "output_path=.porry_agent/bash/" in out
 
 
 def test_bash_returns_nonzero_exit_code(bash_executor):
-    out = call(bash_executor, "bash", command="exit 3")
+    out = call(bash_executor, "Bash", command="exit 3")
 
-    assert "[bash] status=completed exit_code=3" in out
-    assert "[工具错误" not in out
+    assert "[工具错误 bash_failed]" in out
+    assert "[Bash] status=completed exit_code=3" in out
+    assert "Command failed with exit code 3" in out
+
+
+@pytest.mark.parametrize(
+    ("command", "exit_code", "is_error", "message"),
+    [
+        ("true", 0, False, None),
+        ("false", 3, True, "Command failed with exit code 3"),
+        ("grep foo file", 0, False, None),
+        ("grep foo file", 1, False, "No matches found"),
+        ("grep foo file", 2, True, None),
+        ("rg pattern", 1, False, "No matches found"),
+        ("find . -name x", 1, False, "Some directories were inaccessible"),
+        ("diff a b", 1, False, "Files differ"),
+        ("test 1 = 2", 1, False, "Condition is false"),
+        ("[ 1 = 2 ]", 1, False, "Condition is false"),
+        ("echo hi | grep pattern", 1, False, "No matches found"),
+        ("echo hi\ngrep pattern", 1, False, "No matches found"),
+        ("(sleep 1); grep pattern", 1, False, "No matches found"),
+        ("echo 'a; grep b'", 1, True, "Command failed with exit code 1"),
+    ],
+)
+def test_interpret_command_result_maps_cc_semantics(
+    command, exit_code, is_error, message
+):
+    interpretation = interpret_command_result(command, exit_code)
+
+    assert interpretation.is_error is is_error
+    assert interpretation.message == message
+
+
+def test_bash_special_exit_code_one_is_not_error(bash_executor, workspace):
+    (workspace / "b.txt").write_text("different\n", encoding="utf-8")
+
+    grep_out = call(
+        bash_executor, "Bash", command="grep definitely-no-match a.txt"
+    )
+    tested = call(bash_executor, "Bash", command="test 1 = 2")
+    bracketed = call(bash_executor, "Bash", command="[ 1 = 2 ]")
+    diffed = call(bash_executor, "Bash", command="diff a.txt b.txt")
+
+    assert "[Bash] status=completed exit_code=1" in grep_out
+    assert "No matches found" in grep_out
+    assert "Condition is false" in tested
+    assert "Condition is false" in bracketed
+    assert "Files differ" in diffed
+    for out in (grep_out, tested, bracketed, diffed):
+        assert "[工具错误" not in out
+
+
+def test_bash_grep_fatal_exit_code_is_error(bash_executor):
+    out = call(bash_executor, "Bash", command="grep foo missing.txt")
+
+    assert "[工具错误 bash_failed]" in out
+    assert "[Bash] status=completed exit_code=2" in out
+
+
+def test_bash_uses_last_pipeline_command_for_exit_semantics(bash_executor):
+    succeeded = call(bash_executor, "Bash", command="false | true")
+    failed = call(bash_executor, "Bash", command="true | false")
+
+    assert "[工具错误" not in succeeded
+    assert "[工具错误 bash_failed]" in failed
+    assert "Command failed with exit code 1" in failed
 
 
 def test_bash_inherits_host_environment(bash_executor, monkeypatch):
@@ -1537,7 +1627,7 @@ def test_bash_inherits_host_environment(bash_executor, monkeypatch):
 
     out = call(
         bash_executor,
-        "bash",
+        "Bash",
         command="printf '%s' \"$PORRY_TOOL_ENV_TEST\"",
     )
 
@@ -1554,7 +1644,7 @@ def test_bash_requires_approval(workspace):
 
     executor = make_executor(build_default_tools(workspace, approve_command=deny))
 
-    out = call(executor, "bash", command="echo must-not-run")
+    out = call(executor, "Bash", command="echo must-not-run")
 
     assert "[工具错误 permission_denied]" in out
     assert len(requests) == 1
@@ -1566,7 +1656,7 @@ def test_bash_requires_approval(workspace):
 def test_bash_without_approval_callback_is_denied(workspace):
     executor = make_executor(build_default_tools(workspace))
 
-    out = call(executor, "bash", command="echo must-not-run")
+    out = call(executor, "Bash", command="echo must-not-run")
 
     assert "[工具错误 permission_denied]" in out
     assert not (workspace / ".porry_agent").exists()
@@ -1580,7 +1670,7 @@ def test_bash_rejects_invalid_command_before_approval(workspace):
         )
     )
 
-    out = call(executor, "bash", command="   ")
+    out = call(executor, "Bash", command="   ")
 
     assert "[工具错误 invalid_args]" in out
     assert requests == []
@@ -1623,7 +1713,7 @@ def test_bash_cancellation_returns_stopped(workspace):
 
     out = call(
         executor,
-        "bash",
+        "Bash",
         command=(
             "printf 'started\\n'; "
             f"touch {shlex.quote(str(marker))}; "
@@ -1631,80 +1721,151 @@ def test_bash_cancellation_returns_stopped(workspace):
         ),
     )
 
-    assert "[bash] status=stopped" in out
+    assert "[Bash] status=stopped" in out
     assert "started" in out
     assert "[工具错误" not in out
 
 
 def test_bash_background_task_can_be_polled_and_stopped(bash_executor):
+    command = "printf 'bg-ready\\n'; sleep 30"
     started = call(
         bash_executor,
-        "bash",
-        command="printf 'bg-ready\\n'; sleep 30",
+        "Bash",
+        command=command,
         run_in_background=True,
     )
     task_id = _extract_task_id(started)
 
-    assert "[bash] status=backgrounded" in started
+    assert "[Bash] status=backgrounded" in started
 
     polled = ""
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
-        polled = call(bash_executor, "bash_output", task_id=task_id, wait_ms=50)
+        polled = call(
+            bash_executor, "TaskOutput", task_id=task_id, block=False
+        )
         if "bg-ready" in polled:
             break
-    assert "[bash_output] status=running" in polled
+        time.sleep(0.05)
+    assert "<retrieval_status>not_ready</retrieval_status>" in polled
+    assert f"<task_id>{task_id}</task_id>" in polled
+    assert "<task_type>local_bash</task_type>" in polled
+    assert "<status>running</status>" in polled
     assert "bg-ready" in polled
 
-    stopped = call(bash_executor, "bash_stop", task_id=task_id)
-    repeated = call(bash_executor, "bash_stop", task_id=task_id)
+    stopped = call(bash_executor, "TaskStop", task_id=task_id)
+    repeated = call(bash_executor, "TaskStop", task_id=task_id)
 
-    assert "[bash_stop] status=stopped" in stopped
+    payload = json.loads(stopped)
+    assert payload == {
+        "message": f"Successfully stopped task: {task_id} ({command})",
+        "task_id": task_id,
+        "task_type": "local_bash",
+        "command": command,
+    }
     assert "[工具错误 not_running]" in repeated
-    assert f"task_id={task_id}" in stopped
 
 
 def test_bash_background_task_completion_is_reported(bash_executor):
     started = call(
         bash_executor,
-        "bash",
+        "Bash",
         command="printf 'done\\n'",
         run_in_background=True,
     )
     task_id = _extract_task_id(started)
 
-    completed = call(bash_executor, "bash_output", task_id=task_id, wait_ms=3000)
+    completed = call(
+        bash_executor, "TaskOutput", task_id=task_id, block=True, timeout=3000
+    )
 
-    assert "[bash_output] status=completed exit_code=0" in completed
-    assert "done" in completed
+    assert "<retrieval_status>success</retrieval_status>" in completed
+    assert f"<task_id>{task_id}</task_id>" in completed
+    assert "<task_type>local_bash</task_type>" in completed
+    assert "<status>completed</status>" in completed
+    assert "<exit_code>0</exit_code>" in completed
+    assert "<output>\ndone\n</output>" in completed
+
+
+def test_bash_background_failed_task_is_normal_task_output(bash_executor):
+    started = call(
+        bash_executor,
+        "Bash",
+        command="exit 7",
+        run_in_background=True,
+    )
+    task_id = _extract_task_id(started)
+
+    completed = call(
+        bash_executor, "TaskOutput", task_id=task_id, block=True, timeout=3000
+    )
+
+    assert "[工具错误" not in completed
+    assert "<retrieval_status>success</retrieval_status>" in completed
+    assert "<status>failed</status>" in completed
+    assert "<exit_code>7</exit_code>" in completed
+
+
+def test_bash_task_output_block_timeout_reports_timeout(bash_executor):
+    started = call(
+        bash_executor,
+        "Bash",
+        command="sleep 30",
+        run_in_background=True,
+    )
+    task_id = _extract_task_id(started)
+
+    retrieved = call(
+        bash_executor, "TaskOutput", task_id=task_id, block=True, timeout=50
+    )
+    call(bash_executor, "TaskStop", task_id=task_id)
+
+    assert "[工具错误" not in retrieved
+    assert "<retrieval_status>timeout</retrieval_status>" in retrieved
+    assert "<status>running</status>" in retrieved
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {},
+        {"task_id": "missing", "block": "yes"},
+        {"task_id": "missing", "timeout": -1},
+        {"task_id": "missing", "timeout": TASK_OUTPUT_MAX_TIMEOUT_MS + 1},
+    ],
+)
+def test_task_output_rejects_invalid_options(bash_executor, args):
+    out = call(bash_executor, "TaskOutput", **args)
+
+    assert "[工具错误 invalid_args]" in out
 
 
 def test_bash_foreground_timeout_moves_to_background(bash_executor):
     out = call(
         bash_executor,
-        "bash",
+        "Bash",
         command="printf 'before\\n'; sleep 30",
-        timeout_ms=100,
+        timeout=100,
     )
 
-    assert "[bash] status=backgrounded" in out
+    assert "[Bash] status=backgrounded" in out
     task_id = _extract_task_id(out)
     assert "before" in out
 
-    stopped = call(bash_executor, "bash_stop", task_id=task_id)
-    assert "[bash_stop] status=stopped" in stopped
+    stopped = call(bash_executor, "TaskStop", task_id=task_id)
+    assert json.loads(stopped)["task_id"] == task_id
 
 
 def test_bash_background_tools_reject_unknown_task(bash_executor):
-    polled = call(bash_executor, "bash_output", task_id="missing")
-    stopped = call(bash_executor, "bash_stop", task_id="missing")
+    polled = call(bash_executor, "TaskOutput", task_id="missing")
+    stopped = call(bash_executor, "TaskStop", task_id="missing")
 
     assert "[工具错误 not_found]" in polled
     assert "[工具错误 not_found]" in stopped
 
 
 def test_bash_maps_invalid_timeout(bash_executor):
-    out = call(bash_executor, "bash", command="echo hi", timeout_ms=0)
+    out = call(bash_executor, "Bash", command="echo hi", timeout=0)
 
     assert "[工具错误 invalid_args]" in out
 
@@ -1712,7 +1873,7 @@ def test_bash_maps_invalid_timeout(bash_executor):
 def test_bash_writes_large_output_to_artifact(bash_executor, workspace):
     out = call(
         bash_executor,
-        "bash",
+        "Bash",
         command="yes x | head -n 20000",
     )
 
@@ -1723,7 +1884,7 @@ def test_bash_writes_large_output_to_artifact(bash_executor, workspace):
     assert artifact.stat().st_size > BASH_MAX_OUTPUT_DEFAULT
     assert len(out) < BASH_MAX_OUTPUT_DEFAULT + 2_000
     assert "preview=head" in out
-    description = build_default_tools(workspace)["bash"].description
+    description = build_default_tools(workspace)["Bash"].description
     assert "头部预览" in description
     assert "完整输出可用 read_file 分页读取" in description
 
@@ -1787,9 +1948,9 @@ def test_tool_registration_order_prefers_search_over_listing(workspace):
         "edit_file",
         "write_file",
         "apply_patch",
-        "bash",
-        "bash_output",
-        "bash_stop",
+        "Bash",
+        "TaskOutput",
+        "TaskStop",
     ]
 
 

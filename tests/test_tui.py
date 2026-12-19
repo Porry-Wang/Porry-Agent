@@ -269,7 +269,7 @@ def test_command_executor_reports_output_artifact(tmp_path):
         seen: list[ToolResult] = []
         call = ToolCall(
             id="c1",
-            name="bash",
+            name="Bash",
             arguments=json.dumps({"command": "printf 'x%.0s' {1..100000}"}),
         )
 
@@ -1862,7 +1862,7 @@ async def test_escape_cancels_running_command(make_app, tmp_path):
                 tool_calls=[
                     ToolCall(
                         id="c1",
-                        name="bash",
+                        name="Bash",
                         arguments=json.dumps(
                             {
                                 "command": (

@@ -19,10 +19,16 @@ from porry_agent.bash import (
     DEFAULT_TIMEOUT_MS,
     MAX_TIMEOUT_MS,
     TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
+    TASK_OUTPUT_MAX_TIMEOUT_MS,
     Bash,
     BashError,
+    BashOutput,
     BashRequest,
     BashResult,
+)
+from porry_agent.bash_semantics import (
+    CommandInterpretation,
+    interpret_command_result,
 )
 from porry_agent.cancellation import StopSignal
 from porry_agent.command_runner import CommandApproval, CommandRequest
@@ -548,6 +554,7 @@ def build_default_tools(
     root = workspace_root.resolve()
     read_ledger = ReadLedger()
     bash_runtime = bash or Bash(root, should_stop=should_stop)
+    task_commands: dict[str, str] = {}
 
     def require_write_approval(request: WriteApprovalRequest) -> None:
         if approve_write is not None and not approve_write(request):
@@ -1082,17 +1089,47 @@ def build_default_tools(
         return ToolResult(ok=True, content="\n".join(lines))
 
     def render_bash_tool_result(
-        result: BashResult, *, tool_name: str = "bash"
+        result: BashResult, *, command: str
     ) -> ToolResult:
-        content = render_bash_result(result, root, tool_name=tool_name)
-        ok = result.status != "failed"
+        interpretation = None
+        if result.exit_code is not None and result.status != "stopped":
+            interpretation = interpret_command_result(
+                command, result.exit_code
+            )
+        content = render_bash_result(
+            result,
+            root,
+            tool_name="Bash",
+            interpretation=interpretation,
+        )
+        is_error = (
+            interpretation.is_error
+            if interpretation is not None
+            else result.status == "failed"
+        )
         return ToolResult(
-            ok=ok,
+            ok=not is_error,
             content=content,
-            error_type=None if ok else "bash_failed",
+            error_type="bash_failed" if is_error else None,
             truncated=result.output_bytes > len(result.preview.encode("utf-8")),
             output_path=str(result.output_path),
         )
+
+    def render_task_output(retrieved: BashOutput) -> str:
+        result = retrieved.result
+        parts = [
+            f"<retrieval_status>{retrieved.retrieval_status}</retrieval_status>",
+            f"<task_id>{result.task_id}</task_id>",
+            "<task_type>local_bash</task_type>",
+            f"<status>{result.status}</status>",
+        ]
+        if result.exit_code is not None:
+            parts.append(f"<exit_code>{result.exit_code}</exit_code>")
+        if result.preview.strip():
+            parts.append(f"<output>\n{result.preview.rstrip()}\n</output>")
+        if result.message:
+            parts.append(f"<error>{result.message}</error>")
+        return "\n\n".join(parts)
 
     def bash_tool(args: dict) -> ToolResult:
         """执行一条获批准的 shell 命令，并返回内联预览与完整输出路径。"""
@@ -1113,42 +1150,59 @@ def build_default_tools(
         request = BashRequest(
             command=raw_command,
             description=args.get("description", ""),
-            timeout_ms=args.get("timeout_ms", DEFAULT_TIMEOUT_MS),
+            timeout_ms=args.get("timeout", DEFAULT_TIMEOUT_MS),
             run_in_background=args.get("run_in_background", False),
         )
         try:
             result = bash_runtime.run(request)
         except BashError as exc:
             raise ToolError(exc.error_type, str(exc)) from exc
-        return render_bash_tool_result(result)
+        if result.task_id is not None:
+            task_commands[result.task_id] = raw_command
+        return render_bash_tool_result(result, command=raw_command)
 
-    def bash_output(args: dict) -> ToolResult:
-        """查询后台 Bash 任务的状态与输出，可短暂等待任务结束。"""
-        raw_wait = args.get("wait_ms", 0)
-        should_block = not (
-            not isinstance(raw_wait, bool)
-            and isinstance(raw_wait, (int, float))
-            and raw_wait == 0
-        )
+    def task_output(args: dict) -> ToolResult:
+        """查询后台任务状态与输出，按 block/timeout 语义等待完成。"""
         try:
             retrieved = bash_runtime.output(
                 args.get("task_id"),
-                block=should_block,
-                timeout_ms=raw_wait,
+                block=args.get("block", True),
+                timeout_ms=args.get(
+                    "timeout", TASK_OUTPUT_DEFAULT_TIMEOUT_MS
+                ),
             )
         except BashError as exc:
             raise ToolError(exc.error_type, str(exc)) from exc
-        return render_bash_tool_result(
-            retrieved.result, tool_name="bash_output"
+        result = retrieved.result
+        return ToolResult(
+            ok=True,
+            content=render_task_output(retrieved),
+            truncated=result.output_bytes > len(result.preview.encode("utf-8")),
+            output_path=str(result.output_path),
         )
 
-    def bash_stop(args: dict) -> ToolResult:
-        """停止一个仍在运行的后台 Bash 任务。"""
+    def task_stop(args: dict) -> ToolResult:
+        """停止一个仍在运行的后台任务并返回 JSON 回执。"""
         try:
             result = bash_runtime.stop(args.get("task_id"))
         except BashError as exc:
             raise ToolError(exc.error_type, str(exc)) from exc
-        return render_bash_tool_result(result, tool_name="bash_stop")
+        task_id = result.task_id or ""
+        command = task_commands.get(task_id)
+        message = f"Successfully stopped task: {task_id}"
+        payload: dict[str, str] = {
+            "message": message,
+            "task_id": task_id,
+            "task_type": "local_bash",
+        }
+        if command is not None:
+            message = f"Successfully stopped task: {task_id} ({command})"
+            payload["message"] = message
+            payload["command"] = command
+        return ToolResult(
+            ok=True,
+            content=json.dumps(payload, ensure_ascii=False),
+        )
 
     return {
         "find_files": ToolSpec(
@@ -1359,8 +1413,8 @@ def build_default_tools(
             },
             handler=apply_patch,
         ),
-        "bash": ToolSpec(
-            name="bash",
+        "Bash": ToolSpec(
+            name="Bash",
             description=(
                 "使用 bash 执行 shell 命令字符串；支持管道、重定向、变量展开、"
                 "&&、命令替换等 shell 语法；完整继承当前进程环境并加载用户登录 "
@@ -1370,8 +1424,9 @@ def build_default_tools(
                 "output_path，完整输出可用 read_file 分页读取；"
                 f"默认超时 {DEFAULT_TIMEOUT_MS} 毫秒，最大 {MAX_TIMEOUT_MS} 毫秒；"
                 "前台超时除 sleep 命令外自动转后台并返回 task_id；run_in_background=true 时"
-                "立即返回 task_id，用 bash_output 查询状态和输出、"
-                "用 bash_stop 停止；非零退出码是正常执行结果"
+                "立即返回 task_id，用 TaskOutput 查询状态和输出、"
+                "用 TaskStop 停止；默认非零退出码返回工具错误，"
+                "grep/rg/find/diff/test/[ 的退出码 1 按无匹配/差异/条件为假处理"
             ),
             parameters={
                 "type": "object",
@@ -1385,9 +1440,12 @@ def build_default_tools(
                         "description": "命令目的说明，用于审批与展示",
                         "default": "",
                     },
-                    "timeout_ms": {
+                    "timeout": {
                         "type": "number",
-                        "description": "前台等待毫秒数，超时后自动转入后台",
+                        "description": (
+                            f"可选超时毫秒数，默认 {DEFAULT_TIMEOUT_MS}，"
+                            f"最大 {MAX_TIMEOUT_MS}"
+                        ),
                         "default": DEFAULT_TIMEOUT_MS,
                         "exclusiveMinimum": 0,
                         "maximum": MAX_TIMEOUT_MS,
@@ -1402,51 +1460,64 @@ def build_default_tools(
             },
             handler=bash_tool,
         ),
-        "bash_output": ToolSpec(
-            name="bash_output",
+        "TaskOutput": ToolSpec(
+            name="TaskOutput",
             description=(
-                "查询 bash 后台任务状态并返回头部预览与 output_path；"
-                "wait_ms 控制等待任务结束的最长毫秒数，默认 0 立即返回"
+                "查询后台任务的状态与输出；优先使用 read_file 读取输出文件；"
+                "block=true（默认）等待任务完成，timeout 控制最长等待毫秒数"
+                f"（默认 {TASK_OUTPUT_DEFAULT_TIMEOUT_MS}，"
+                f"最大 {TASK_OUTPUT_MAX_TIMEOUT_MS}）；"
+                "block=false 立即返回当前状态"
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "task_id": {
                         "type": "string",
-                        "description": "bash 后台模式或超时转后台返回的任务 ID",
+                        "description": "后台任务 ID",
                     },
-                    "wait_ms": {
+                    "block": {
+                        "type": "boolean",
+                        "description": "是否等待任务完成，默认 true",
+                        "default": True,
+                    },
+                    "timeout": {
                         "type": "number",
-                        "description": "等待任务结束的最长毫秒数，默认 0",
-                        "default": 0,
+                        "description": "最长等待毫秒数，默认 30000，最大 600000",
+                        "default": TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
                         "minimum": 0,
-                        "maximum": TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
+                        "maximum": TASK_OUTPUT_MAX_TIMEOUT_MS,
                     },
                 },
                 "required": ["task_id"],
             },
-            handler=bash_output,
+            handler=task_output,
+            read_only=True,
         ),
-        "bash_stop": ToolSpec(
-            name="bash_stop",
-            description="停止一个仍在运行的后台 Bash 任务；任务不在运行时会报错",
+        "TaskStop": ToolSpec(
+            name="TaskStop",
+            description="停止一个仍在运行的后台任务；任务不在运行时会报错",
             parameters={
                 "type": "object",
                 "properties": {
                     "task_id": {
                         "type": "string",
-                        "description": "bash 后台模式或超时转后台返回的任务 ID",
+                        "description": "要停止的后台任务 ID",
                     }
                 },
                 "required": ["task_id"],
             },
-            handler=bash_stop,
+            handler=task_stop,
         ),
     }
 
 
 def render_bash_result(
-    result: BashResult, root: Path, *, tool_name: str = "bash"
+    result: BashResult,
+    root: Path,
+    *,
+    tool_name: str = "Bash",
+    interpretation: CommandInterpretation | None = None,
 ) -> str:
     """把 Bash 回执渲染为稳定的工具观察文本。"""
     exit_code = "none" if result.exit_code is None else str(result.exit_code)
@@ -1464,6 +1535,8 @@ def render_bash_result(
         header += f" task_id={result.task_id}"
     if result.message is not None:
         header += "\n" + result.message
+    if interpretation is not None and interpretation.message is not None:
+        header += "\n" + interpretation.message
     if not result.preview:
         return header
     return header + "\n" + result.preview.rstrip("\n")
