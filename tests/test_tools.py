@@ -1907,6 +1907,41 @@ def test_system_prompt_defines_capability_contract(workspace):
     assert "持久记忆" not in prompt
 
 
+def test_bash_prompt_maps_project_tools_and_limits(workspace):
+    prompt = render_system_prompt(build_default_tools(workspace))
+
+    for tool_name in (
+        "find_files",
+        "search_content",
+        "read_file",
+        "edit_file",
+        "write_file",
+        "Bash",
+        "TaskOutput",
+        "TaskStop",
+    ):
+        assert tool_name in prompt
+
+    for cc_tool_name in ("Glob", "Grep", "Read", "Edit", "Write", "Monitor", "Todo"):
+        assert cc_tool_name not in prompt
+
+    assert "工作目录在命令间持久化" in prompt
+    assert "shell 状态" in prompt
+    assert "用户 profile" in prompt
+    assert "&&" in prompt
+    assert "run_in_background=true" in prompt
+    assert "output_path" in prompt
+    assert "沙箱" not in prompt
+    assert "自动通知" not in prompt
+
+
+def test_bash_prompt_only_added_when_bash_tool_registered(workspace):
+    tools = build_default_tools(workspace)
+    prompt = render_system_prompt({"read_file": tools["read_file"]})
+
+    assert "工作目录在命令间持久化" not in prompt
+
+
 def test_workspace_overview_lists_top_level_and_skips_excluded(workspace):
     (workspace / "src").mkdir()
     (workspace / ".git").mkdir()

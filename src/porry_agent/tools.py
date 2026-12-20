@@ -26,6 +26,7 @@ from porry_agent.bash import (
     BashRequest,
     BashResult,
 )
+from porry_agent.bash_prompt import BASH_PROMPT
 from porry_agent.bash_semantics import (
     CommandInterpretation,
     interpret_command_result,
@@ -1656,6 +1657,8 @@ def render_system_prompt(
                 "启动时工作区顶层快照（可能已过时，内容与变化以工具返回为准）："
                 f"{overview}"
             )
+    if "Bash" in tools:
+        lines.append(BASH_PROMPT)
     lines.extend(
         [
             "定位文件或代码时优先按文件名、内容搜索，不要逐层列举目录；"
