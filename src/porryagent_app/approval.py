@@ -43,7 +43,7 @@ class ApprovalBridge:
         self._event = threading.Event()
         self._ticket: ApprovalTicket | None = None
         self._decision: bool | None = None
-        self._confirmed = False
+        self._mount_confirmed = False
         self._closed = False
 
     @staticmethod
@@ -80,7 +80,7 @@ class ApprovalBridge:
             )
             self._ticket = ticket
             self._decision = None
-            self._confirmed = False
+            self._mount_confirmed = False
             self._event.clear()
         try:
             if self._on_request is not None:
@@ -101,7 +101,7 @@ class ApprovalBridge:
                 ):
                     self._ticket = None
                     self._decision = None
-                    self._confirmed = False
+                    self._mount_confirmed = False
                     self._event.clear()
 
     def confirm(self, request_id: str) -> bool:
@@ -119,13 +119,13 @@ class ApprovalBridge:
                 self._decision = False
                 self._event.set()
                 return False
-            self._confirmed = True
+            self._mount_confirmed = True
             return True
 
     def resolve(self, approved: bool, *, request_id: str | None = None) -> bool:
         """提交决定并唤醒工作线程；没有待审批请求或已有决定时返回 False。
 
-        指定 request_id 时拒绝错号与过期决定；允许决定还必须先经过界面确认。
+        指定 request_id 时拒绝错号与过期决定；允许决定还必须先确认窗口已挂载。
         """
         with self._lock:
             ticket = self._ticket
@@ -138,7 +138,7 @@ class ApprovalBridge:
                     self._decision = False
                     self._event.set()
                     return False
-                if approved and not self._confirmed:
+                if approved and not self._mount_confirmed:
                     return False
             self._decision = approved
             self._event.set()
