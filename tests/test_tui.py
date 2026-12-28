@@ -35,8 +35,6 @@ from porryagent_app.tui import (
     CLEAR_BUSY_NOTICE,
     CLEAR_NOTICE,
     COPY_EMPTY_NOTICE,
-    COPY_MODE_OFF_NOTICE,
-    COPY_MODE_ON_NOTICE,
     EXIT_NOTICE,
     FAILED_TURN_NOTICE,
     RETRY_BUSY_NOTICE,
@@ -1919,7 +1917,6 @@ async def test_copy_shortcuts_copy_composer_selection_while_idle(
         assert copied == ["复制内容"]
         assert app.clipboard == "复制内容"
         assert app.state == "idle"
-        assert app.native_copy_mode is False
 
 
 @pytest.mark.asyncio
@@ -1951,49 +1948,6 @@ async def test_ctrl_c_does_not_cancel_running_turn(make_app, monkeypatch):
 
         gate.set()
         await _wait_until(pilot, lambda: app.state == "idle")
-
-
-@pytest.mark.asyncio
-async def test_ctrl_c_without_selection_toggles_native_copy_mode(make_app, monkeypatch):
-    mouse_calls: list[bool] = []
-    notifications: list[str] = []
-    app, _ = make_app(_ScriptedProvider([]))
-    async with app.run_test() as pilot:
-        monkeypatch.setattr(
-            app._driver,
-            "_disable_mouse_support",
-            lambda: mouse_calls.append(False),
-            raising=False,
-        )
-        monkeypatch.setattr(
-            app._driver,
-            "_enable_mouse_support",
-            lambda: mouse_calls.append(True),
-            raising=False,
-        )
-        monkeypatch.setattr(
-            app, "notify", lambda message, **kwargs: notifications.append(message)
-        )
-        composer = app.query_one("#composer-input", TextArea)
-        composer.focus()
-        composer.load_text("无选区")
-        composer.move_cursor((0, 0))
-        await pilot.pause()
-
-        await pilot.press("ctrl+c")
-        await pilot.pause()
-
-        assert app.native_copy_mode is True
-        assert mouse_calls == [False]
-        assert notifications[-1] == COPY_MODE_ON_NOTICE
-
-        await pilot.press("ctrl+c")
-        await pilot.pause()
-
-        assert app.native_copy_mode is False
-        assert mouse_calls == [False, True]
-        assert notifications[-1] == COPY_MODE_OFF_NOTICE
-        assert app.state == "idle"
 
 
 @pytest.mark.asyncio
@@ -2118,6 +2072,8 @@ async def test_copy_feedback_when_local_clipboard_unavailable(make_app, monkeypa
         assert "已复制" not in message
         assert "OSC 52" not in message
         assert "复制按钮" not in message
+        assert "复制模式" not in message
+        assert "Ctrl+C" not in message
         assert kwargs.get("severity") == "warning"
 
 
@@ -2581,7 +2537,10 @@ async def test_enter_completes_slash_command_before_executing(make_app):
 
 
 @pytest.mark.asyncio
-async def test_super_c_without_selection_warns_without_copying(make_app, monkeypatch):
+@pytest.mark.parametrize("key", ["ctrl+c", "super+c"])
+async def test_copy_shortcut_without_selection_warns_without_copying(
+    make_app, monkeypatch, key
+):
     copied: list[str] = []
     notifications: list[tuple[str, dict]] = []
     monkeypatch.setattr(
@@ -2601,7 +2560,7 @@ async def test_super_c_without_selection_warns_without_copying(make_app, monkeyp
         composer.move_cursor((0, 0))
         await pilot.pause()
 
-        await pilot.press("super+c")
+        await pilot.press(key)
         await pilot.pause()
 
         assert copied == []

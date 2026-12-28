@@ -64,10 +64,6 @@ UNKNOWN_COMMAND_NOTICE = (
     "未知命令，可用：" + "、".join(name for name, _ in SLASH_COMMANDS) + "。"
 )
 STREAM_BUFFER_INTERVAL = 0.05
-COPY_MODE_ON_NOTICE = (
-    "已进入复制模式：可拖选文本并复制；再按 Ctrl+C 恢复滚轮与折叠点击。"
-)
-COPY_MODE_OFF_NOTICE = "已退出复制模式，恢复滚轮与折叠点击。"
 
 logger = logging.getLogger(__name__)
 
@@ -238,7 +234,7 @@ class PorryTui(App[None]):
     BINDINGS = [
         Binding("escape", "cancel_turn", "取消本轮", priority=True),
         Binding("ctrl+q", "request_exit", "退出", priority=True),
-        Binding("ctrl+c", "toggle_copy_mode", "复制模式", show=False, priority=True),
+        Binding("ctrl+c", "copy_selection", "复制", show=False, priority=True),
         Binding("super+c", "copy_selection", "复制", show=False, priority=True),
         Binding(
             "pageup", "scroll_transcript_up", "对话上翻", show=False, priority=True
@@ -271,15 +267,10 @@ class PorryTui(App[None]):
         self._turn_active = False
         self._exit_started = False
         self._resources_closed = False
-        self._native_copy_mode = False
 
     @property
     def state(self) -> TuiState:
         return self._state
-
-    @property
-    def native_copy_mode(self) -> bool:
-        return self._native_copy_mode
 
     @property
     def stop_signal(self) -> Callable[[], bool]:
@@ -404,32 +395,6 @@ class PorryTui(App[None]):
             return
         self.notify("请先选中要复制的文本。", severity="warning")
 
-    def action_toggle_copy_mode(self) -> None:
-        if self._native_copy_mode:
-            self._set_native_copy_mode(False)
-            return
-
-        focused = self.focused
-        if isinstance(focused, TextArea) and focused.selected_text:
-            self.copy_text(focused.selected_text)
-            return
-        selection = self.screen.get_selected_text()
-        if selection:
-            self.copy_text(selection)
-            return
-        self._set_native_copy_mode(True)
-
-    def _set_native_copy_mode(self, enabled: bool) -> None:
-        self._native_copy_mode = enabled
-        toggle = getattr(
-            self._driver,
-            "_disable_mouse_support" if enabled else "_enable_mouse_support",
-            None,
-        )
-        if callable(toggle):
-            toggle()
-        self.notify(COPY_MODE_ON_NOTICE if enabled else COPY_MODE_OFF_NOTICE)
-
     def action_scroll_transcript_up(self) -> None:
         self._scroll_transcript_page(up=True)
 
@@ -466,8 +431,7 @@ class PorryTui(App[None]):
             self.notify(f"已复制{target}到系统剪贴板。")
         else:
             self.notify(
-                f"系统剪贴板不可用，已把{target}交给终端；"
-                "按 Ctrl+C 进入复制模式后用终端选区复制。",
+                f"系统剪贴板不可用，已把{target}交给终端剪贴板。",
                 severity="warning",
             )
 
@@ -831,7 +795,7 @@ def run_tui(settings: Settings) -> int:
         )
     )
     try:
-        # 默认捕获鼠标，避免滚轮回滚到主屏历史；需要原生选区时按 Ctrl+C 切换复制模式。
+        # 默认捕获鼠标，避免滚轮回滚到主屏历史。
         app.run(mouse=True)
     finally:
         app.close_resources()
