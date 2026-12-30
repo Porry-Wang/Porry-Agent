@@ -26,7 +26,6 @@ from porry_agent.bash import (
     BashRequest,
     BashResult,
 )
-from porry_agent.bash_prompt import BASH_PROMPT
 from porry_agent.bash_semantics import (
     CommandInterpretation,
     interpret_command_result,
@@ -1419,14 +1418,18 @@ def build_default_tools(
             description=(
                 "使用 bash 执行 shell 命令字符串；支持管道、重定向、变量展开、"
                 "&&、命令替换等 shell 语法；完整继承当前进程环境并加载用户登录 "
-                "shell profile；命令可能修改文件、启动子进程和访问网络，"
+                "shell profile；工作目录在命令间持久化，shell 状态（变量、函数、别名）"
+                "不跨调用保留；命令可能修改文件、启动子进程和访问网络，"
                 "不受工作区路径限制；执行前按当前权限策略审批；"
+                "路径含空格时用引号；创建文件前先用 ls 确认父目录存在；"
+                "有依赖的命令用 && 串联，独立命令并行发起多个调用，不要用换行拼成一次调用；"
                 "stdout 与 stderr 合并写入工作区输出文件；返回头部预览和 "
                 "output_path，完整输出可用 read_file 分页读取；"
                 f"默认超时 {DEFAULT_TIMEOUT_MS} 毫秒，最大 {MAX_TIMEOUT_MS} 毫秒；"
                 "前台超时除 sleep 命令外自动转后台并返回 task_id；run_in_background=true 时"
                 "立即返回 task_id，用 TaskOutput 查询状态和输出、"
-                "用 TaskStop 停止；默认非零退出码返回工具错误，"
+                "用 TaskStop 停止；后台任务完成不会推送提醒，需主动查询；"
+                "默认非零退出码返回工具错误，"
                 "grep/rg/find/diff/test/[ 的退出码 1 按无匹配/差异/条件为假处理"
             ),
             parameters={
@@ -1642,6 +1645,31 @@ def render_workspace_overview(root: Path) -> str:
     return shown
 
 
+_FILE_TOOL_ORDER = (
+    "find_files",
+    "search_content",
+    "read_file",
+    "edit_file",
+    "write_file",
+)
+
+
+def _render_tool_routing(tools: dict[str, ToolSpec]) -> list[str]:
+    """按已注册工具生成跨工具选择策略，不硬编码单个工具的使用说明。"""
+    lines = [
+        "相互独立的工具调用应并行发起；存在依赖的调用必须串行，等待前一步结果。",
+    ]
+    dedicated = [name for name in _FILE_TOOL_ORDER if name in tools]
+    if dedicated:
+        lines.insert(
+            0,
+            "文件操作优先用专用工具（"
+            + "、".join(dedicated)
+            + "），避免用 cat、head、tail、sed、awk、echo 等 shell 等价命令替代。",
+        )
+    return lines
+
+
 def render_system_prompt(
     tools: dict[str, ToolSpec], *, workspace_root: Path | None = None
 ) -> str:
@@ -1657,8 +1685,7 @@ def render_system_prompt(
                 "启动时工作区顶层快照（可能已过时，内容与变化以工具返回为准）："
                 f"{overview}"
             )
-    if "Bash" in tools:
-        lines.append(BASH_PROMPT)
+    lines.extend(_render_tool_routing(tools))
     lines.extend(
         [
             "定位文件或代码时优先按文件名、内容搜索，不要逐层列举目录；"

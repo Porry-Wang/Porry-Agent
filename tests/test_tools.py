@@ -1907,7 +1907,23 @@ def test_system_prompt_defines_capability_contract(workspace):
     assert "持久记忆" not in prompt
 
 
-def test_bash_prompt_maps_project_tools_and_limits(workspace):
+def test_bash_description_covers_runtime_semantics(workspace):
+    description = build_default_tools(workspace)["Bash"].description
+
+    assert "工作目录在命令间持久化" in description
+    assert "shell 状态" in description
+    assert "shell profile" in description
+    assert "&&" in description
+    assert "run_in_background=true" in description
+    assert "output_path" in description
+    assert "路径含空格时用引号" in description
+    assert "创建文件前先用 ls 确认父目录存在" in description
+    assert "后台任务完成不会推送提醒，需主动查询" in description
+    assert "沙箱" not in description
+    assert "自动通知" not in description
+
+
+def test_system_prompt_routes_to_dedicated_tools(workspace):
     prompt = render_system_prompt(build_default_tools(workspace))
 
     for tool_name in (
@@ -1916,30 +1932,32 @@ def test_bash_prompt_maps_project_tools_and_limits(workspace):
         "read_file",
         "edit_file",
         "write_file",
-        "Bash",
-        "TaskOutput",
-        "TaskStop",
     ):
         assert tool_name in prompt
+
+    assert "避免用 cat、head、tail、sed、awk、echo 等 shell 等价命令替代" in prompt
+    assert "相互独立的工具调用应并行发起" in prompt
+    assert "存在依赖的调用必须串行" in prompt
 
     for cc_tool_name in ("Glob", "Grep", "Read", "Edit", "Write", "Monitor", "Todo"):
         assert cc_tool_name not in prompt
 
-    assert "工作目录在命令间持久化" in prompt
-    assert "shell 状态" in prompt
-    assert "用户 profile" in prompt
-    assert "&&" in prompt
-    assert "run_in_background=true" in prompt
-    assert "output_path" in prompt
-    assert "沙箱" not in prompt
-    assert "自动通知" not in prompt
-
-
-def test_bash_prompt_only_added_when_bash_tool_registered(workspace):
-    tools = build_default_tools(workspace)
-    prompt = render_system_prompt({"read_file": tools["read_file"]})
-
     assert "工作目录在命令间持久化" not in prompt
+    assert "沙箱" not in prompt
+
+
+def test_system_prompt_routing_is_data_driven(workspace):
+    tools = build_default_tools(workspace)
+
+    only_read = render_system_prompt({"read_file": tools["read_file"]})
+    assert "文件操作优先用专用工具（read_file）" in only_read
+    assert "find_files" not in only_read
+    assert "edit_file" not in only_read
+    assert "工作目录在命令间持久化" not in only_read
+
+    only_bash = render_system_prompt({"Bash": tools["Bash"]})
+    assert "文件操作优先用专用工具" not in only_bash
+    assert "相互独立的工具调用应并行发起" in only_bash
 
 
 def test_workspace_overview_lists_top_level_and_skips_excluded(workspace):
