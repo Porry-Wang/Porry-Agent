@@ -14,6 +14,11 @@ from typing import TypeVar
 
 from pydantic import BaseModel
 
+from porry_agent.approval import (
+    ApprovalHandler,
+    BashApprovalRequest,
+    WriteApprovalRequest,
+)
 from porry_agent.atomic_write import AtomicWriteError
 from porry_agent.bash import (
     DEFAULT_TIMEOUT_MS,
@@ -31,7 +36,6 @@ from porry_agent.bash_semantics import (
     interpret_command_result,
 )
 from porry_agent.cancellation import StopSignal
-from porry_agent.command_runner import CommandApproval, CommandRequest
 from porry_agent.file_state import ReadLedger
 from porry_agent.messages import ToolCall
 from porry_agent.patch import (
@@ -109,14 +113,6 @@ class ToolSpec(BaseModel):
     parameters: dict
     handler: Callable[[dict], ToolResult]
     read_only: bool = False
-
-
-@dataclass(frozen=True)
-class WriteApprovalRequest(CommandRequest):
-    """文件写操作审批请求；argv 仅标识工具与目标路径，不参与执行。"""
-
-    summary: str
-    diff: str
 
 
 def _truncate_write_text(text: str, limit: int, label: str) -> str:
@@ -545,12 +541,15 @@ def _render_patch_receipt(exc: PatchError) -> str:
 def build_default_tools(
     workspace_root: Path,
     *,
-    approve_command: CommandApproval | None = None,
-    approve_write: CommandApproval | None = None,
+    approve_bash: ApprovalHandler | None = None,
+    approve_write: ApprovalHandler | None = None,
+    approve_command: ApprovalHandler | None = None,
     bash: Bash | None = None,
     should_stop: StopSignal | None = None,
 ) -> dict[str, ToolSpec]:
-    """构造默认工具集；handler 绑定工作目录，写审批回调缺省时直接执行。"""
+    """构造默认工具集；handler 绑定工作目录，审批回调缺省时直接执行。"""
+    if approve_bash is None:
+        approve_bash = approve_command
     root = workspace_root.resolve()
     read_ledger = ReadLedger()
     bash_runtime = bash or Bash(root, should_stop=should_stop)
@@ -823,7 +822,8 @@ def build_default_tools(
         display_path = path.relative_to(root).as_posix()
         require_write_approval(
             WriteApprovalRequest(
-                argv=("edit_file", display_path),
+                tool_name="edit_file",
+                target=display_path,
                 cwd=".",
                 summary=f"编辑 {display_path}，替换 1 处。",
                 diff=_render_write_diff(display_path, text, updated),
@@ -937,7 +937,8 @@ def build_default_tools(
         action = "覆盖" if previous_text is not None else "新建"
         require_write_approval(
             WriteApprovalRequest(
-                argv=("write_file", display_path),
+                tool_name="write_file",
+                target=display_path,
                 cwd=".",
                 summary=(f"{action} {display_path}，共 {len(content_bytes)} 字节。"),
                 diff=_render_write_diff(display_path, previous_text, content),
@@ -1017,7 +1018,8 @@ def build_default_tools(
         if files is not None:
             require_write_approval(
                 WriteApprovalRequest(
-                    argv=("apply_patch",),
+                    tool_name="apply_patch",
+                    target="",
                     cwd=".",
                     summary=_summarize_write_patch(files),
                     diff=_truncate_write_text(
@@ -1142,10 +1144,14 @@ def build_default_tools(
             cwd = bash_runtime.cwd.relative_to(root).as_posix() or "."
         except ValueError:
             cwd = str(bash_runtime.cwd)
-        approval_request = CommandRequest(
-            argv=("bash", "-lc", raw_command), cwd=cwd
+        description = args.get("description", "")
+        approval_request = BashApprovalRequest(
+            tool_name="Bash",
+            command=raw_command,
+            cwd=cwd,
+            description=description if isinstance(description, str) else "",
         )
-        if approve_command is None or not approve_command(approval_request):
+        if approve_bash is None or not approve_bash(approval_request):
             raise ToolError("permission_denied", "命令未获批准，未执行。")
         request = BashRequest(
             command=raw_command,

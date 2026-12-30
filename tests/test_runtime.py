@@ -1,11 +1,11 @@
 import pytest
 
-from porry_agent.command_runner import CommandRequest
+from porry_agent.approval import BashApprovalRequest
 from porry_agent.config import Settings, load_settings
 from porry_agent.provider import MockProvider, ProviderError
-from porry_agent.runtime import build_runtime, make_command_approval
+from porry_agent.runtime import build_runtime, make_bash_approval
 
-REQUEST = CommandRequest(argv=("git", "status"), cwd=".")
+REQUEST = BashApprovalRequest(tool_name="Bash", command="git status", cwd=".")
 
 
 class _FakeBash:
@@ -19,8 +19,8 @@ class _FakeBash:
 
 
 def test_allow_policy_skips_confirm():
-    asked: list[CommandRequest] = []
-    approve = make_command_approval(
+    asked: list[BashApprovalRequest] = []
+    approve = make_bash_approval(
         Settings(model="mock", command_approval="allow"),
         lambda request: asked.append(request) or True,
     )
@@ -29,20 +29,42 @@ def test_allow_policy_skips_confirm():
     assert asked == []
 
 
-def test_confirm_policy_asks_confirm_command():
-    asked: list[CommandRequest] = []
-    approve = make_command_approval(
+def test_confirm_policy_asks_confirm_bash():
+    asked: list[BashApprovalRequest] = []
+    approve = make_bash_approval(
         Settings(model="mock"), lambda request: asked.append(request) or False
     )
 
     assert approve(REQUEST) is False
     assert asked == [REQUEST]
+    assert asked[0].command == "git status"
+    assert asked[0].cwd == "."
 
 
-def test_confirm_policy_without_confirm_command_denies():
-    approve = make_command_approval(Settings(model="mock"), None)
+def test_confirm_policy_without_confirm_bash_denies():
+    approve = make_bash_approval(Settings(model="mock"), None)
 
     assert approve(REQUEST) is False
+
+
+def test_build_runtime_wires_confirm_bash(tmp_path):
+    asked: list[BashApprovalRequest] = []
+    runtime = build_runtime(
+        Settings(model="mock", workspace_root=tmp_path),
+        confirm_bash=lambda request: asked.append(request) or True,
+    )
+    try:
+        result = runtime.tools["Bash"].handler({"command": "printf ok"})
+    finally:
+        runtime.close()
+
+    assert result.ok is True
+    assert "ok" in result.content
+    assert len(asked) == 1
+    request = asked[0]
+    assert isinstance(request, BashApprovalRequest)
+    assert request.command == "printf ok"
+    assert request.cwd == "."
 
 
 def test_build_runtime_assembles_tools_provider_and_system():

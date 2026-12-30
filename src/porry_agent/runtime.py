@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from porry_agent.approval import ApprovalHandler, ApprovalRequest
 from porry_agent.bash import Bash
 from porry_agent.cancellation import StopSignal
-from porry_agent.command_runner import CommandApproval, CommandRequest
 from porry_agent.config import Settings
 from porry_agent.provider import MockProvider, Provider
 from porry_agent.provider_factory import build_provider
@@ -18,31 +18,31 @@ MOCK_NOTICE = (
 )
 
 
-def make_command_approval(
-    settings: Settings, confirm_command: CommandApproval | None
-) -> CommandApproval:
-    """按配置生成命令审批回调。
+def make_bash_approval(
+    settings: Settings, confirm_bash: ApprovalHandler | None
+) -> ApprovalHandler:
+    """按配置生成 Bash 审批回调。
 
-    command_approval 为 allow 时直接放行；为 confirm 时交给 confirm_command，
-    confirm_command 缺省则一律拒绝，不阻塞。
+    command_approval 为 allow 时直接放行；为 confirm 时交给 confirm_bash，
+    confirm_bash 缺省则一律拒绝，不阻塞。
     """
 
-    def approve(request: CommandRequest) -> bool:
+    def approve(request: ApprovalRequest) -> bool:
         if settings.command_approval == "allow":
             return True
-        if confirm_command is None:
+        if confirm_bash is None:
             return False
-        return confirm_command(request)
+        return confirm_bash(request)
 
     return approve
 
 
 def make_write_approval(
-    settings: Settings, confirm_write: CommandApproval | None
-) -> CommandApproval:
+    settings: Settings, confirm_write: ApprovalHandler | None
+) -> ApprovalHandler:
     """按配置生成文件写操作审批回调。"""
 
-    def approve(request: CommandRequest) -> bool:
+    def approve(request: ApprovalRequest) -> bool:
         if settings.write_approval == "allow":
             return True
         if confirm_write is None:
@@ -90,14 +90,17 @@ class Runtime:
 def build_runtime(
     settings: Settings,
     *,
-    confirm_command: CommandApproval | None = None,
-    confirm_write: CommandApproval | None = None,
+    confirm_bash: ApprovalHandler | None = None,
+    confirm_write: ApprovalHandler | None = None,
     should_stop: StopSignal | None = None,
+    confirm_command: ApprovalHandler | None = None,
 ) -> Runtime:
     """按配置组装运行时；Provider 组装失败时先关闭 Bash 环境再抛错。
 
     不配置日志：日志归入口层负责，库不改动调用方的日志器。
     """
+    if confirm_bash is None:
+        confirm_bash = confirm_command
     bash = Bash(
         settings.resolved_workspace_root,
         should_stop=should_stop,
@@ -105,10 +108,10 @@ def build_runtime(
     try:
         tools = build_default_tools(
             settings.resolved_workspace_root,
-            approve_command=make_command_approval(settings, confirm_command),
+            approve_bash=make_bash_approval(settings, confirm_bash),
             approve_write=make_write_approval(
                 settings,
-                confirm_write if confirm_write is not None else confirm_command,
+                confirm_write if confirm_write is not None else confirm_bash,
             ),
             bash=bash,
             should_stop=should_stop,
