@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import os
 import re
-import shlex
-import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -23,8 +20,12 @@ from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Markdown, Rule, Static, TextArea
 
-from porry_agent.command_runner import CommandRequest
-from porry_agent.tools import ToolResult, WriteApprovalRequest
+from porry_agent.approval import (
+    ApprovalRequest,
+    BashApprovalRequest,
+    WriteApprovalRequest,
+)
+from porry_agent.tools import ToolResult
 from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS
 from porryagent_app.rendering import (
     make_markdown_parser,
@@ -69,7 +70,6 @@ def _matching_slash_commands(text: str) -> tuple[tuple[str, str], ...]:
     return matches
 
 
-SANDBOX_WARNING = "命令不是操作系统沙箱，可能修改文件、启动子进程或访问网络。"
 WRITE_WARNING = "文件变更会直接修改工作区；请确认路径、摘要与差异。"
 APPROVAL_OPTIONS: tuple[tuple[str, bool], ...] = (("允许", True), ("拒绝", False))
 COMPACT_APPROVAL_HEIGHT = 10
@@ -210,13 +210,6 @@ def _single_line(text: str) -> str:
 def _static_text(widget: Static) -> str:
     content = widget.content
     return content if isinstance(content, str) else content.plain
-
-
-def _format_command(argv: tuple[str, ...]) -> str:
-    """按当前平台的引用规则还原命令，避免直接展示 Python 元组。"""
-    if os.name == "nt":
-        return subprocess.list2cmdline(argv)
-    return shlex.join(argv)
 
 
 def _collapsed_title(tag: str, content: str) -> str:
@@ -1467,6 +1460,7 @@ class ApprovalScreen(ModalScreen[bool]):
         border: round $foreground;
     }
     ApprovalScreen #approval-command,
+    ApprovalScreen #approval-purpose,
     ApprovalScreen #approval-summary,
     ApprovalScreen #approval-diff {
         height: auto;
@@ -1522,13 +1516,15 @@ class ApprovalScreen(ModalScreen[bool]):
 
     def __init__(
         self,
-        request: CommandRequest,
+        request: ApprovalRequest,
         *,
         request_id: str = "",
         deadline: float | None = None,
         on_confirmed: Callable[[str], bool] | None = None,
     ) -> None:
         super().__init__()
+        if not isinstance(request, (BashApprovalRequest, WriteApprovalRequest)):
+            raise TypeError(f"不支持的审批请求类型：{type(request).__name__}")
         self._request = request
         self._request_id = request_id
         self._deadline = (
@@ -1543,7 +1539,8 @@ class ApprovalScreen(ModalScreen[bool]):
         self.timed_out = False
 
     def compose(self) -> ComposeResult:
-        is_write = isinstance(self._request, WriteApprovalRequest)
+        request = self._request
+        is_write = isinstance(request, WriteApprovalRequest)
         with Vertical(id="approval-dialog"):
             with Horizontal(id="approval-header"):
                 yield Static(Text("[审批] 需要授权"), id="approval-title")
@@ -1551,13 +1548,10 @@ class ApprovalScreen(ModalScreen[bool]):
             yield Rule(id="approval-rule")
             for widget_id, part in self._meta_parts():
                 yield Static(Text(part), id=widget_id)
-            yield Static(
-                Text(WRITE_WARNING if is_write else SANDBOX_WARNING),
-                id="approval-warning",
-            )
+            if is_write:
+                yield Static(Text(WRITE_WARNING), id="approval-warning")
             with VerticalScroll(id="approval-preview") as preview:
                 if is_write:
-                    request = self._request
                     yield Static(
                         Text(redact_text(request.summary)), id="approval-summary"
                     )
@@ -1566,9 +1560,13 @@ class ApprovalScreen(ModalScreen[bool]):
                         id="approval-diff",
                     )
                 else:
+                    if request.description:
+                        yield Static(
+                            Text(redact_text(f"目的：{request.description}")),
+                            id="approval-purpose",
+                        )
                     yield Static(
-                        Text(redact_text(_format_command(self._request.argv))),
-                        id="approval-command",
+                        Text(redact_text(request.command)), id="approval-command"
                     )
             preview.can_focus = False
             yield Static(
@@ -1580,12 +1578,11 @@ class ApprovalScreen(ModalScreen[bool]):
                     yield Static(Text(""), id=f"approval-option-{index}")
 
     def _meta_parts(self) -> tuple[tuple[str, str], ...]:
-        argv = self._request.argv
-        is_write = isinstance(self._request, WriteApprovalRequest)
-        parts = [("approval-tool", f"工具：{argv[0] if is_write else 'run_command'}")]
-        if is_write and len(argv) > 1:
-            parts.append(("approval-file", f"文件：{argv[1]}"))
-        parts.append(("approval-cwd", f"工作目录：{self._request.cwd}"))
+        request = self._request
+        parts = [("approval-tool", f"工具：{request.tool_name}")]
+        if isinstance(request, WriteApprovalRequest) and request.target:
+            parts.append(("approval-file", f"文件：{request.target}"))
+        parts.append(("approval-cwd", f"工作目录：{request.cwd}"))
         return tuple((widget_id, redact_text(text)) for widget_id, text in parts)
 
     def on_mount(self) -> None:

@@ -7,8 +7,12 @@ from textual.app import App, ComposeResult
 from textual.pilot import Pilot
 from textual.widgets import Button, Collapsible, Markdown, Static, TextArea
 
-from porry_agent.command_runner import CommandRequest
-from porry_agent.tools import ToolResult, WriteApprovalRequest
+from porry_agent.approval import (
+    ApprovalRequest,
+    BashApprovalRequest,
+    WriteApprovalRequest,
+)
+from porry_agent.tools import ToolResult
 from porryagent_app.transcript_archive import TranscriptArchive
 from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
@@ -18,7 +22,6 @@ from porryagent_app.widgets import (
     MAX_TOOL_TITLE_ARGUMENT,
     MAX_TRANSCRIPT_ENTRIES,
     REASONING_PHASE,
-    SANDBOX_WARNING,
     TRUNCATION_MARK,
     ApprovalScreen,
     AssistantEntry,
@@ -28,9 +31,10 @@ from porryagent_app.widgets import (
     _tail_window,
 )
 
-REQUEST = CommandRequest(argv=("git", "status"), cwd=".")
+REQUEST = BashApprovalRequest(tool_name="Bash", command="git status", cwd=".")
 WRITE_REQUEST = WriteApprovalRequest(
-    argv=("write_file", "hello.txt"),
+    tool_name="write_file",
+    target="hello.txt",
     cwd=".",
     summary="新建 hello.txt，共 19 字节。",
     diff="--- /dev/null\n+++ hello.txt\n@@ -0,0 +1,2 @@\n+Hello World\n+second",
@@ -58,7 +62,7 @@ class _WidgetsHost(App):
 
 
 class _ApprovalHost(App):
-    def __init__(self, request: CommandRequest = REQUEST) -> None:
+    def __init__(self, request: ApprovalRequest = REQUEST) -> None:
         super().__init__()
         self.result: object = None
         self._request = request
@@ -1287,17 +1291,17 @@ async def test_approval_dialog_docks_to_bottom_at_full_width(width):
 
 
 @pytest.mark.asyncio
-async def test_approval_screen_shows_request_and_warning():
+async def test_approval_screen_shows_request_without_sandbox_warning():
     async with _ApprovalHost().run_test() as pilot:
         await pilot.pause()
         dialog = pilot.app.screen.query_one("#approval-dialog")
         text = " ".join(_plain(widget) for widget in dialog.query(Static))
 
         assert "工作目录：." in text
-        assert "工具：run_command" in text
+        assert "工具：Bash" in text
         assert "git status" in text
         assert "('git', 'status')" not in text
-        assert SANDBOX_WARNING in text
+        assert "沙箱" not in text
         assert "允许执行该命令？" in text
         assert "❯ 1. 允许" in text
         assert "2. 拒绝" in text
@@ -1317,6 +1321,52 @@ async def test_approval_preview_numbers_diff_lines_by_file_position():
         )
         options = screen.query_one("#approval-options")
         assert options.region.bottom == screen.size.height
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_shows_raw_command_and_purpose():
+    request = BashApprovalRequest(
+        tool_name="Bash",
+        command="rm -rf build && pytest -q",
+        cwd=".",
+        description="清理构建产物后跑测试",
+    )
+    async with _ApprovalHost(request).run_test() as pilot:
+        await pilot.pause()
+        screen = pilot.app.screen
+        command = screen.query_one("#approval-command", Static).content.plain
+        purpose = screen.query_one("#approval-purpose", Static).content.plain
+
+        assert command == "rm -rf build && pytest -q"
+        assert "bash -lc" not in command
+        assert purpose == "目的：清理构建产物后跑测试"
+        assert "工具：Bash" in _plain(screen.query_one("#approval-tool", Static))
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_omits_purpose_row_without_description():
+    async with _ApprovalHost().run_test() as pilot:
+        await pilot.pause()
+
+        assert len(pilot.app.screen.query("#approval-purpose")) == 0
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_omits_file_row_without_target():
+    request = WriteApprovalRequest(
+        tool_name="apply_patch",
+        target="",
+        cwd=".",
+        summary="新增 1 个文件，删除 1 个文件。",
+        diff="*** Add File: new.txt\n+x",
+    )
+    async with _ApprovalHost(request).run_test() as pilot:
+        await pilot.pause()
+        screen = pilot.app.screen
+
+        assert len(screen.query("#approval-file")) == 0
+        assert "工具：apply_patch" in _plain(screen.query_one("#approval-tool", Static))
+        assert "新增 1 个文件" in screen.query_one("#approval-summary", Static).content.plain
 
 
 @pytest.mark.asyncio
@@ -1381,8 +1431,8 @@ async def test_approval_screen_selection_returns_to_allow():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", [(50, 20), (40, 12)])
 async def test_approval_screen_keeps_command_and_options_visible_when_narrow(size):
-    request = CommandRequest(
-        argv=("bash", "-lc", "rm -rf build && python -m build"), cwd="."
+    request = BashApprovalRequest(
+        tool_name="Bash", command="rm -rf build && python -m build", cwd="."
     )
     async with _ApprovalHost(request).run_test(size=size) as pilot:
         await pilot.pause()

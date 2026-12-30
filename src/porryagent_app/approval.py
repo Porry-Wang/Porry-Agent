@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from porry_agent.command_runner import CommandRequest
+from porry_agent.approval import ApprovalRequest
 
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 60.0
 
@@ -23,7 +23,7 @@ class ApprovalTicket:
     """一次待审批请求的身份、命令与截止时间。"""
 
     request_id: str
-    command: CommandRequest
+    command: ApprovalRequest
     timeout_seconds: float
     deadline: float
 
@@ -31,7 +31,7 @@ class ApprovalTicket:
 class ApprovalBridge:
     def __init__(
         self,
-        on_request: Callable[[CommandRequest], None] | None = None,
+        on_request: Callable[[ApprovalRequest], None] | None = None,
         *,
         timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
     ) -> None:
@@ -58,7 +58,7 @@ class ApprovalBridge:
             return self._ticket
 
     def request(
-        self, request: CommandRequest, *, timeout_seconds: float | None = None
+        self, request: ApprovalRequest, *, timeout_seconds: float | None = None
     ) -> bool:
         """挂出请求并阻塞到界面给出决定或超时；桥接已关闭时立即拒绝。
 

@@ -15,7 +15,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static, TextArea
 from textual.message import Message as TextualMessage
 
-from porry_agent.command_runner import CommandRequest
+from porry_agent.approval import ApprovalRequest
 from porry_agent.config import Settings
 from porry_agent.logging_setup import default_log_path
 from porry_agent.loop import LoopError, LoopResult, run_loop
@@ -278,7 +278,7 @@ class PorryTui(App[None]):
         return self._stop.is_set
 
     @property
-    def command_approval_callback(self) -> Callable[[CommandRequest], bool]:
+    def command_approval_callback(self) -> Callable[[ApprovalRequest], bool]:
         """交给工具层的审批回调，工作线程里会阻塞到界面给出决定。"""
         return self._bridge.request
 
@@ -635,7 +635,7 @@ class PorryTui(App[None]):
         """
         buffer.append_assistant(fragment)
 
-    def _handle_approval_request(self, request: CommandRequest) -> None:
+    def _handle_approval_request(self, request: ApprovalRequest) -> None:
         ticket = self._bridge.pending_ticket
         if ticket is None or ticket.command != request:
             return
@@ -790,7 +790,7 @@ def run_tui(settings: Settings) -> int:
     app.attach_runtime(
         build_runtime(
             settings,
-            confirm_command=app.command_approval_callback,
+            confirm_bash=app.command_approval_callback,
             should_stop=app.stop_signal,
         )
     )

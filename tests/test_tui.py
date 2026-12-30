@@ -1,7 +1,6 @@
 import asyncio
 import json
 import shlex
-import subprocess
 import sys
 import threading
 import time
@@ -14,8 +13,8 @@ from textual.containers import VerticalScroll
 from textual.events import Paste
 from textual.widgets import Collapsible, Markdown, Static, TextArea
 
+from porry_agent.approval import ApprovalRequest, BashApprovalRequest
 from porry_agent.bash import Bash
-from porry_agent.command_runner import CommandRequest
 from porry_agent.config import Settings
 from porry_agent.messages import Message, ToolCall
 from porry_agent.provider import ProviderError
@@ -56,7 +55,7 @@ from porryagent_app.widgets import (
     redact_text,
 )
 
-REQUEST = CommandRequest(argv=("git", "status"), cwd=".")
+REQUEST = BashApprovalRequest(tool_name="Bash", command="git status", cwd=".")
 
 
 class _ScriptedProvider:
@@ -205,7 +204,7 @@ async def _wait_process_children(app, pilot, selector: str, expected: int) -> No
 
 
 def _approval_tool(
-    app: PorryTui, decisions: list[bool], request: CommandRequest = REQUEST
+    app: PorryTui, decisions: list[bool], request: ApprovalRequest = REQUEST
 ) -> ToolSpec:
     """走一次界面审批的测试工具，把决定记进 decisions。"""
 
@@ -1519,15 +1518,10 @@ async def test_apply_patch_delete_and_add_require_batch_preview(make_app, tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_long_command_approval_is_quoted_scrollable_and_counted_down(make_app):
-    long_request = CommandRequest(
-        argv=(
-            "python",
-            "-c",
-            "print('" + "x" * 2000 + "')",
-            "a b",
-            'quote"value',
-        ),
+async def test_long_command_approval_is_scrollable_and_counted_down(make_app):
+    long_request = BashApprovalRequest(
+        tool_name="Bash",
+        command="python -c \"print('" + "x" * 2000 + "')\" 'a b' 'quote\"value'",
         cwd=".",
     )
     decisions: list[bool] = []
@@ -1552,12 +1546,7 @@ async def test_long_command_approval_is_quoted_scrollable_and_counted_down(make_
         assert isinstance(screen, ApprovalScreen)
         assert isinstance(screen.query_one("#approval-preview"), VerticalScroll)
         command = screen.query_one("#approval-command", Static).content.plain
-        expected = (
-            subprocess.list2cmdline(long_request.argv)
-            if sys.platform == "win32"
-            else shlex.join(long_request.argv)
-        )
-        assert command == expected
+        assert command == long_request.command
         assert len(command) > 600
         assert "剩余" in screen.query_one("#approval-countdown", Static).content.plain
         preview = screen.query_one("#approval-preview")
@@ -1585,7 +1574,9 @@ async def test_long_command_approval_is_quoted_scrollable_and_counted_down(make_
 @pytest.mark.asyncio
 async def test_command_approval_preview_is_redacted(make_app):
     secret = "sk-test-123456789"
-    request = CommandRequest(argv=("agent", "--token", secret), cwd=".")
+    request = BashApprovalRequest(
+        tool_name="Bash", command=f"agent --token {secret}", cwd="."
+    )
     provider = _ScriptedProvider(
         [
             Message(

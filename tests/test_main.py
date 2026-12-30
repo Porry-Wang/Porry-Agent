@@ -1,5 +1,46 @@
 from porry_agent.__main__ import main
+from porry_agent.messages import Message, ToolCall
 from porry_agent.provider import MockProvider
+
+
+class _ScriptedProvider:
+    """先请求一次工具调用，再给出最终回复的离线 Provider。"""
+
+    def __init__(self, tool_name: str, arguments: str) -> None:
+        self._tool_name = tool_name
+        self._arguments = arguments
+        self._calls = 0
+
+    def complete(self, messages: list[Message]) -> Message:
+        self._calls += 1
+        if self._calls == 1:
+            return Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="call-1",
+                        name=self._tool_name,
+                        arguments=self._arguments,
+                    )
+                ],
+            )
+        return Message(role="assistant", content="完成")
+
+    def stream_complete(
+        self,
+        messages: list[Message],
+        *,
+        on_text_delta,
+        on_progress=None,
+        should_stop=None,
+    ) -> Message:
+        reply = self.complete(messages)
+        on_text_delta(reply.content)
+        return reply
+
+    def close(self) -> None:
+        return None
 
 
 def test_default_mock_warns(capsys):
@@ -112,3 +153,43 @@ def test_startup_creates_no_state_directory(tmp_path, capsys):
     assert "[恢复]" not in out.out
     assert "[警告]" not in out.err
     assert not (tmp_path / ".porry_agent").exists()
+
+
+def test_cli_bash_approval_shows_command_and_purpose(monkeypatch, capsys):
+    provider = _ScriptedProvider(
+        "Bash", '{"command": "echo hi", "description": "打印问候"}'
+    )
+    monkeypatch.setattr(
+        "porry_agent.runtime.build_provider", lambda settings, tools: provider
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+
+    assert main(["跑一条命令"]) == 0
+
+    err = capsys.readouterr().err
+    assert "工具：Bash" in err
+    assert "目的：打印问候" in err
+    assert "命令：echo hi" in err
+    assert "argv=" not in err
+
+
+def test_cli_write_approval_shows_target_summary_and_diff(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    provider = _ScriptedProvider(
+        "write_file", '{"path": "note.txt", "content": "hi"}'
+    )
+    monkeypatch.setattr(
+        "porry_agent.runtime.build_provider", lambda settings, tools: provider
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+
+    assert main(["写一个文件"]) == 0
+
+    err = capsys.readouterr().err
+    assert "工具：write_file" in err
+    assert "文件：note.txt" in err
+    assert "摘要：" in err
+    assert "差异：" in err
+    assert not (tmp_path / "note.txt").exists()

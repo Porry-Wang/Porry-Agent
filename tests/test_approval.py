@@ -2,20 +2,20 @@ import threading
 
 import pytest
 
-from porry_agent.command_runner import CommandRequest
+from porry_agent.approval import ApprovalRequest, BashApprovalRequest
 from porryagent_app.approval import ApprovalBridge, ApprovalError
 
-REQUEST = CommandRequest(argv=("git", "status"), cwd=".")
+REQUEST = BashApprovalRequest(tool_name="Bash", command="git status", cwd=".")
 
 
 class _Recorder:
     """记录界面收到的请求，并提供「已收到」信号。"""
 
     def __init__(self) -> None:
-        self.requests: list[CommandRequest] = []
+        self.requests: list[ApprovalRequest] = []
         self.notified = threading.Event()
 
-    def __call__(self, request: CommandRequest) -> None:
+    def __call__(self, request: ApprovalRequest) -> None:
         self.requests.append(request)
         self.notified.set()
 
@@ -27,7 +27,7 @@ class _FlakyNotifier:
         self.calls = 0
         self.notified = threading.Event()
 
-    def __call__(self, request: CommandRequest) -> None:
+    def __call__(self, request: ApprovalRequest) -> None:
         self.calls += 1
         if self.calls == 1:
             raise RuntimeError("界面已关闭")
@@ -36,7 +36,7 @@ class _FlakyNotifier:
 
 def _start(
     bridge: ApprovalBridge,
-    request: CommandRequest = REQUEST,
+    request: ApprovalRequest = REQUEST,
     *,
     timeout_seconds: float | None = None,
 ):
