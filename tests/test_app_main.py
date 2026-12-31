@@ -9,7 +9,7 @@ from porryagent_app.__main__ import main
 def isolated_env(monkeypatch, tmp_path):
     """隔离工作目录与环境变量，避免读到项目 .env 或外部配置。"""
     monkeypatch.chdir(tmp_path)
-    for name in ("MODEL", "VENDOR", "MAX_TURNS", "WORKSPACE_ROOT", "COMMAND_APPROVAL"):
+    for name in ("MODEL", "VENDOR", "MAX_TURNS", "WORKSPACE_ROOT", "BASH_APPROVAL"):
         monkeypatch.delenv(f"PORRY_AGENT_{name}", raising=False)
 
 

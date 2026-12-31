@@ -543,13 +543,10 @@ def build_default_tools(
     *,
     approve_bash: ApprovalHandler | None = None,
     approve_write: ApprovalHandler | None = None,
-    approve_command: ApprovalHandler | None = None,
     bash: Bash | None = None,
     should_stop: StopSignal | None = None,
 ) -> dict[str, ToolSpec]:
     """构造默认工具集；handler 绑定工作目录，审批回调缺省时直接执行。"""
-    if approve_bash is None:
-        approve_bash = approve_command
     root = workspace_root.resolve()
     read_ledger = ReadLedger()
     bash_runtime = bash or Bash(root, should_stop=should_stop)

@@ -140,7 +140,7 @@ def make_app(monkeypatch, tmp_path):
         app = PorryTui(settings, approval_timeout_seconds=approval_timeout_seconds)
         runtime = build_runtime(
             settings,
-            confirm_command=app.command_approval_callback,
+            confirm_bash=app.command_approval_callback,
             should_stop=app.stop_signal,
         )
         app.attach_runtime(runtime)
@@ -260,7 +260,7 @@ def test_command_executor_reports_output_artifact(tmp_path):
     try:
         tools = build_default_tools(
             tmp_path,
-            approve_command=lambda request: True,
+            approve_bash=lambda request: True,
             bash=bash,
         )
         seen: list[ToolResult] = []
@@ -1867,7 +1867,7 @@ async def test_escape_cancels_running_command(make_app, tmp_path):
         ]
     )
     app, runtime = make_app(provider)
-    runtime.settings.command_approval = "allow"
+    runtime.settings.bash_approval = "allow"
     async with app.run_test() as pilot:
         _type(app, "执行长命令")
         await pilot.press("enter")

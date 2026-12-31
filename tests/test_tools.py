@@ -1660,7 +1660,6 @@ def test_bash_requires_approval(workspace):
     assert request.command == "echo must-not-run"
     assert request.description == "验证审批请求"
     assert request.cwd == "."
-    assert request.argv == ("Bash", "-lc", "echo must-not-run")
     assert not (workspace / ".porry_agent").exists()
 
 
@@ -1693,7 +1692,6 @@ def test_write_file_requires_approval(workspace):
     assert request.cwd == "."
     assert "新建 new.txt" in request.summary
     assert "+hello" in request.diff
-    assert request.argv == ("write_file", "new.txt")
     assert not (workspace / "new.txt").exists()
 
 

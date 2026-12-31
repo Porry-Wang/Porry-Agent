@@ -23,12 +23,12 @@ def make_bash_approval(
 ) -> ApprovalHandler:
     """按配置生成 Bash 审批回调。
 
-    command_approval 为 allow 时直接放行；为 confirm 时交给 confirm_bash，
+    bash_approval 为 allow 时直接放行；为 confirm 时交给 confirm_bash，
     confirm_bash 缺省则一律拒绝，不阻塞。
     """
 
     def approve(request: ApprovalRequest) -> bool:
-        if settings.command_approval == "allow":
+        if settings.bash_approval == "allow":
             return True
         if confirm_bash is None:
             return False
@@ -93,14 +93,11 @@ def build_runtime(
     confirm_bash: ApprovalHandler | None = None,
     confirm_write: ApprovalHandler | None = None,
     should_stop: StopSignal | None = None,
-    confirm_command: ApprovalHandler | None = None,
 ) -> Runtime:
     """按配置组装运行时；Provider 组装失败时先关闭 Bash 环境再抛错。
 
     不配置日志：日志归入口层负责，库不改动调用方的日志器。
     """
-    if confirm_bash is None:
-        confirm_bash = confirm_command
     bash = Bash(
         settings.resolved_workspace_root,
         should_stop=should_stop,

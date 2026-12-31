@@ -21,7 +21,7 @@ class _FakeBash:
 def test_allow_policy_skips_confirm():
     asked: list[BashApprovalRequest] = []
     approve = make_bash_approval(
-        Settings(model="mock", command_approval="allow"),
+        Settings(model="mock", bash_approval="allow"),
         lambda request: asked.append(request) or True,
     )
 

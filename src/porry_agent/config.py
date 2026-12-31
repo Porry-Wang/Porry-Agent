@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     max_turns: int = Field(default=50, gt=0)
 
     # 命令执行权限：confirm 逐次确认；allow 供明确的自动化场景使用
-    command_approval: Literal["confirm", "allow"] = "confirm"
+    bash_approval: Literal["confirm", "allow"] = "confirm"
 
     # 文件写操作权限：confirm 逐次确认；allow 供明确的自动化场景使用
     write_approval: Literal["confirm", "allow"] = "confirm"

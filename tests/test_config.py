@@ -8,7 +8,7 @@ def test_defaults():
     assert s.model == "mock"
     assert s.max_turns == 50
     assert s.log_level == "INFO"
-    assert s.command_approval == "confirm"
+    assert s.bash_approval == "confirm"
 
 
 def test_env_override(monkeypatch):
@@ -16,14 +16,14 @@ def test_env_override(monkeypatch):
     assert load_settings().max_turns == 3
 
 
-def test_command_approval_env_override(monkeypatch):
-    monkeypatch.setenv("PORRY_AGENT_COMMAND_APPROVAL", "allow")
-    assert load_settings().command_approval == "allow"
+def test_bash_approval_env_override(monkeypatch):
+    monkeypatch.setenv("PORRY_AGENT_BASH_APPROVAL", "allow")
+    assert load_settings().bash_approval == "allow"
 
 
-def test_invalid_command_approval_mentions_env_var(monkeypatch):
-    monkeypatch.setenv("PORRY_AGENT_COMMAND_APPROVAL", "sometimes")
-    with pytest.raises(ConfigError, match="PORRY_AGENT_COMMAND_APPROVAL"):
+def test_invalid_bash_approval_mentions_env_var(monkeypatch):
+    monkeypatch.setenv("PORRY_AGENT_BASH_APPROVAL", "sometimes")
+    with pytest.raises(ConfigError, match="PORRY_AGENT_BASH_APPROVAL"):
         load_settings()
 
 
