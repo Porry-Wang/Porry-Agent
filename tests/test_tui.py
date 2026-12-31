@@ -18,6 +18,7 @@ from porry_agent.approval import (
     ApprovalRequest,
     BashApprovalRequest,
 )
+from porry_agent.approval_store import DEFAULT_APPROVALS_PATH, ApprovalStore
 from porry_agent.bash import Bash
 from porry_agent.config import Settings
 from porry_agent.messages import Message, ToolCall
@@ -55,7 +56,6 @@ from porryagent_app.widgets import (
     Composer,
     StatusBar,
     Transcript,
-    redact_text,
 )
 
 REQUEST = BashApprovalRequest(
@@ -128,6 +128,7 @@ def make_app(monkeypatch, tmp_path):
         *,
         max_turns: int = 5,
         write_approval: Literal["confirm", "allow"] = "confirm",
+        approval_store: ApprovalStore | None = None,
     ):
         monkeypatch.setattr(
             "porry_agent.runtime.build_provider", lambda settings, specs: provider
@@ -148,6 +149,8 @@ def make_app(monkeypatch, tmp_path):
             settings,
             confirm_bash=app.command_approval_callback,
             should_stop=app.stop_signal,
+            approval_store=approval_store,
+            on_approval_notice=app.approval_notice_callback,
         )
         app.attach_runtime(runtime)
         return app, runtime
@@ -312,45 +315,6 @@ def _start_bridge_request(bridge: ApprovalBridge):
     thread = threading.Thread(target=run)
     thread.start()
     return thread, outcome
-
-
-def test_redact_text_covers_common_secret_shapes():
-    secrets = [
-        "sk-test-123456789",
-        "fake-password",
-        "fake-bearer-token",
-        "fake-cli-token",
-        "fake-url-password",
-        "ghp_" + "a" * 30,
-        "sk_live_" + "b" * 24,
-        "AKIA" + "C" * 16,
-    ]
-    private_key = (
-        "-----BEGIN PRIVATE KEY-----\nfake-key-material\n-----END PRIVATE KEY-----"
-    )
-    text = "\n".join(
-        [
-            f"OPENAI_API_KEY={secrets[0]}",
-            f'password: "{secrets[1]}"',
-            f"Authorization: Bearer {secrets[2]}",
-            f"--token {secrets[3]}",
-            f"https://user:{secrets[4]}@example.com",
-            secrets[5],
-            secrets[6],
-            secrets[7],
-            private_key,
-            "MONKEY=banana",
-        ]
-    )
-
-    redacted = redact_text(text)
-
-    for secret in secrets:
-        assert secret not in redacted
-    assert "fake-key-material" not in redacted
-    assert redacted.count("[已脱敏]") >= 8
-    assert "Authorization: [已脱敏]" in redacted
-    assert "MONKEY=banana" in redacted
 
 
 def test_approval_bridge_requires_confirmation_and_matching_request_id():
@@ -2552,3 +2516,134 @@ async def test_copy_shortcut_without_selection_warns_without_copying(
         assert app.clipboard == ""
         assert notifications[-1][0] == "请先选中要复制的文本。"
         assert notifications[-1][1].get("severity") == "warning"
+
+
+@pytest.mark.asyncio
+async def test_approval_notice_callback_adds_notice_to_transcript(make_app):
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test() as pilot:
+        app.approval_notice_callback("已按长期授权放行：git status")
+        await pilot.pause()
+
+        assert "[提示] 已按长期授权放行：git status" in _entries(app)
+
+
+@pytest.mark.asyncio
+async def test_approval_notice_is_dropped_after_resources_closed(make_app):
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test() as pilot:
+        app.close_resources()
+        app.approval_notice_callback("关闭后不应上屏")
+        await pilot.pause()
+
+        assert all("关闭后不应上屏" not in entry for entry in _entries(app))
+
+
+@pytest.mark.asyncio
+async def test_stored_approval_skips_window_and_notices(make_app, monkeypatch, tmp_path):
+    asked: list[ApprovalRequest] = []
+
+    def spy(self, request: ApprovalRequest) -> ApprovalDecision:
+        asked.append(request)
+        return DENY
+
+    monkeypatch.setattr(ApprovalBridge, "request", spy)
+    store = ApprovalStore(tmp_path / "approvals.json")
+    store.remember(
+        BashApprovalRequest(
+            tool_name="Bash", command="printf ok", cwd=str(tmp_path.resolve())
+        )
+    )
+    provider = _ScriptedProvider(
+        [
+            _single_tool_reply("Bash", '{"command": "printf ok"}'),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, _ = make_app(provider, approval_store=store)
+    async with app.run_test() as pilot:
+        _type(app, "跑一条已授权命令")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+        await _wait_process_children(app, pilot, ".tool", 1)
+
+        assert asked == []
+        assert not isinstance(app.screen, ApprovalScreen)
+        assert "[提示] 已按长期授权放行：printf ok" in _entries(app)
+        assert "[成功]" in _process_text(app)
+
+
+def test_run_tui_wires_injected_store_and_notice_callback(monkeypatch, tmp_path):
+    captured: dict = {}
+
+    class _FakeRuntime:
+        def close(self) -> None:
+            return None
+
+    def fake_build_runtime(settings, **kwargs):
+        captured.update(kwargs)
+        return _FakeRuntime()
+
+    monkeypatch.setattr("porryagent_app.tui.build_runtime", fake_build_runtime)
+    monkeypatch.setattr(PorryTui, "run", lambda self, **kwargs: None)
+    store = ApprovalStore(tmp_path / "approvals.json")
+
+    assert run_tui(Settings(_env_file=None, model="mock"), approval_store=store) == 0
+
+    assert captured["approval_store"] is store
+    assert callable(captured["on_approval_notice"])
+
+
+def test_run_tui_defaults_to_home_backed_store(monkeypatch, tmp_path):
+    captured: dict = {}
+
+    class _FakeRuntime:
+        def close(self) -> None:
+            return None
+
+    def fake_build_runtime(settings, **kwargs):
+        captured.update(kwargs)
+        return _FakeRuntime()
+
+    monkeypatch.setattr("porryagent_app.tui.build_runtime", fake_build_runtime)
+    monkeypatch.setattr(PorryTui, "run", lambda self, **kwargs: None)
+
+    assert run_tui(Settings(_env_file=None, model="mock")) == 0
+
+    store = captured["approval_store"]
+    assert isinstance(store, ApprovalStore)
+    assert store.path == DEFAULT_APPROVALS_PATH
+
+
+@pytest.mark.asyncio
+async def test_approval_is_asked_when_store_misses(make_app, monkeypatch, tmp_path):
+    asked: list[ApprovalRequest] = []
+
+    def spy(self, request: ApprovalRequest) -> ApprovalDecision:
+        asked.append(request)
+        return DENY
+
+    monkeypatch.setattr(ApprovalBridge, "request", spy)
+    store = ApprovalStore(tmp_path / "approvals.json")
+    provider = _ScriptedProvider(
+        [
+            _single_tool_reply("Bash", '{"command": "printf ok"}'),
+            Message(role="assistant", content="完成"),
+        ]
+    )
+    app, _ = make_app(provider, approval_store=store)
+    async with app.run_test() as pilot:
+        _type(app, "跑一条未授权命令")
+        await pilot.press("enter")
+        await _wait_until(
+            pilot, lambda: app.state == "idle" and len(provider.requests) == 2
+        )
+        await _wait_process_children(app, pilot, ".tool", 1)
+
+        assert len(asked) == 1
+        assert isinstance(asked[0], BashApprovalRequest)
+        assert asked[0].command == "printf ok"
+        assert all("已按长期授权放行" not in entry for entry in _entries(app))
+        assert not store.path.exists()

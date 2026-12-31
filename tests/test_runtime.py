@@ -5,6 +5,7 @@ from porry_agent.approval import (
     BashApprovalRequest,
     WriteApprovalRequest,
 )
+from porry_agent.approval_store import SECRET_REFUSED, ApprovalStore
 from porry_agent.config import Settings, load_settings
 from porry_agent.provider import MockProvider, ProviderError
 from porry_agent.runtime import (
@@ -133,6 +134,114 @@ def test_build_runtime_wires_confirm_write(tmp_path):
     assert isinstance(request, WriteApprovalRequest)
     assert request.target == "new.txt"
     assert request.cwd == str(tmp_path)
+
+
+def test_store_hit_skips_confirm_and_notifies(tmp_path):
+    store = ApprovalStore(tmp_path / "approvals.json")
+    store.remember(REQUEST)
+    asked: list[BashApprovalRequest] = []
+    notices: list[str] = []
+    approve = make_bash_approval(
+        Settings(model="mock"),
+        lambda request: asked.append(request) or ApprovalDecision(approved=False),
+        store=store,
+        on_notice=notices.append,
+    )
+
+    assert approve(REQUEST) == ApprovalDecision(approved=True)
+    assert asked == []
+    assert notices == [f"已按长期授权放行：{REQUEST.command}"]
+
+
+def test_persist_user_writes_store_and_next_call_skips_confirm(tmp_path):
+    path = tmp_path / "approvals.json"
+    store = ApprovalStore(path)
+    asked: list[BashApprovalRequest] = []
+    approve = make_bash_approval(
+        Settings(model="mock"),
+        lambda request: asked.append(request)
+        or ApprovalDecision(approved=True, persist="user"),
+        store=store,
+    )
+
+    first = approve(REQUEST)
+    second = approve(REQUEST)
+
+    assert first == ApprovalDecision(approved=True, persist="user")
+    assert second == ApprovalDecision(approved=True)
+    assert len(asked) == 1
+    assert path.exists()
+
+
+def test_persist_once_does_not_write_store(tmp_path):
+    path = tmp_path / "approvals.json"
+    approve = make_bash_approval(
+        Settings(model="mock"),
+        lambda request: ApprovalDecision(approved=True),
+        store=ApprovalStore(path),
+    )
+
+    approve(REQUEST)
+
+    assert not path.exists()
+
+
+def test_secret_command_is_allowed_once_but_not_persisted(tmp_path):
+    path = tmp_path / "approvals.json"
+    notices: list[str] = []
+    secret_request = BashApprovalRequest(
+        tool_name="Bash",
+        command="curl -H 'Authorization: Bearer abc123'",
+        cwd="/workspace/project",
+    )
+    approve = make_bash_approval(
+        Settings(model="mock"),
+        lambda request: ApprovalDecision(approved=True, persist="user"),
+        store=ApprovalStore(path),
+        on_notice=notices.append,
+    )
+
+    decision = approve(secret_request)
+
+    assert decision.approved is True
+    assert notices == [SECRET_REFUSED]
+    assert not path.exists()
+
+
+def test_allow_policy_does_not_touch_store(tmp_path):
+    notices: list[str] = []
+    approve = make_bash_approval(
+        Settings(model="mock", bash_approval="allow"),
+        None,
+        store=ApprovalStore(tmp_path / "approvals.json"),
+        on_notice=notices.append,
+    )
+
+    assert approve(REQUEST) == ApprovalDecision(approved=True)
+    assert notices == []
+
+
+def test_build_runtime_auto_approves_stored_command(tmp_path):
+    store = ApprovalStore(tmp_path / "approvals.json")
+    asked: list[BashApprovalRequest] = []
+    runtime = build_runtime(
+        Settings(model="mock", workspace_root=tmp_path),
+        confirm_bash=lambda request: asked.append(request)
+        or ApprovalDecision(approved=False),
+        approval_store=store,
+    )
+    store.remember(
+        BashApprovalRequest(
+            tool_name="Bash", command="printf ok", cwd=str(tmp_path)
+        )
+    )
+    try:
+        result = runtime.tools["Bash"].handler({"command": "printf ok"})
+    finally:
+        runtime.close()
+
+    assert result.ok is True
+    assert asked == []
 
 
 def test_build_runtime_assembles_tools_provider_and_system():

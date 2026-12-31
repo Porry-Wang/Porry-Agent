@@ -1,7 +1,21 @@
+from pathlib import Path
+
+import pytest
+
 from porry_agent.__main__ import main, make_cli_approval
 from porry_agent.approval import ApprovalDecision, BashApprovalRequest
+from porry_agent.approval_store import ApprovalStore
 from porry_agent.messages import Message, ToolCall
 from porry_agent.provider import MockProvider
+
+
+@pytest.fixture(autouse=True)
+def _isolated_approval_store(monkeypatch, tmp_path):
+    """把默认长期授权文件指到临时目录，测试不读写真实 home。"""
+    monkeypatch.setattr(
+        "porry_agent.__main__.ApprovalStore",
+        lambda: ApprovalStore(tmp_path / "approvals.json"),
+    )
 
 
 class _ScriptedProvider:
@@ -246,3 +260,59 @@ def test_cli_approval_denies_on_eof(monkeypatch):
     )
 
     assert decision == ApprovalDecision(approved=False)
+
+
+def test_cli_stored_approval_skips_prompt_and_notices(monkeypatch, tmp_path, capsys):
+    provider = _ScriptedProvider("Bash", '{"command": "echo hi"}')
+    monkeypatch.setattr(
+        "porry_agent.runtime.build_provider", lambda settings, tools: provider
+    )
+    store = ApprovalStore(tmp_path / "approvals.json")
+    store.remember(
+        BashApprovalRequest(tool_name="Bash", command="echo hi", cwd=str(Path.cwd()))
+    )
+
+    def fail_input(_prompt=""):
+        raise AssertionError("命中长期授权不应读取 stdin")
+
+    monkeypatch.setattr("builtins.input", fail_input)
+
+    assert main(["跑一条命令"], approval_store=store) == 0
+
+    err = capsys.readouterr().err
+    assert "[提示] 已按长期授权放行：echo hi" in err
+    assert "命令：" not in err
+
+
+def test_cli_stored_approval_requires_same_cwd(monkeypatch, tmp_path, capsys):
+    provider = _ScriptedProvider("Bash", '{"command": "echo hi"}')
+    monkeypatch.setattr(
+        "porry_agent.runtime.build_provider", lambda settings, tools: provider
+    )
+    store = ApprovalStore(tmp_path / "approvals.json")
+    store.remember(
+        BashApprovalRequest(
+            tool_name="Bash", command="echo hi", cwd=str(tmp_path / "elsewhere")
+        )
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+
+    assert main(["跑一条命令"], approval_store=store) == 0
+
+    err = capsys.readouterr().err
+    assert "命令：echo hi" in err
+    assert "已按长期授权放行" not in err
+
+
+def test_cli_default_store_is_isolated_from_home(monkeypatch, tmp_path, capsys):
+    """未显式传入 store 时走默认构造，但被测试夹具指向临时目录。"""
+    provider = _ScriptedProvider("Bash", '{"command": "echo hi"}')
+    monkeypatch.setattr(
+        "porry_agent.runtime.build_provider", lambda settings, tools: provider
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    assert main(["跑一条命令"]) == 0
+
+    assert "命令：echo hi" in capsys.readouterr().err
+    assert not (tmp_path / "approvals.json").exists()

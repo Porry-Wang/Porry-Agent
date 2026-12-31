@@ -14,11 +14,13 @@ from porry_agent.approval import (
     WriteApprovalRequest,
     format_cwd,
 )
+from porry_agent.approval_store import ApprovalStore
 from porry_agent.config import ConfigError, Settings, load_settings
 from porry_agent.logging_setup import setup_logging
 from porry_agent.loop import LoopError, run_loop
 from porry_agent.messages import ToolCall
 from porry_agent.provider import ProviderError
+from porry_agent.redaction import redact_text
 from porry_agent.runtime import build_runtime
 from porry_agent.tools import make_executor
 
@@ -27,6 +29,7 @@ def make_cli_approval(workspace_root: Path | str) -> ApprovalHandler:
     """生成命令行审批回调：展示工具、目录与原文，读取 y/N 决定。
 
     cwd 为工作区根时不渲染目录行；越界或无法核对时 format_cwd 自带告警前缀。
+    展示文本一律先脱敏，避免把密钥打印到终端或日志。
     """
 
     def confirm(request: ApprovalRequest) -> ApprovalDecision:
@@ -34,19 +37,19 @@ def make_cli_approval(workspace_root: Path | str) -> ApprovalHandler:
         cwd_text = format_cwd(request, workspace_root)[0]
         if cwd_text:
             header += f"｜工作目录：{cwd_text}"
-        print(header, file=sys.stderr)
+        print(redact_text(header), file=sys.stderr)
         if isinstance(request, BashApprovalRequest):
             if request.description:
-                print(f"目的：{request.description}", file=sys.stderr)
-            print(f"命令：{request.command}", file=sys.stderr)
+                print(f"目的：{redact_text(request.description)}", file=sys.stderr)
+            print(f"命令：{redact_text(request.command)}", file=sys.stderr)
             question = "允许执行该命令？[y/N] "
         elif isinstance(request, WriteApprovalRequest):
             if request.target:
-                print(f"文件：{request.target}", file=sys.stderr)
+                print(f"文件：{redact_text(request.target)}", file=sys.stderr)
             if request.summary:
-                print(f"摘要：{request.summary}", file=sys.stderr)
+                print(f"摘要：{redact_text(request.summary)}", file=sys.stderr)
             if request.diff:
-                print(f"差异：\n{request.diff}", file=sys.stderr)
+                print(f"差异：\n{redact_text(request.diff)}", file=sys.stderr)
             print("写操作会修改工作区内的文件。", file=sys.stderr)
             question = "允许应用该文件变更？[y/N] "
         else:
@@ -61,7 +64,11 @@ def make_cli_approval(workspace_root: Path | str) -> ApprovalHandler:
     return confirm
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    approval_store: ApprovalStore | None = None,
+) -> int:
     parser = argparse.ArgumentParser(
         prog="porry_agent", description="PorryAgent 任务入口"
     )
@@ -89,6 +96,10 @@ def main(argv: list[str] | None = None) -> int:
         runtime = build_runtime(
             settings,
             confirm_bash=make_cli_approval(settings.resolved_workspace_root),
+            approval_store=approval_store if approval_store is not None else ApprovalStore(),
+            on_approval_notice=lambda message: print(
+                f"[提示] {message}", file=sys.stderr
+            ),
         )
     except (ConfigError, ProviderError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)

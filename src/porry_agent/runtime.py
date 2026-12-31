@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from porry_agent.approval import ApprovalDecision, ApprovalHandler, ApprovalRequest
+from porry_agent.approval import (
+    ApprovalDecision,
+    ApprovalHandler,
+    ApprovalRequest,
+    BashApprovalRequest,
+)
+from porry_agent.approval_store import ApprovalStore
 from porry_agent.bash import Bash
 from porry_agent.cancellation import StopSignal
 from porry_agent.config import Settings
@@ -17,22 +24,47 @@ MOCK_NOTICE = (
     "设置 PORRY_AGENT_MODEL 或 --model 接入真实模型。"
 )
 
+ApprovalNotice = Callable[[str], None]
+
 
 def make_bash_approval(
-    settings: Settings, confirm_bash: ApprovalHandler | None
+    settings: Settings,
+    confirm_bash: ApprovalHandler | None,
+    *,
+    store: ApprovalStore | None = None,
+    on_notice: ApprovalNotice | None = None,
 ) -> ApprovalHandler:
     """按配置生成 Bash 审批回调。
 
-    bash_approval 为 allow 时直接放行；为 confirm 时交给 confirm_bash，
-    confirm_bash 缺省则一律拒绝，不阻塞。
+    bash_approval 为 allow 时直接放行；命中长期授权时放行并留痕；
+    为 confirm 时交给 confirm_bash，回调缺省则一律拒绝，不阻塞。
+    决定带 persist="user" 时写入长期授权，未能持久化仍放行本次并给出提示。
     """
+
+    def notify(message: str) -> None:
+        if on_notice is not None:
+            on_notice(message)
 
     def approve(request: ApprovalRequest) -> ApprovalDecision:
         if settings.bash_approval == "allow":
             return ApprovalDecision(approved=True)
+        is_bash = isinstance(request, BashApprovalRequest)
+        if store is not None and is_bash and store.matches(request):
+            notify(f"已按长期授权放行：{request.command}")
+            return ApprovalDecision(approved=True)
         if confirm_bash is None:
             return ApprovalDecision(approved=False)
-        return confirm_bash(request)
+        decision = confirm_bash(request)
+        if (
+            store is not None
+            and is_bash
+            and decision.approved
+            and decision.persist == "user"
+        ):
+            reason = store.remember(request)
+            if reason is not None:
+                notify(reason)
+        return decision
 
     return approve
 
@@ -93,6 +125,8 @@ def build_runtime(
     confirm_bash: ApprovalHandler | None = None,
     confirm_write: ApprovalHandler | None = None,
     should_stop: StopSignal | None = None,
+    approval_store: ApprovalStore | None = None,
+    on_approval_notice: ApprovalNotice | None = None,
 ) -> Runtime:
     """按配置组装运行时；Provider 组装失败时先关闭 Bash 环境再抛错。
 
@@ -105,7 +139,12 @@ def build_runtime(
     try:
         tools = build_default_tools(
             settings.resolved_workspace_root,
-            approve_bash=make_bash_approval(settings, confirm_bash),
+            approve_bash=make_bash_approval(
+                settings,
+                confirm_bash,
+                store=approval_store,
+                on_notice=on_approval_notice,
+            ),
             approve_write=make_write_approval(
                 settings,
                 confirm_write if confirm_write is not None else confirm_bash,

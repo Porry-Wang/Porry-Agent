@@ -15,6 +15,7 @@ from textual.widgets import Static, TextArea
 from textual.message import Message as TextualMessage
 
 from porry_agent.approval import ApprovalDecision, ApprovalRequest
+from porry_agent.approval_store import ApprovalStore
 from porry_agent.config import Settings
 from porry_agent.logging_setup import default_log_path
 from porry_agent.loop import LoopError, LoopResult, run_loop
@@ -134,6 +135,15 @@ class UiApprovalRequested(TextualMessage):
     def __init__(self, ticket: ApprovalTicket) -> None:
         super().__init__()
         self.ticket = ticket
+
+
+class UiApprovalNotice(TextualMessage):
+    """工作线程投递的审批提示：命中长期授权或未能持久化。"""
+
+    def __init__(self, message: str, transcript: Transcript) -> None:
+        super().__init__()
+        self.message = message
+        self.transcript = transcript
 
 
 class _StreamEventBuffer:
@@ -272,6 +282,17 @@ class PorryTui(App[None]):
     ) -> Callable[[ApprovalRequest], ApprovalDecision]:
         """交给工具层的审批回调，工作线程里会阻塞到界面给出决定。"""
         return self._bridge.request
+
+    @property
+    def approval_notice_callback(self) -> Callable[[str], None]:
+        """交给运行时装配的审批提示回调，工作线程里投递给对话区。"""
+
+        def notify(message: str) -> None:
+            if self._stream_buffer is not None:
+                self._stream_buffer.flush()
+            self.post_message(UiApprovalNotice(message, self._transcript))
+
+        return notify
 
     def attach_runtime(self, runtime: Runtime) -> None:
         self._runtime = runtime
@@ -683,6 +704,11 @@ class PorryTui(App[None]):
             return
         self._open_approval_screen(message.ticket)
 
+    def on_ui_approval_notice(self, message: UiApprovalNotice) -> None:
+        if self._resources_closed:
+            return
+        message.transcript.add_notice(message.message)
+
     def _open_approval_screen(self, ticket: ApprovalTicket) -> None:
         if self._state in {"exiting", "cancelling"}:
             self._bridge.resolve(
@@ -790,7 +816,9 @@ class PorryTui(App[None]):
         self.close_resources()
 
 
-def run_tui(settings: Settings) -> int:
+def run_tui(
+    settings: Settings, *, approval_store: ApprovalStore | None = None
+) -> int:
     """组装运行时并启动终端界面；组装失败时把异常抛给调用方。"""
     app = PorryTui(settings)
     app.attach_runtime(
@@ -798,6 +826,8 @@ def run_tui(settings: Settings) -> int:
             settings,
             confirm_bash=app.command_approval_callback,
             should_stop=app.stop_signal,
+            approval_store=approval_store if approval_store is not None else ApprovalStore(),
+            on_approval_notice=app.approval_notice_callback,
         )
     )
     try:
