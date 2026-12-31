@@ -87,3 +87,38 @@ def test_file_logging_rotates_at_size_limit(restore_logging, monkeypatch, tmp_pa
     assert log_path.is_file()
     assert (tmp_path / "tui.jsonl.1").is_file()
     assert log_path.stat().st_size <= 300
+
+
+def test_log_redaction_uses_core_rules(restore_logging, tmp_path):
+    """日志侧不再自带正则：没有进程内敏感值时，结果必须与核心库完全一致。"""
+    log_path = tmp_path / "tui.jsonl"
+    setup_logging("INFO", stream=None, log_path=log_path)
+    logger = logging.getLogger("porryagent.test")
+
+    logger.info("env MY_TOKEN=abc123456 pwd=hunter2hunter2")
+    logger.info("run tool --password hunter2hunter2")
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+
+    content = log_path.read_text(encoding="utf-8")
+    assert "abc123456" not in content
+    assert "hunter2hunter2" not in content
+    assert logging_setup._redact_text("MY_TOKEN=abc123456", ()) == "MY_TOKEN=[已脱敏]"
+
+
+def test_log_redacts_process_secret_value_without_pattern(
+    restore_logging, monkeypatch, tmp_path
+):
+    """值级脱敏仍独立生效：规则命不中的裸值也要遮盖。"""
+    secret = "plain-value-no-pattern-987"
+    monkeypatch.setenv("MY_CREDENTIAL", secret)
+    log_path = tmp_path / "tui.jsonl"
+    setup_logging("INFO", stream=None, log_path=log_path)
+
+    logging.getLogger("porryagent.test").info("连接失败：%s", secret)
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+
+    content = log_path.read_text(encoding="utf-8")
+    assert secret not in content
+    assert "[已脱敏]" in content

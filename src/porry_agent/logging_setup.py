@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import sys
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -13,7 +12,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import TextIO
 
-REDACTED = "[已脱敏]"
+from porry_agent.redaction import REDACTED, redact_text
+
 LOG_FILE_MAX_BYTES = 2_000_000
 LOG_FILE_BACKUP_COUNT = 3
 
@@ -28,33 +28,7 @@ _SENSITIVE_ENV_MARKERS = (
     "PASSWD",
     "CREDENTIAL",
 )
-_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?"
-    r"(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
-    re.DOTALL,
-)
-_AUTHORIZATION_RE = re.compile(
-    r"(?i)(\bauthorization\b[\"']?\s*[:=]\s*)"
-    r"(?:\"(?:bearer|basic)\s+[^\"]+\"|'(?:bearer|basic)\s+[^']+'"
-    r"|(?:bearer|basic)\s+[^\s,;]+|[^\s,;]+)"
-)
-_SENSITIVE_ASSIGNMENT_RE = re.compile(
-    r"(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token"
-    r"|token|secret|client[_-]?secret|password|passwd)\b[\"']?\s*[:=]\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
-)
-_URL_CREDENTIALS_RE = re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@")
-_JWT_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
-)
-_TOKEN_PREFIX_RE = re.compile(
-    r"(?<![A-Za-z0-9])"
-    r"(?:sk-[A-Za-z0-9_-]{8,}|sk_live_[A-Za-z0-9]{16,}"
-    r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}"
-    r"|(?:AKIA|ASIA)[0-9A-Z]{16})"
-    r"(?![A-Za-z0-9])"
-)
+
 _RECORD_FIELDS = frozenset(logging.makeLogRecord({}).__dict__) | {"message", "asctime"}
 
 
@@ -69,14 +43,10 @@ def _secret_values() -> tuple[str, ...]:
 
 
 def _redact_text(text: str, secrets: Iterable[str]) -> str:
+    """先按值替换当前进程的敏感环境变量值，再套用核心库的脱敏规则。"""
     for secret in secrets:
         text = text.replace(secret, REDACTED)
-    text = _PRIVATE_KEY_RE.sub("[已脱敏私钥]", text)
-    text = _AUTHORIZATION_RE.sub(lambda match: match.group(1) + REDACTED, text)
-    text = _SENSITIVE_ASSIGNMENT_RE.sub(lambda match: match.group(1) + REDACTED, text)
-    text = _URL_CREDENTIALS_RE.sub(lambda match: match.group(1) + REDACTED + "@", text)
-    text = _JWT_RE.sub(REDACTED, text)
-    return _TOKEN_PREFIX_RE.sub(REDACTED, text)
+    return redact_text(text)
 
 
 def _redact_payload(value: object, secrets: Iterable[str]) -> object:
