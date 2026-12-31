@@ -1115,3 +1115,34 @@ porry_agent/approval.py，命令行与终端界面共用；命令行无法识别
 被否方案：命令行继续用 y/N（长期授权与拒绝说明在命令行不可达）；两处各写一份选项文案（必然漂移）；无
 效输入循环重试直到合法（交互成本高于直接拒绝并提示，且自动化管道会被卡住）；无效输入按放行处理（静默
 扩大权限）；把选项做成按钮而不是编号键（终端下键盘选择更可靠，按钮在窄终端会占更多行）。
+
+## 2026-12-31 配置来源层自管 .env 键名与归因，解析层仍交给 pydantic
+
+背景：配置此前整条链路交给 pydantic-settings，包括 .env 的读取与未知 key 判定。实测它的规则是「.env
+里任何去掉前缀后不匹配已声明字段的 key 都算 extra_forbidden」，于是别的工具写进同一个 .env 的
+OPENLUX_API_KEY、FOO 会让本项目直接拒绝启动；报错把 pydantic 加工过的 loc 与英文 msg 原样端出，出现
+PORRY_AGENT_PORRY_AGENT_FOO 这类双前缀，且没有行号与拼写建议的插脚点。根因是 extra 只有一个开关，
+无法按来源区分「未知 key 来自 .env」与「未知参数来自调用方」。
+
+决定：来源层自己实现——用 dotenv.parser.parse_stream 一次拿到 key、value 与行号，只认 PORRY_AGENT_
+前缀的 key，其余 key 一律忽略；带前缀但不认识的 key 报错，给出文件路径、行号、拼写建议（difflib）、
+支持项与「请删除或改名」，多个未知 key 全部列出，只打 key 名与行号不打值；.env、环境变量、命令行参
+数按此顺序显式覆盖，每个值记录来源，取值不合法时归因到「.env 第 N 行」「环境变量 X」「命令行参数 x」；
+解析层不变，仍由 Settings 做类型校验，Settings 类未改动，直接实例化仍读环境变量；pyproject.toml 显
+式声明 python-dotenv。
+
+理由：.env 常被多个工具共用，本项目没有管辖别人 key 的立场，忽略非前缀 key 与「环境变量里未知 key 不
+报错」的既有行为一致。显式合并让优先级（命令行参数 > 环境变量 > .env > 默认值）写在代码里可读可测，
+不依赖 pydantic-settings 内部的 source 排序。行号与拼写建议只有在拿到原始 key 与行号时才可能给出，
+这是把来源层拿过来的直接收益。实测对照：.env 含 OPENLUX_API_KEY 与 FOO 时改前拒绝启动、改后正常启动；
+拼错的 PORRY_AGENT_MODLE 改前报 PORRY_AGENT_PORRY_AGENT_MODLE 取值不合法：Extra inputs are not
+permitted，改后报「.env 含未知配置项 PORRY_AGENT_MODLE（第 1 行），是不是想写 PORRY_AGENT_MODEL？」
+并附支持项；.env 里 max_turns=0 改后归因到「第 2 行的 PORRY_AGENT_MAX_TURNS」。全量 807 passed
+（改前 791，净增 16），ruff 全绿；真实模型在仓库根目录（.env 两行均为无等号 key）启动正常，
+turns=1 stop=completed。
+
+被否方案：继续用 pydantic 的 _env_file 并在外部补一层文案修补（未知 key 的判定仍在 pydantic 手里，
+非前缀 key 仍会拦住启动，行号与建议无从插入）；用 _extra="ignore" 放宽（实测该参数自身被当成 extra
+字段报错，且会让调用方的未知参数被静默忽略）；自定义 PydanticBaseSettingsSource 子类（依赖
+pydantic-settings 的内部协议与内部属性，版本升级易碎，而显式合并只用标准库与公开 API）；把来源层抽成
+独立模块（当前只有一个消费方，按工程约束不提前抽象）。

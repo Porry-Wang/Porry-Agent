@@ -9,6 +9,7 @@ authors = [{ name = "porry" }]
 dependencies = [
     "pydantic>=2.7,<3",
     "pydantic-settings>=2.3,<3",
+    "python-dotenv>=1.0,<2",
     "tiktoken>=0.7,<1",
     "httpx2>=2.16.2",
     "openai>=3.57,<4",
