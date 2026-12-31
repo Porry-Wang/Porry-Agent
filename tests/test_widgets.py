@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ from textual.pilot import Pilot
 from textual.widgets import Button, Collapsible, Markdown, Static, TextArea
 
 from porry_agent.approval import (
+    ApprovalDecision,
     ApprovalRequest,
     BashApprovalRequest,
     WriteApprovalRequest,
@@ -31,11 +33,13 @@ from porryagent_app.widgets import (
     _tail_window,
 )
 
-REQUEST = BashApprovalRequest(tool_name="Bash", command="git status", cwd=".")
+REQUEST = BashApprovalRequest(
+    tool_name="Bash", command="git status", cwd="/workspace/project"
+)
 WRITE_REQUEST = WriteApprovalRequest(
     tool_name="write_file",
     target="hello.txt",
-    cwd=".",
+    cwd="/workspace/project",
     summary="新建 hello.txt，共 19 字节。",
     diff="--- /dev/null\n+++ hello.txt\n@@ -0,0 +1,2 @@\n+Hello World\n+second",
 )
@@ -62,16 +66,34 @@ class _WidgetsHost(App):
 
 
 class _ApprovalHost(App):
-    def __init__(self, request: ApprovalRequest = REQUEST) -> None:
+    def __init__(
+        self,
+        request: ApprovalRequest = REQUEST,
+        *,
+        request_id: str = "",
+        on_confirmed: Callable[[str], bool] | None = None,
+        on_abandoned: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__()
         self.result: object = None
         self._request = request
+        self._request_id = request_id
+        self._on_confirmed = on_confirmed
+        self._on_abandoned = on_abandoned
 
     def compose(self) -> ComposeResult:
         yield Button("打开", id="open")
 
     def on_mount(self) -> None:
-        self.push_screen(ApprovalScreen(self._request), self._record)
+        self.push_screen(
+            ApprovalScreen(
+                self._request,
+                request_id=self._request_id,
+                on_confirmed=self._on_confirmed,
+                on_abandoned=self._on_abandoned,
+            ),
+            self._record,
+        )
 
     def _record(self, result: object) -> None:
         self.result = result
@@ -1297,7 +1319,7 @@ async def test_approval_screen_shows_request_without_sandbox_warning():
         dialog = pilot.app.screen.query_one("#approval-dialog")
         text = " ".join(_plain(widget) for widget in dialog.query(Static))
 
-        assert "工作目录：." in text
+        assert "工作目录：/workspace/project" in text
         assert "工具：Bash" in text
         assert "git status" in text
         assert "('git', 'status')" not in text
@@ -1328,7 +1350,7 @@ async def test_approval_screen_shows_raw_command_and_purpose():
     request = BashApprovalRequest(
         tool_name="Bash",
         command="rm -rf build && pytest -q",
-        cwd=".",
+        cwd="/workspace/project",
         description="清理构建产物后跑测试",
     )
     async with _ApprovalHost(request).run_test() as pilot:
@@ -1356,7 +1378,7 @@ async def test_approval_screen_omits_file_row_without_target():
     request = WriteApprovalRequest(
         tool_name="apply_patch",
         target="",
-        cwd=".",
+        cwd="/workspace/project",
         summary="新增 1 个文件，删除 1 个文件。",
         diff="*** Add File: new.txt\n+x",
     )
@@ -1377,7 +1399,7 @@ async def test_approval_screen_escape_denies():
         await pilot.press("escape")
         await pilot.pause()
 
-    assert app.result is False
+    assert app.result == ApprovalDecision(approved=False)
 
 
 @pytest.mark.asyncio
@@ -1391,7 +1413,7 @@ async def test_approval_screen_allow_selection_approves(keys):
             await pilot.press(key)
             await pilot.pause()
 
-    assert app.result is True
+    assert app.result == ApprovalDecision(approved=True)
 
 
 @pytest.mark.asyncio
@@ -1404,7 +1426,7 @@ async def test_approval_screen_deny_selection_denies(keys):
             await pilot.press(key)
             await pilot.pause()
 
-    assert app.result is False
+    assert app.result == ApprovalDecision(approved=False)
 
 
 @pytest.mark.asyncio
@@ -1425,14 +1447,52 @@ async def test_approval_screen_selection_returns_to_allow():
         await pilot.press("enter")
         await pilot.pause()
 
-    assert app.result is True
+    assert app.result == ApprovalDecision(approved=True)
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_denies_when_mount_confirmation_fails():
+    app = _ApprovalHost(request_id="ticket-1", on_confirmed=lambda _request_id: False)
+    async with app.run_test() as pilot:
+        for _ in range(3):
+            await pilot.pause()
+
+    assert app.result == ApprovalDecision(approved=False)
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_skips_abandoned_after_decision():
+    abandoned: list[str] = []
+    app = _ApprovalHost(on_abandoned=lambda: abandoned.append("yes"))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert app.result == ApprovalDecision(approved=True)
+    assert abandoned == []
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_reports_abandoned_when_popped_undecided():
+    abandoned: list[str] = []
+    app = _ApprovalHost(on_abandoned=lambda: abandoned.append("yes"))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.pop_screen()
+        await pilot.pause()
+
+    assert app.result is None
+    assert abandoned == ["yes"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", [(50, 20), (40, 12)])
 async def test_approval_screen_keeps_command_and_options_visible_when_narrow(size):
     request = BashApprovalRequest(
-        tool_name="Bash", command="rm -rf build && python -m build", cwd="."
+        tool_name="Bash",
+        command="rm -rf build && python -m build",
+        cwd="/workspace/project",
     )
     async with _ApprovalHost(request).run_test(size=size) as pilot:
         await pilot.pause()

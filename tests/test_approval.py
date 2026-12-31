@@ -2,10 +2,18 @@ import threading
 
 import pytest
 
-from porry_agent.approval import ApprovalRequest, BashApprovalRequest
+from porry_agent.approval import (
+    ApprovalDecision,
+    ApprovalRequest,
+    BashApprovalRequest,
+)
 from porryagent_app.approval import ApprovalBridge, ApprovalError
 
-REQUEST = BashApprovalRequest(tool_name="Bash", command="git status", cwd=".")
+REQUEST = BashApprovalRequest(
+    tool_name="Bash", command="git status", cwd="/workspace/project"
+)
+ALLOW = ApprovalDecision(approved=True)
+DENY = ApprovalDecision(approved=False)
 
 
 class _Recorder:
@@ -34,18 +42,13 @@ class _FlakyNotifier:
         self.notified.set()
 
 
-def _start(
-    bridge: ApprovalBridge,
-    request: ApprovalRequest = REQUEST,
-    *,
-    timeout_seconds: float | None = None,
-):
+def _start(bridge: ApprovalBridge, request: ApprovalRequest = REQUEST):
     """在后台线程发起一次审批请求，返回线程与结果容器。"""
     outcome: list[object] = []
 
     def run() -> None:
         try:
-            outcome.append(bridge.request(request, timeout_seconds=timeout_seconds))
+            outcome.append(bridge.request(request))
         except BaseException as exc:  # 测试要看到桥接实际抛了什么
             outcome.append(exc)
 
@@ -54,30 +57,56 @@ def _start(
     return thread, outcome
 
 
-def test_resolve_true_allows_request():
+def test_resolve_allow_returns_approved_decision():
     recorder = _Recorder()
     bridge = ApprovalBridge(on_request=recorder)
     thread, outcome = _start(bridge)
 
     assert recorder.notified.wait(5)
     assert recorder.requests == [REQUEST]
-    assert bridge.resolve(True) is True
+    assert bridge.resolve(ALLOW) is True
     thread.join(5)
 
     assert not thread.is_alive()
-    assert outcome == [True]
+    assert outcome == [ALLOW]
 
 
-def test_resolve_false_denies_request():
+def test_resolve_deny_returns_denied_decision():
     recorder = _Recorder()
     bridge = ApprovalBridge(on_request=recorder)
     thread, outcome = _start(bridge)
 
     assert recorder.notified.wait(5)
-    assert bridge.resolve(False) is True
+    assert bridge.resolve(DENY) is True
     thread.join(5)
 
-    assert outcome == [False]
+    assert outcome == [DENY]
+
+
+def test_decision_feedback_reaches_worker():
+    recorder = _Recorder()
+    bridge = ApprovalBridge(on_request=recorder)
+    thread, outcome = _start(bridge)
+
+    assert recorder.notified.wait(5)
+    decision = ApprovalDecision(approved=False, feedback="先跑测试")
+    assert bridge.resolve(decision) is True
+    thread.join(5)
+
+    assert outcome == [decision]
+
+
+def test_decision_persist_reaches_worker():
+    recorder = _Recorder()
+    bridge = ApprovalBridge(on_request=recorder)
+    thread, outcome = _start(bridge)
+
+    assert recorder.notified.wait(5)
+    decision = ApprovalDecision(approved=True, persist="user")
+    assert bridge.resolve(decision) is True
+    thread.join(5)
+
+    assert outcome == [decision]
 
 
 def test_close_denies_pending_request():
@@ -90,7 +119,7 @@ def test_close_denies_pending_request():
     thread.join(5)
 
     assert not thread.is_alive()
-    assert outcome == [False]
+    assert outcome == [DENY]
 
 
 def test_request_after_close_denies_without_blocking():
@@ -98,7 +127,7 @@ def test_request_after_close_denies_without_blocking():
     bridge = ApprovalBridge(on_request=recorder)
     bridge.close()
 
-    assert bridge.request(REQUEST) is False
+    assert bridge.request(REQUEST) == DENY
     assert recorder.requests == []
 
 
@@ -110,17 +139,17 @@ def test_second_concurrent_request_rejected():
     assert recorder.notified.wait(5)
     with pytest.raises(ApprovalError, match="已有待审批"):
         bridge.request(REQUEST)
-    assert bridge.resolve(False) is True
+    assert bridge.resolve(DENY) is True
     thread.join(5)
 
-    assert outcome == [False]
+    assert outcome == [DENY]
 
 
 def test_resolve_without_pending_is_ignored():
     bridge = ApprovalBridge()
 
-    assert bridge.resolve(True) is False
-    assert bridge.resolve(False) is False
+    assert bridge.resolve(ALLOW) is False
+    assert bridge.resolve(DENY) is False
 
 
 def test_stale_resolve_does_not_approve_next_request():
@@ -129,38 +158,39 @@ def test_stale_resolve_does_not_approve_next_request():
     thread, outcome = _start(bridge)
 
     assert recorder.notified.wait(5)
-    assert bridge.resolve(True) is True
+    assert bridge.resolve(ALLOW) is True
     thread.join(5)
-    assert outcome == [True]
+    assert outcome == [ALLOW]
 
-    assert bridge.resolve(True) is False
+    assert bridge.resolve(ALLOW) is False
 
     recorder.notified.clear()
     second, second_outcome = _start(bridge)
     assert recorder.notified.wait(5)
     second.join(0.2)
     assert second.is_alive()
-    assert bridge.resolve(False) is True
+    assert bridge.resolve(DENY) is True
     second.join(5)
 
-    assert second_outcome == [False]
+    assert second_outcome == [DENY]
 
 
-def test_timed_out_ticket_cannot_affect_next_request():
+def test_stale_request_id_cannot_affect_next_request():
     recorder = _Recorder()
-    bridge = ApprovalBridge(on_request=recorder, timeout_seconds=1)
-    first, first_outcome = _start(bridge, timeout_seconds=0.05)
+    bridge = ApprovalBridge(on_request=recorder)
+    first, first_outcome = _start(bridge)
 
     assert recorder.notified.wait(5)
     first_ticket = bridge.pending_ticket
     assert first_ticket is not None
+    assert bridge.resolve(DENY, request_id=first_ticket.request_id) is True
     first.join(5)
 
     assert not first.is_alive()
-    assert first_outcome == [False]
+    assert first_outcome == [DENY]
     assert bridge.pending_ticket is None
     assert bridge.confirm(first_ticket.request_id) is False
-    assert bridge.resolve(True, request_id=first_ticket.request_id) is False
+    assert bridge.resolve(ALLOW, request_id=first_ticket.request_id) is False
 
     recorder.notified.clear()
     second, second_outcome = _start(bridge)
@@ -169,15 +199,43 @@ def test_timed_out_ticket_cannot_affect_next_request():
     assert second_ticket is not None
     assert second_ticket.request_id != first_ticket.request_id
     assert bridge.confirm(first_ticket.request_id) is False
-    assert bridge.resolve(True, request_id=first_ticket.request_id) is False
+    assert bridge.resolve(ALLOW, request_id=first_ticket.request_id) is False
     second.join(0.1)
     assert second.is_alive()
     assert bridge.confirm(second_ticket.request_id) is True
-    assert bridge.resolve(True, request_id=second_ticket.request_id) is True
+    assert bridge.resolve(ALLOW, request_id=second_ticket.request_id) is True
     second.join(5)
 
     assert not second.is_alive()
-    assert second_outcome == [True]
+    assert second_outcome == [ALLOW]
+
+
+def test_allow_requires_mount_confirmation():
+    recorder = _Recorder()
+    bridge = ApprovalBridge(on_request=recorder)
+    thread, outcome = _start(bridge)
+
+    assert recorder.notified.wait(5)
+    ticket = bridge.pending_ticket
+    assert ticket is not None
+    assert bridge.resolve(ALLOW, request_id=ticket.request_id) is False
+    assert bridge.resolve(DENY, request_id=ticket.request_id) is True
+    thread.join(5)
+
+    assert outcome == [DENY]
+
+
+def test_confirm_rejects_unknown_request_id():
+    recorder = _Recorder()
+    bridge = ApprovalBridge(on_request=recorder)
+    thread, outcome = _start(bridge)
+
+    assert recorder.notified.wait(5)
+    assert bridge.confirm("not-a-ticket") is False
+    assert bridge.resolve(DENY) is True
+    thread.join(5)
+
+    assert outcome == [DENY]
 
 
 def test_notify_failure_does_not_block_and_frees_slot():
@@ -189,10 +247,10 @@ def test_notify_failure_does_not_block_and_frees_slot():
 
     thread, outcome = _start(bridge)
     assert notifier.notified.wait(5)
-    assert bridge.resolve(True) is True
+    assert bridge.resolve(ALLOW) is True
     thread.join(5)
 
-    assert outcome == [True]
+    assert outcome == [ALLOW]
 
 
 def test_close_after_decision_keeps_decision():
@@ -201,9 +259,9 @@ def test_close_after_decision_keeps_decision():
     thread, outcome = _start(bridge)
 
     assert recorder.notified.wait(5)
-    assert bridge.resolve(True) is True
+    assert bridge.resolve(ALLOW) is True
     bridge.close()
     thread.join(5)
 
-    assert outcome == [True]
-    assert bridge.request(REQUEST) is False
+    assert outcome == [ALLOW]
+    assert bridge.request(REQUEST) == DENY

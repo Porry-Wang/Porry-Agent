@@ -1,4 +1,5 @@
-from porry_agent.__main__ import main
+from porry_agent.__main__ import main, make_cli_approval
+from porry_agent.approval import ApprovalDecision, BashApprovalRequest
 from porry_agent.messages import Message, ToolCall
 from porry_agent.provider import MockProvider
 
@@ -193,3 +194,55 @@ def test_cli_write_approval_shows_target_summary_and_diff(
     assert "摘要：" in err
     assert "差异：" in err
     assert not (tmp_path / "note.txt").exists()
+
+
+def test_cli_approval_hides_cwd_at_workspace_root(monkeypatch, capsys):
+    approve = make_cli_approval("/workspace/project")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    decision = approve(
+        BashApprovalRequest(tool_name="Bash", command="ls", cwd="/workspace/project")
+    )
+
+    err = capsys.readouterr().err
+    assert decision == ApprovalDecision(approved=True)
+    assert "工具：Bash" in err
+    assert "工作目录" not in err
+
+
+def test_cli_approval_shows_relative_cwd(monkeypatch, capsys):
+    approve = make_cli_approval("/workspace/project")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    approve(
+        BashApprovalRequest(
+            tool_name="Bash", command="ls", cwd="/workspace/project/sub/dir"
+        )
+    )
+
+    assert "工作目录：sub/dir" in capsys.readouterr().err
+
+
+def test_cli_approval_flags_cwd_outside_workspace(monkeypatch, capsys):
+    approve = make_cli_approval("/workspace/project")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    approve(
+        BashApprovalRequest(tool_name="Bash", command="ls", cwd="/elsewhere")
+    )
+
+    assert "⚠ /elsewhere (outside workspace)" in capsys.readouterr().err
+
+
+def test_cli_approval_denies_on_eof(monkeypatch):
+    def boom(_prompt=""):
+        raise EOFError
+
+    approve = make_cli_approval("/workspace/project")
+    monkeypatch.setattr("builtins.input", boom)
+
+    decision = approve(
+        BashApprovalRequest(tool_name="Bash", command="ls", cwd="/workspace/project")
+    )
+
+    assert decision == ApprovalDecision(approved=False)

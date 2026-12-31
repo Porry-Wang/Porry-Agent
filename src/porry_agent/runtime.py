@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from porry_agent.approval import ApprovalHandler, ApprovalRequest
+from porry_agent.approval import ApprovalDecision, ApprovalHandler, ApprovalRequest
 from porry_agent.bash import Bash
 from porry_agent.cancellation import StopSignal
 from porry_agent.config import Settings
@@ -27,11 +27,11 @@ def make_bash_approval(
     confirm_bash 缺省则一律拒绝，不阻塞。
     """
 
-    def approve(request: ApprovalRequest) -> bool:
+    def approve(request: ApprovalRequest) -> ApprovalDecision:
         if settings.bash_approval == "allow":
-            return True
+            return ApprovalDecision(approved=True)
         if confirm_bash is None:
-            return False
+            return ApprovalDecision(approved=False)
         return confirm_bash(request)
 
     return approve
@@ -42,11 +42,11 @@ def make_write_approval(
 ) -> ApprovalHandler:
     """按配置生成文件写操作审批回调。"""
 
-    def approve(request: ApprovalRequest) -> bool:
+    def approve(request: ApprovalRequest) -> ApprovalDecision:
         if settings.write_approval == "allow":
-            return True
+            return ApprovalDecision(approved=True)
         if confirm_write is None:
-            return False
+            return ApprovalDecision(approved=False)
         return confirm_write(request)
 
     return approve

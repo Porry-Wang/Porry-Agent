@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
 
 
 @dataclass(frozen=True, kw_only=True)
 class ApprovalRequest:
-    """一次待审批工具调用的通用描述。"""
+    """一次待审批工具调用的通用描述；cwd 为执行位置的绝对路径。"""
 
     tool_name: str
-    cwd: str = "."
+    cwd: str
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -31,4 +33,33 @@ class WriteApprovalRequest(ApprovalRequest):
     diff: str = ""
 
 
-ApprovalHandler = Callable[[ApprovalRequest], bool]
+@dataclass(frozen=True, kw_only=True)
+class ApprovalDecision:
+    """一次审批结果：是否放行、是否写入长期授权、拒绝时用户给的说明。"""
+
+    approved: bool
+    persist: Literal["once", "user"] = "once"
+    feedback: str = ""
+
+
+ApprovalHandler = Callable[[ApprovalRequest], ApprovalDecision]
+
+
+def format_cwd(
+    request: ApprovalRequest, workspace_root: Path | str
+) -> tuple[str, bool]:
+    """审批展示用的工作目录文案，返回 (文案, 是否越界)。
+
+    cwd 位于工作区根时文案为空串，调用方据此不渲染这一行；
+    相对路径无法核对，按越界告警处理。
+    """
+    cwd = Path(request.cwd)
+    if not cwd.is_absolute():
+        return f"⚠ {request.cwd} (unverified)", True
+    try:
+        relative = cwd.relative_to(Path(workspace_root))
+    except ValueError:
+        return f"⚠ {cwd} (outside workspace)", True
+    if not relative.parts:
+        return "", False
+    return relative.as_posix(), False

@@ -15,6 +15,7 @@ from typing import TypeVar
 from pydantic import BaseModel
 
 from porry_agent.approval import (
+    ApprovalDecision,
     ApprovalHandler,
     BashApprovalRequest,
     WriteApprovalRequest,
@@ -552,9 +553,20 @@ def build_default_tools(
     bash_runtime = bash or Bash(root, should_stop=should_stop)
     task_commands: dict[str, str] = {}
 
+    def denied_message(base: str, decision: ApprovalDecision) -> str:
+        if decision.feedback:
+            return f"{base}\n用户说明：{decision.feedback}"
+        return base
+
     def require_write_approval(request: WriteApprovalRequest) -> None:
-        if approve_write is not None and not approve_write(request):
-            raise ToolError("permission_denied", "文件变更未获批准，未执行。")
+        if approve_write is None:
+            return
+        decision = approve_write(request)
+        if not decision.approved:
+            raise ToolError(
+                "permission_denied",
+                denied_message("文件变更未获批准，未执行。", decision),
+            )
 
     def read_file(args: dict) -> ToolResult:
         """分页读取文本文件，并把成功读取的路径记入版本账本。"""
@@ -821,7 +833,7 @@ def build_default_tools(
             WriteApprovalRequest(
                 tool_name="edit_file",
                 target=display_path,
-                cwd=".",
+                cwd=str(path.parent),
                 summary=f"编辑 {display_path}，替换 1 处。",
                 diff=_render_write_diff(display_path, text, updated),
             )
@@ -936,7 +948,7 @@ def build_default_tools(
             WriteApprovalRequest(
                 tool_name="write_file",
                 target=display_path,
-                cwd=".",
+                cwd=str(path.parent),
                 summary=(f"{action} {display_path}，共 {len(content_bytes)} 字节。"),
                 diff=_render_write_diff(display_path, previous_text, content),
             )
@@ -1017,7 +1029,7 @@ def build_default_tools(
                 WriteApprovalRequest(
                     tool_name="apply_patch",
                     target="",
-                    cwd=".",
+                    cwd=str(root),
                     summary=_summarize_write_patch(files),
                     diff=_truncate_write_text(
                         patch_text, MAX_WRITE_DIFF_CHARACTERS, "差异预览"
@@ -1137,19 +1149,21 @@ def build_default_tools(
             raise ToolError("invalid_args", "command 必须是非空字符串。")
         if "\x00" in raw_command:
             raise ToolError("invalid_args", "command 不能包含 NUL 字符。")
-        try:
-            cwd = bash_runtime.cwd.relative_to(root).as_posix() or "."
-        except ValueError:
-            cwd = str(bash_runtime.cwd)
         description = args.get("description", "")
         approval_request = BashApprovalRequest(
             tool_name="Bash",
             command=raw_command,
-            cwd=cwd,
+            cwd=str(bash_runtime.cwd),
             description=description if isinstance(description, str) else "",
         )
-        if approve_bash is None or not approve_bash(approval_request):
+        if approve_bash is None:
             raise ToolError("permission_denied", "命令未获批准，未执行。")
+        decision = approve_bash(approval_request)
+        if not decision.approved:
+            raise ToolError(
+                "permission_denied",
+                denied_message("命令未获批准，未执行。", decision),
+            )
         request = BashRequest(
             command=raw_command,
             description=args.get("description", ""),

@@ -13,7 +13,11 @@ from textual.containers import VerticalScroll
 from textual.events import Paste
 from textual.widgets import Collapsible, Markdown, Static, TextArea
 
-from porry_agent.approval import ApprovalRequest, BashApprovalRequest
+from porry_agent.approval import (
+    ApprovalDecision,
+    ApprovalRequest,
+    BashApprovalRequest,
+)
 from porry_agent.bash import Bash
 from porry_agent.config import Settings
 from porry_agent.messages import Message, ToolCall
@@ -26,10 +30,9 @@ from porry_agent.tools import (
     build_default_tools,
     make_executor,
 )
-from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS, ApprovalBridge
+from porryagent_app.approval import ApprovalBridge
 from porryagent_app.tui import (
     APPROVAL_OPEN_FAILED_NOTICE,
-    APPROVAL_TIMEOUT_NOTICE,
     CANCEL_NOTICE,
     CLEAR_BUSY_NOTICE,
     CLEAR_NOTICE,
@@ -55,7 +58,11 @@ from porryagent_app.widgets import (
     redact_text,
 )
 
-REQUEST = BashApprovalRequest(tool_name="Bash", command="git status", cwd=".")
+REQUEST = BashApprovalRequest(
+    tool_name="Bash", command="git status", cwd="/workspace/project"
+)
+ALLOW = ApprovalDecision(approved=True)
+DENY = ApprovalDecision(approved=False)
 
 
 class _ScriptedProvider:
@@ -120,7 +127,6 @@ def make_app(monkeypatch, tmp_path):
         provider,
         *,
         max_turns: int = 5,
-        approval_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
         write_approval: Literal["confirm", "allow"] = "confirm",
     ):
         monkeypatch.setattr(
@@ -137,7 +143,7 @@ def make_app(monkeypatch, tmp_path):
             workspace_root=tmp_path,
             write_approval=write_approval,
         )
-        app = PorryTui(settings, approval_timeout_seconds=approval_timeout_seconds)
+        app = PorryTui(settings)
         runtime = build_runtime(
             settings,
             confirm_bash=app.command_approval_callback,
@@ -204,7 +210,9 @@ async def _wait_process_children(app, pilot, selector: str, expected: int) -> No
 
 
 def _approval_tool(
-    app: PorryTui, decisions: list[bool], request: ApprovalRequest = REQUEST
+    app: PorryTui,
+    decisions: list[ApprovalDecision],
+    request: ApprovalRequest = REQUEST,
 ) -> ToolSpec:
     """走一次界面审批的测试工具，把决定记进 decisions。"""
 
@@ -260,7 +268,7 @@ def test_command_executor_reports_output_artifact(tmp_path):
     try:
         tools = build_default_tools(
             tmp_path,
-            approve_bash=lambda request: True,
+            approve_bash=lambda request: ALLOW,
             bash=bash,
         )
         seen: list[ToolResult] = []
@@ -296,7 +304,7 @@ def _two_tool_reply() -> Message:
 
 
 def _start_bridge_request(bridge: ApprovalBridge):
-    outcome: list[bool] = []
+    outcome: list[ApprovalDecision] = []
 
     def run() -> None:
         outcome.append(bridge.request(REQUEST))
@@ -345,16 +353,6 @@ def test_redact_text_covers_common_secret_shapes():
     assert "MONKEY=banana" in redacted
 
 
-def test_approval_bridge_times_out_without_ui_confirmation():
-    bridge = ApprovalBridge(timeout_seconds=0.05)
-    thread, outcome = _start_bridge_request(bridge)
-    thread.join(1)
-
-    assert not thread.is_alive()
-    assert outcome == [False]
-    assert bridge.pending_ticket is None
-
-
 def test_approval_bridge_requires_confirmation_and_matching_request_id():
     notified = threading.Event()
     bridge = ApprovalBridge(on_request=lambda _: notified.set())
@@ -364,14 +362,14 @@ def test_approval_bridge_requires_confirmation_and_matching_request_id():
     ticket = bridge.pending_ticket
     assert ticket is not None
     assert ticket.request_id
-    assert bridge.resolve(True, request_id="stale-request") is False
-    assert bridge.resolve(True, request_id=ticket.request_id) is False
+    assert bridge.resolve(ALLOW, request_id="stale-request") is False
+    assert bridge.resolve(ALLOW, request_id=ticket.request_id) is False
     assert bridge.confirm(ticket.request_id) is True
-    assert bridge.resolve(True, request_id=ticket.request_id) is True
+    assert bridge.resolve(ALLOW, request_id=ticket.request_id) is True
     thread.join(5)
 
     assert not thread.is_alive()
-    assert outcome == [True]
+    assert outcome == [ALLOW]
 
 
 def test_approval_bridge_deny_can_resolve_before_confirmation():
@@ -382,11 +380,11 @@ def test_approval_bridge_deny_can_resolve_before_confirmation():
     assert notified.wait(5)
     ticket = bridge.pending_ticket
     assert ticket is not None
-    assert bridge.resolve(False, request_id=ticket.request_id) is True
+    assert bridge.resolve(DENY, request_id=ticket.request_id) is True
     thread.join(5)
 
     assert not thread.is_alive()
-    assert outcome == [False]
+    assert outcome == [DENY]
 
 
 def test_approval_bridge_stale_id_cannot_deny_next_request():
@@ -397,23 +395,23 @@ def test_approval_bridge_stale_id_cannot_deny_next_request():
     first_ticket = bridge.pending_ticket
     assert first_ticket is not None
     assert bridge.confirm(first_ticket.request_id) is True
-    assert bridge.resolve(True, request_id=first_ticket.request_id) is True
+    assert bridge.resolve(ALLOW, request_id=first_ticket.request_id) is True
     first.join(5)
-    assert first_outcome == [True]
+    assert first_outcome == [ALLOW]
 
     notified.clear()
     second, second_outcome = _start_bridge_request(bridge)
     assert notified.wait(5)
     second_ticket = bridge.pending_ticket
     assert second_ticket is not None
-    assert bridge.resolve(False, request_id=first_ticket.request_id) is False
+    assert bridge.resolve(DENY, request_id=first_ticket.request_id) is False
     second.join(0.1)
     assert second.is_alive()
-    assert bridge.resolve(False, request_id=second_ticket.request_id) is True
+    assert bridge.resolve(DENY, request_id=second_ticket.request_id) is True
     second.join(5)
 
     assert not second.is_alive()
-    assert second_outcome == [False]
+    assert second_outcome == [DENY]
 
 
 def test_stream_buffer_coalesces_high_frequency_fragments(monkeypatch):
@@ -1241,7 +1239,7 @@ async def test_max_turns_shows_notice(make_app):
 
 @pytest.mark.asyncio
 async def test_approval_allow_runs_tool(make_app):
-    decisions: list[bool] = []
+    decisions: list[ApprovalDecision] = []
     provider = _ScriptedProvider(
         [
             Message(
@@ -1271,7 +1269,7 @@ async def test_approval_allow_runs_tool(make_app):
         await _wait_until(pilot, lambda: app.state == "idle")
         await _wait_process_children(app, pilot, ".tool", 1)
 
-        assert decisions == [True]
+        assert decisions == [ALLOW]
         assert composer.display is True
         assert app.query_one("#shortcuts", Static).display is True
         assert "[工具] needs_approval {} [成功] 已处理" in _process_text(app)
@@ -1279,7 +1277,7 @@ async def test_approval_allow_runs_tool(make_app):
 
 @pytest.mark.asyncio
 async def test_approval_escape_denies(make_app):
-    decisions: list[bool] = []
+    decisions: list[ApprovalDecision] = []
     provider = _ScriptedProvider(
         [
             Message(
@@ -1299,7 +1297,7 @@ async def test_approval_escape_denies(make_app):
         await pilot.press("escape")
         await _wait_until(pilot, lambda: app.state == "idle")
 
-        assert decisions == [False]
+        assert decisions == [DENY]
         assert app.query_one(Composer).display is True
 
 
@@ -1518,13 +1516,13 @@ async def test_apply_patch_delete_and_add_require_batch_preview(make_app, tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_long_command_approval_is_scrollable_and_counted_down(make_app):
+async def test_long_command_approval_is_scrollable(make_app):
     long_request = BashApprovalRequest(
         tool_name="Bash",
         command="python -c \"print('" + "x" * 2000 + "')\" 'a b' 'quote\"value'",
-        cwd=".",
+        cwd="/workspace/project",
     )
-    decisions: list[bool] = []
+    decisions: list[ApprovalDecision] = []
     provider = _ScriptedProvider(
         [
             Message(
@@ -1548,7 +1546,7 @@ async def test_long_command_approval_is_scrollable_and_counted_down(make_app):
         command = screen.query_one("#approval-command", Static).content.plain
         assert command == long_request.command
         assert len(command) > 600
-        assert "剩余" in screen.query_one("#approval-countdown", Static).content.plain
+        assert len(screen.query("#approval-countdown")) == 0
         preview = screen.query_one("#approval-preview")
         assert preview.styles.max_height is not None
         assert preview.region.height <= 14
@@ -1568,14 +1566,14 @@ async def test_long_command_approval_is_scrollable_and_counted_down(make_app):
 
         await pilot.press("2")
         await _wait_until(pilot, lambda: app.state == "idle")
-        assert decisions == [False]
+        assert decisions == [DENY]
 
 
 @pytest.mark.asyncio
 async def test_command_approval_preview_is_redacted(make_app):
     secret = "sk-test-123456789"
     request = BashApprovalRequest(
-        tool_name="Bash", command=f"agent --token {secret}", cwd="."
+        tool_name="Bash", command=f"agent --token {secret}", cwd="/workspace/project"
     )
     provider = _ScriptedProvider(
         [
@@ -1605,8 +1603,8 @@ async def test_command_approval_preview_is_redacted(make_app):
 
 
 @pytest.mark.asyncio
-async def test_approval_timeout_denies_and_returns_idle(make_app):
-    decisions: list[bool] = []
+async def test_approval_window_unmounted_undecided_denies(make_app):
+    decisions: list[ApprovalDecision] = []
     provider = _ScriptedProvider(
         [
             Message(
@@ -1617,32 +1615,28 @@ async def test_approval_timeout_denies_and_returns_idle(make_app):
             Message(role="assistant", content="完成"),
         ]
     )
-    app, runtime = make_app(provider, approval_timeout_seconds=0.5)
+    app, runtime = make_app(provider)
     runtime.tools["needs_approval"] = _approval_tool(app, decisions)
     async with app.run_test() as pilot:
-        _type(app, "等待审批超时")
+        _type(app, "审批窗口被卸载")
         await pilot.press("enter")
         await _wait_until(pilot, lambda: app.state == "awaiting_approval")
-        started_at = time.monotonic()
+        assert isinstance(app.screen, ApprovalScreen)
 
-        await _wait_until(
-            pilot,
-            lambda: f"[提示] {APPROVAL_TIMEOUT_NOTICE}" in _entries(app),
-            timeout=3,
-        )
+        app.pop_screen()
         await _wait_until(
             pilot,
             lambda: app.state == "idle" and not isinstance(app.screen, ApprovalScreen),
         )
 
-        assert time.monotonic() - started_at < 2
-        assert decisions == [False]
+        assert decisions == [DENY]
+        assert app.query_one(Composer).display is True
         assert provider.close_count == 0
 
 
 @pytest.mark.asyncio
 async def test_approval_open_failure_denies_and_finishes_turn(make_app, monkeypatch):
-    decisions: list[bool] = []
+    decisions: list[ApprovalDecision] = []
     provider = _ScriptedProvider(
         [
             Message(
@@ -1671,7 +1665,7 @@ async def test_approval_open_failure_denies_and_finishes_turn(make_app, monkeypa
             lambda: app.state == "idle" and len(provider.requests) == 2,
         )
 
-        assert decisions == [False]
+        assert decisions == [DENY]
         assert f"[提示] {APPROVAL_OPEN_FAILED_NOTICE}" in _entries(app)
         assert not isinstance(app.screen, ApprovalScreen)
         assert app._history[-1].content == "完成"
@@ -1679,7 +1673,7 @@ async def test_approval_open_failure_denies_and_finishes_turn(make_app, monkeypa
 
 @pytest.mark.asyncio
 async def test_stale_approval_callback_keeps_next_request_state(make_app, monkeypatch):
-    decisions: list[bool] = []
+    decisions: list[ApprovalDecision] = []
     provider = _ScriptedProvider(
         [
             Message(
@@ -1723,7 +1717,7 @@ async def test_stale_approval_callback_keeps_next_request_state(make_app, monkey
         second_screen = app.screen
         assert second_ticket is not None
 
-        callbacks[0](True)
+        callbacks[0](ALLOW)
         await pilot.pause()
 
         assert app.state == "awaiting_approval"
@@ -1733,13 +1727,13 @@ async def test_stale_approval_callback_keeps_next_request_state(make_app, monkey
         await pilot.press("2")
         await _wait_until(pilot, lambda: app.state == "idle")
 
-        assert decisions == [False, False]
+        assert decisions == [DENY, DENY]
         assert app._history[-1].content == "完成"
 
 
 @pytest.mark.asyncio
 async def test_exit_during_approval_denies_and_closes(make_app):
-    decisions: list[bool] = []
+    decisions: list[ApprovalDecision] = []
     provider = _ScriptedProvider(
         [
             Message(
@@ -1758,7 +1752,7 @@ async def test_exit_during_approval_denies_and_closes(make_app):
         await pilot.press("ctrl+q")
         await _wait_until(pilot, lambda: provider.close_count == 1)
 
-        assert decisions == [False]
+        assert decisions == [DENY]
         assert len(provider.requests) == 1
         assert not any(entry.startswith("[错误]") for entry in _entries(app))
 
@@ -1813,7 +1807,7 @@ async def test_escape_cancels_turn_and_allows_next_turn(make_app):
 
 @pytest.mark.asyncio
 async def test_escape_during_approval_denies_without_cancelling_turn(make_app):
-    decisions: list[bool] = []
+    decisions: list[ApprovalDecision] = []
     provider = _ScriptedProvider(
         [
             Message(
@@ -1833,7 +1827,7 @@ async def test_escape_during_approval_denies_without_cancelling_turn(make_app):
         await pilot.press("escape")
         await _wait_until(pilot, lambda: app.state == "idle")
 
-        assert decisions == [False]
+        assert decisions == [DENY]
         assert app.query_one(Composer).display is True
         assert len(provider.requests) == 2
         assert f"[提示] {CANCEL_NOTICE}" not in _entries(app)
@@ -1948,7 +1942,7 @@ async def test_ctrl_c_during_approval_does_not_cancel_or_deny(make_app, monkeypa
         "porryagent_app.tui.copy_to_system_clipboard",
         lambda text: copied.append(text) or True,
     )
-    decisions: list[bool] = []
+    decisions: list[ApprovalDecision] = []
     provider = _ScriptedProvider(
         [
             Message(
@@ -2163,7 +2157,7 @@ async def test_unmount_releases_runtime_without_exit_request(make_app):
 
 @pytest.mark.asyncio
 async def test_crash_during_approval_releases_resources(make_app):
-    decisions: list[bool] = []
+    decisions: list[ApprovalDecision] = []
     provider = _ScriptedProvider(
         [
             Message(
@@ -2188,7 +2182,7 @@ async def test_crash_during_approval_releases_resources(make_app):
             await pilot.pause()
             await asyncio.sleep(0.2)
 
-    assert decisions == [False]
+    assert decisions == [DENY]
     assert provider.close_count == 1
 
 
@@ -2282,7 +2276,7 @@ async def test_approval_request_denied_immediately_when_ui_closed(make_app):
     provider = _ScriptedProvider([])
     app, _ = make_app(provider)
     app.close_resources()
-    decisions: list[bool] = []
+    decisions: list[ApprovalDecision] = []
 
     thread = threading.Thread(
         target=lambda: decisions.append(app.command_approval_callback(REQUEST))
@@ -2291,7 +2285,7 @@ async def test_approval_request_denied_immediately_when_ui_closed(make_app):
     thread.join(timeout=5)
 
     assert not thread.is_alive()
-    assert decisions == [False]
+    assert decisions == [DENY]
 
 
 @pytest.mark.asyncio

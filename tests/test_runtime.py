@@ -1,11 +1,24 @@
 import pytest
 
-from porry_agent.approval import BashApprovalRequest
+from porry_agent.approval import (
+    ApprovalDecision,
+    BashApprovalRequest,
+    WriteApprovalRequest,
+)
 from porry_agent.config import Settings, load_settings
 from porry_agent.provider import MockProvider, ProviderError
-from porry_agent.runtime import build_runtime, make_bash_approval
+from porry_agent.runtime import (
+    build_runtime,
+    make_bash_approval,
+    make_write_approval,
+)
 
-REQUEST = BashApprovalRequest(tool_name="Bash", command="git status", cwd=".")
+REQUEST = BashApprovalRequest(
+    tool_name="Bash", command="git status", cwd="/workspace/project"
+)
+WRITE_REQUEST = WriteApprovalRequest(
+    tool_name="write_file", cwd="/workspace/project", target="a.txt"
+)
 
 
 class _FakeBash:
@@ -22,36 +35,69 @@ def test_allow_policy_skips_confirm():
     asked: list[BashApprovalRequest] = []
     approve = make_bash_approval(
         Settings(model="mock", bash_approval="allow"),
-        lambda request: asked.append(request) or True,
+        lambda request: asked.append(request) or ApprovalDecision(approved=True),
     )
 
-    assert approve(REQUEST) is True
+    assert approve(REQUEST) == ApprovalDecision(approved=True)
     assert asked == []
 
 
 def test_confirm_policy_asks_confirm_bash():
     asked: list[BashApprovalRequest] = []
     approve = make_bash_approval(
-        Settings(model="mock"), lambda request: asked.append(request) or False
+        Settings(model="mock"),
+        lambda request: asked.append(request) or ApprovalDecision(approved=False),
     )
 
-    assert approve(REQUEST) is False
+    assert approve(REQUEST) == ApprovalDecision(approved=False)
     assert asked == [REQUEST]
     assert asked[0].command == "git status"
-    assert asked[0].cwd == "."
+    assert asked[0].cwd == "/workspace/project"
+
+
+def test_confirm_policy_passes_through_decision():
+    decision = ApprovalDecision(approved=False, feedback="先跑测试")
+    approve = make_bash_approval(Settings(model="mock"), lambda request: decision)
+
+    assert approve(REQUEST) is decision
 
 
 def test_confirm_policy_without_confirm_bash_denies():
     approve = make_bash_approval(Settings(model="mock"), None)
 
-    assert approve(REQUEST) is False
+    assert approve(REQUEST) == ApprovalDecision(approved=False)
+
+
+def test_write_allow_policy_skips_confirm():
+    asked: list[WriteApprovalRequest] = []
+    approve = make_write_approval(
+        Settings(model="mock", write_approval="allow"),
+        lambda request: asked.append(request) or ApprovalDecision(approved=True),
+    )
+
+    assert approve(WRITE_REQUEST) == ApprovalDecision(approved=True)
+    assert asked == []
+
+
+def test_write_confirm_policy_without_callback_denies():
+    approve = make_write_approval(Settings(model="mock"), None)
+
+    assert approve(WRITE_REQUEST) == ApprovalDecision(approved=False)
+
+
+def test_write_confirm_policy_passes_through_decision():
+    decision = ApprovalDecision(approved=True, persist="user")
+    approve = make_write_approval(Settings(model="mock"), lambda request: decision)
+
+    assert approve(WRITE_REQUEST) is decision
 
 
 def test_build_runtime_wires_confirm_bash(tmp_path):
     asked: list[BashApprovalRequest] = []
     runtime = build_runtime(
         Settings(model="mock", workspace_root=tmp_path),
-        confirm_bash=lambda request: asked.append(request) or True,
+        confirm_bash=lambda request: asked.append(request)
+        or ApprovalDecision(approved=True),
     )
     try:
         result = runtime.tools["Bash"].handler({"command": "printf ok"})
@@ -64,7 +110,29 @@ def test_build_runtime_wires_confirm_bash(tmp_path):
     request = asked[0]
     assert isinstance(request, BashApprovalRequest)
     assert request.command == "printf ok"
-    assert request.cwd == "."
+    assert request.cwd == str(tmp_path)
+
+
+def test_build_runtime_wires_confirm_write(tmp_path):
+    asked: list[WriteApprovalRequest] = []
+    runtime = build_runtime(
+        Settings(model="mock", workspace_root=tmp_path),
+        confirm_write=lambda request: asked.append(request)
+        or ApprovalDecision(approved=True),
+    )
+    try:
+        result = runtime.tools["write_file"].handler(
+            {"path": "new.txt", "content": "hello"}
+        )
+    finally:
+        runtime.close()
+
+    assert result.ok is True
+    assert len(asked) == 1
+    request = asked[0]
+    assert isinstance(request, WriteApprovalRequest)
+    assert request.target == "new.txt"
+    assert request.cwd == str(tmp_path)
 
 
 def test_build_runtime_assembles_tools_provider_and_system():

@@ -21,12 +21,12 @@ from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Markdown, Rule, Static, TextArea
 
 from porry_agent.approval import (
+    ApprovalDecision,
     ApprovalRequest,
     BashApprovalRequest,
     WriteApprovalRequest,
 )
 from porry_agent.tools import ToolResult
-from porryagent_app.approval import DEFAULT_APPROVAL_TIMEOUT_SECONDS
 from porryagent_app.rendering import (
     make_markdown_parser,
     number_diff_lines,
@@ -1406,8 +1406,8 @@ class Composer(Vertical):
         self.query_one("#composer-input", TextArea).focus()
 
 
-class ApprovalScreen(ModalScreen[bool]):
-    """命令或文件变更审批窗口：默认选中允许，Esc 只拒绝当次审批，超时按拒绝关闭。"""
+class ApprovalScreen(ModalScreen[ApprovalDecision]):
+    """命令或文件变更审批窗口：默认选中允许，Esc 只拒绝当次审批。"""
 
     BINDINGS = [
         Binding("escape", "deny", "拒绝"),
@@ -1440,11 +1440,6 @@ class ApprovalScreen(ModalScreen[bool]):
         text-style: bold;
         text-wrap: nowrap;
         text-overflow: ellipsis;
-    }
-    ApprovalScreen #approval-countdown {
-        width: auto;
-        color: $text-muted;
-        text-wrap: nowrap;
     }
     ApprovalScreen #approval-rule {
         height: 1;
@@ -1519,24 +1514,18 @@ class ApprovalScreen(ModalScreen[bool]):
         request: ApprovalRequest,
         *,
         request_id: str = "",
-        deadline: float | None = None,
         on_confirmed: Callable[[str], bool] | None = None,
+        on_abandoned: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(request, (BashApprovalRequest, WriteApprovalRequest)):
             raise TypeError(f"不支持的审批请求类型：{type(request).__name__}")
         self._request = request
         self._request_id = request_id
-        self._deadline = (
-            time.monotonic() + DEFAULT_APPROVAL_TIMEOUT_SECONDS
-            if deadline is None
-            else deadline
-        )
         self._on_confirmed = on_confirmed
-        self._timer: Timer | None = None
+        self._on_abandoned = on_abandoned
         self._finished = False
         self._selected = 0
-        self.timed_out = False
 
     def compose(self) -> ComposeResult:
         request = self._request
@@ -1544,7 +1533,6 @@ class ApprovalScreen(ModalScreen[bool]):
         with Vertical(id="approval-dialog"):
             with Horizontal(id="approval-header"):
                 yield Static(Text("[审批] 需要授权"), id="approval-title")
-                yield Static(Text(""), id="approval-countdown")
             yield Rule(id="approval-rule")
             for widget_id, part in self._meta_parts():
                 yield Static(Text(part), id=widget_id)
@@ -1586,16 +1574,13 @@ class ApprovalScreen(ModalScreen[bool]):
         return tuple((widget_id, redact_text(text)) for widget_id, text in parts)
 
     def on_mount(self) -> None:
-        self._timer = self.set_interval(0.25, self._refresh_countdown)
         self._update_compact()
         self._refresh_options()
-        self._refresh_countdown()
         if self._finished:
             return
         if self._on_confirmed is not None and self._request_id:
             if not self._on_confirmed(self._request_id):
-                self.timed_out = True
-                self.call_after_refresh(self._finish, False)
+                self.call_after_refresh(self._finish, ApprovalDecision(approved=False))
 
     def on_resize(self, event: Resize) -> None:
         self._update_compact()
@@ -1607,9 +1592,9 @@ class ApprovalScreen(ModalScreen[bool]):
         self.set_class(height < TINY_APPROVAL_HEIGHT, "tiny")
 
     def on_unmount(self) -> None:
-        if self._timer is not None:
-            self._timer.stop()
-            self._timer = None
+        """窗口在未决时被卸载：交回决定权，避免工作线程永久阻塞。"""
+        if not self._finished and self._on_abandoned is not None:
+            self._on_abandoned()
 
     def _refresh_options(self) -> None:
         for index, (label, _) in enumerate(APPROVAL_OPTIONS):
@@ -1618,25 +1603,14 @@ class ApprovalScreen(ModalScreen[bool]):
             widget.update(Text(f" {marker} {index + 1}. {label}"))
             widget.set_class(index == self._selected, "selected")
 
-    def _refresh_countdown(self) -> None:
-        if self._finished:
-            return
-        remaining = max(0.0, self._deadline - time.monotonic())
-        self.query_one("#approval-countdown", Static).update(
-            Text(f"剩余 {remaining:.0f} 秒")
-        )
-        if remaining <= 0:
-            self.timed_out = True
-            self._finish(False)
+    def _decide(self, index: int) -> ApprovalDecision:
+        return ApprovalDecision(approved=APPROVAL_OPTIONS[index][1])
 
-    def _finish(self, approved: bool) -> None:
+    def _finish(self, decision: ApprovalDecision) -> None:
         if self._finished:
             return
         self._finished = True
-        if self._timer is not None:
-            self._timer.stop()
-            self._timer = None
-        self.dismiss(approved)
+        self.dismiss(decision)
 
     def action_move_selection(self, delta: int) -> None:
         self._selected = (self._selected + delta) % len(APPROVAL_OPTIONS)
@@ -1645,10 +1619,10 @@ class ApprovalScreen(ModalScreen[bool]):
     def action_choose(self, index: int) -> None:
         self._selected = index
         self._refresh_options()
-        self._finish(APPROVAL_OPTIONS[index][1])
+        self._finish(self._decide(index))
 
     def action_confirm(self) -> None:
-        self._finish(APPROVAL_OPTIONS[self._selected][1])
+        self._finish(self._decide(self._selected))
 
     def action_deny(self) -> None:
-        self._finish(False)
+        self._finish(ApprovalDecision(approved=False))

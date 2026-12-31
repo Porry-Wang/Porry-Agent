@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from porry_agent.approval import (
+    ApprovalDecision,
+    ApprovalHandler,
     ApprovalRequest,
     BashApprovalRequest,
     WriteApprovalRequest,
+    format_cwd,
 )
 from porry_agent.config import ConfigError, Settings, load_settings
 from porry_agent.logging_setup import setup_logging
@@ -17,6 +21,44 @@ from porry_agent.messages import ToolCall
 from porry_agent.provider import ProviderError
 from porry_agent.runtime import build_runtime
 from porry_agent.tools import make_executor
+
+
+def make_cli_approval(workspace_root: Path | str) -> ApprovalHandler:
+    """生成命令行审批回调：展示工具、目录与原文，读取 y/N 决定。
+
+    cwd 为工作区根时不渲染目录行；越界或无法核对时 format_cwd 自带告警前缀。
+    """
+
+    def confirm(request: ApprovalRequest) -> ApprovalDecision:
+        header = f"工具：{request.tool_name}"
+        cwd_text = format_cwd(request, workspace_root)[0]
+        if cwd_text:
+            header += f"｜工作目录：{cwd_text}"
+        print(header, file=sys.stderr)
+        if isinstance(request, BashApprovalRequest):
+            if request.description:
+                print(f"目的：{request.description}", file=sys.stderr)
+            print(f"命令：{request.command}", file=sys.stderr)
+            question = "允许执行该命令？[y/N] "
+        elif isinstance(request, WriteApprovalRequest):
+            if request.target:
+                print(f"文件：{request.target}", file=sys.stderr)
+            if request.summary:
+                print(f"摘要：{request.summary}", file=sys.stderr)
+            if request.diff:
+                print(f"差异：\n{request.diff}", file=sys.stderr)
+            print("写操作会修改工作区内的文件。", file=sys.stderr)
+            question = "允许应用该文件变更？[y/N] "
+        else:
+            raise TypeError(f"不支持的审批请求类型：{type(request).__name__}")
+        try:
+            answer = input(question)
+        except (EOFError, KeyboardInterrupt):
+            return ApprovalDecision(approved=False)
+        approved = answer.strip().lower() in {"y", "yes"}
+        return ApprovalDecision(approved=approved)
+
+    return confirm
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -39,43 +81,15 @@ def main(argv: list[str] | None = None) -> int:
         print("请提供任务描述；交互模式请运行 porryagent。", file=sys.stderr)
         return 2
 
-    def confirm_bash(request: ApprovalRequest) -> bool:
-        if isinstance(request, BashApprovalRequest):
-            print(
-                f"工具：{request.tool_name}｜工作目录：{request.cwd}",
-                file=sys.stderr,
-            )
-            if request.description:
-                print(f"目的：{request.description}", file=sys.stderr)
-            print(f"命令：{request.command}", file=sys.stderr)
-            question = "允许执行该命令？[y/N] "
-        elif isinstance(request, WriteApprovalRequest):
-            print(
-                f"工具：{request.tool_name}｜工作目录：{request.cwd}",
-                file=sys.stderr,
-            )
-            if request.target:
-                print(f"文件：{request.target}", file=sys.stderr)
-            if request.summary:
-                print(f"摘要：{request.summary}", file=sys.stderr)
-            if request.diff:
-                print(f"差异：\n{request.diff}", file=sys.stderr)
-            print("写操作会修改工作区内的文件。", file=sys.stderr)
-            question = "允许应用该文件变更？[y/N] "
-        else:
-            raise TypeError(f"不支持的审批请求类型：{type(request).__name__}")
-        try:
-            answer = input(question)
-        except (EOFError, KeyboardInterrupt):
-            return False
-        return answer.strip().lower() in {"y", "yes"}
-
     settings: Settings | None = None
     try:
         overrides = {"model": args.model} if args.model is not None else {}
         settings = load_settings(**overrides)
         setup_logging(settings.log_level)
-        runtime = build_runtime(settings, confirm_bash=confirm_bash)
+        runtime = build_runtime(
+            settings,
+            confirm_bash=make_cli_approval(settings.resolved_workspace_root),
+        )
     except (ConfigError, ProviderError) as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
         if settings is not None:

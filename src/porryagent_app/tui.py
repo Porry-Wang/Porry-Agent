@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 from collections.abc import Callable
 from typing import Literal
 
@@ -15,7 +14,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static, TextArea
 from textual.message import Message as TextualMessage
 
-from porry_agent.approval import ApprovalRequest
+from porry_agent.approval import ApprovalDecision, ApprovalRequest
 from porry_agent.config import Settings
 from porry_agent.logging_setup import default_log_path
 from porry_agent.loop import LoopError, LoopResult, run_loop
@@ -25,7 +24,6 @@ from porry_agent.runtime import Runtime, build_runtime
 from porry_agent.stream_events import ReasoningDelta, StreamProgress
 from porry_agent.tools import ToolResult, make_executor
 from porryagent_app.approval import (
-    DEFAULT_APPROVAL_TIMEOUT_SECONDS,
     ApprovalBridge,
     ApprovalTicket,
 )
@@ -53,7 +51,6 @@ SHORTCUT_HINT = "Ctrl+C 复制｜Ctrl+Q 退出"
 EXIT_NOTICE = "已请求退出，正在取消当前操作。"
 CANCEL_NOTICE = "已取消当前轮次。"
 FAILED_TURN_NOTICE = "本轮未完成，以上输出不会作为上下文发送给模型。"
-APPROVAL_TIMEOUT_NOTICE = "审批超时，操作已自动拒绝。"
 APPROVAL_OPEN_FAILED_NOTICE = "审批窗口打开失败，操作已拒绝。"
 CLEAR_NOTICE = "会话已清空。"
 CLEAR_BUSY_NOTICE = "当前轮次结束后再清空会话。"
@@ -244,19 +241,11 @@ class PorryTui(App[None]):
         ),
     ]
 
-    def __init__(
-        self,
-        settings: Settings,
-        *,
-        approval_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
-    ) -> None:
+    def __init__(self, settings: Settings) -> None:
         super().__init__()
         self._settings = settings
         self._runtime: Runtime | None = None
-        self._bridge = ApprovalBridge(
-            on_request=self._handle_approval_request,
-            timeout_seconds=approval_timeout_seconds,
-        )
+        self._bridge = ApprovalBridge(on_request=self._handle_approval_request)
         self._stop = threading.Event()
         self._state: TuiState = "idle"
         self._history: list[Message] = []
@@ -278,7 +267,9 @@ class PorryTui(App[None]):
         return self._stop.is_set
 
     @property
-    def command_approval_callback(self) -> Callable[[ApprovalRequest], bool]:
+    def command_approval_callback(
+        self,
+    ) -> Callable[[ApprovalRequest], ApprovalDecision]:
         """交给工具层的审批回调，工作线程里会阻塞到界面给出决定。"""
         return self._bridge.request
 
@@ -448,7 +439,7 @@ class PorryTui(App[None]):
         self._apply_state("exiting")
         self._transcript.add_notice(EXIT_NOTICE)
         if isinstance(self.screen, ApprovalScreen):
-            self.screen.dismiss(False)
+            self.screen.dismiss(ApprovalDecision(approved=False))
 
     def on_composer_submitted(self, event: Composer.Submitted) -> None:
         self.action_submit()
@@ -643,7 +634,9 @@ class PorryTui(App[None]):
             self._stream_buffer.flush()
         if not self.post_message(UiApprovalRequested(ticket)):
             # 界面已收尾，请求无处可去；立刻拒绝，避免工作线程永久等待。
-            self._bridge.resolve(False, request_id=ticket.request_id)
+            self._bridge.resolve(
+                ApprovalDecision(approved=False), request_id=ticket.request_id
+            )
 
     def on_ui_assistant_text(self, message: UiAssistantText) -> None:
         if self._resources_closed:
@@ -684,29 +677,36 @@ class PorryTui(App[None]):
 
     def on_ui_approval_requested(self, message: UiApprovalRequested) -> None:
         if self._resources_closed:
-            self._bridge.resolve(False, request_id=message.ticket.request_id)
+            self._bridge.resolve(
+                ApprovalDecision(approved=False), request_id=message.ticket.request_id
+            )
             return
         self._open_approval_screen(message.ticket)
 
     def _open_approval_screen(self, ticket: ApprovalTicket) -> None:
         if self._state in {"exiting", "cancelling"}:
-            self._bridge.resolve(False, request_id=ticket.request_id)
+            self._bridge.resolve(
+                ApprovalDecision(approved=False), request_id=ticket.request_id
+            )
             return
+
+        def handle_result(decision: ApprovalDecision | None) -> None:
+            self._set_input_visible(True)
+            self._handle_approval_result(ticket.request_id, decision)
+
+        def handle_abandoned() -> None:
+            # 窗口未决即被卸载：按拒绝收尾，否则工作线程会永久阻塞。
+            self._set_input_visible(True)
+            self._handle_approval_result(
+                ticket.request_id, ApprovalDecision(approved=False)
+            )
+
         screen = ApprovalScreen(
             ticket.command,
             request_id=ticket.request_id,
-            deadline=ticket.deadline,
             on_confirmed=self._bridge.confirm,
+            on_abandoned=handle_abandoned,
         )
-
-        def handle_result(approved: bool | None) -> None:
-            self._set_input_visible(True)
-            if screen.timed_out or (
-                approved is True and time.monotonic() >= ticket.deadline
-            ):
-                approved = False
-                self._transcript.add_notice(APPROVAL_TIMEOUT_NOTICE)
-            self._handle_approval_result(ticket.request_id, approved)
 
         logger.info("approval_requested", extra={"request_id": ticket.request_id})
         self._apply_state("awaiting_approval")
@@ -718,17 +718,23 @@ class PorryTui(App[None]):
             logger.exception(
                 "approval_open_failed", extra={"request_id": ticket.request_id}
             )
-            self._bridge.resolve(False, request_id=ticket.request_id)
+            self._bridge.resolve(
+                ApprovalDecision(approved=False), request_id=ticket.request_id
+            )
             self._transcript.add_notice(APPROVAL_OPEN_FAILED_NOTICE)
             if self._state != "exiting":
                 self._apply_state("running")
 
-    def _handle_approval_result(self, request_id: str, approved: bool | None) -> None:
+    def _handle_approval_result(
+        self, request_id: str, decision: ApprovalDecision | None
+    ) -> None:
+        if decision is None:
+            decision = ApprovalDecision(approved=False)
         logger.info(
             "approval_resolved",
-            extra={"request_id": request_id, "approved": approved is True},
+            extra={"request_id": request_id, "approved": decision.approved},
         )
-        accepted = self._bridge.resolve(approved is True, request_id=request_id)
+        accepted = self._bridge.resolve(decision, request_id=request_id)
         if not accepted:
             return
         if self._state != "exiting":

@@ -8,7 +8,11 @@ import pytest
 
 import porry_agent.patch as patch_module
 import porry_agent.tools as tools_module
-from porry_agent.approval import BashApprovalRequest, WriteApprovalRequest
+from porry_agent.approval import (
+    ApprovalDecision,
+    BashApprovalRequest,
+    WriteApprovalRequest,
+)
 from porry_agent.bash import (
     BASH_MAX_OUTPUT_DEFAULT,
     TASK_OUTPUT_DEFAULT_TIMEOUT_MS,
@@ -51,7 +55,7 @@ def bash_executor(workspace, bash_runtime):
     return make_executor(
         build_default_tools(
             workspace,
-            approve_bash=lambda request: True,
+            approve_bash=lambda request: ApprovalDecision(approved=True),
             bash=bash_runtime,
         )
     )
@@ -1641,7 +1645,7 @@ def test_bash_requires_approval(workspace):
 
     def deny(request):
         requests.append(request)
-        return False
+        return ApprovalDecision(approved=False)
 
     executor = make_executor(build_default_tools(workspace, approve_bash=deny))
 
@@ -1659,8 +1663,24 @@ def test_bash_requires_approval(workspace):
     assert request.tool_name == "Bash"
     assert request.command == "echo must-not-run"
     assert request.description == "验证审批请求"
-    assert request.cwd == "."
+    assert Path(request.cwd) == workspace
     assert not (workspace / ".porry_agent").exists()
+
+
+def test_bash_denial_feedback_reaches_tool_error(workspace):
+    executor = make_executor(
+        build_default_tools(
+            workspace,
+            approve_bash=lambda request: ApprovalDecision(
+                approved=False, feedback="先跑测试"
+            ),
+        )
+    )
+
+    out = call(executor, "Bash", command="echo must-not-run")
+
+    assert "[工具错误 permission_denied]" in out
+    assert "用户说明：先跑测试" in out
 
 
 def test_bash_without_approval_callback_is_denied(workspace):
@@ -1677,7 +1697,7 @@ def test_write_file_requires_approval(workspace):
 
     def deny(request):
         requests.append(request)
-        return False
+        return ApprovalDecision(approved=False)
 
     executor = make_executor(build_default_tools(workspace, approve_write=deny))
 
@@ -1689,17 +1709,63 @@ def test_write_file_requires_approval(workspace):
     assert isinstance(request, WriteApprovalRequest)
     assert request.tool_name == "write_file"
     assert request.target == "new.txt"
-    assert request.cwd == "."
+    assert Path(request.cwd) == workspace
     assert "新建 new.txt" in request.summary
     assert "+hello" in request.diff
     assert not (workspace / "new.txt").exists()
+
+
+def test_write_file_approval_cwd_follows_target_directory(workspace):
+    (workspace / "sub").mkdir()
+    requests = []
+
+    executor = make_executor(
+        build_default_tools(
+            workspace,
+            approve_write=lambda request: requests.append(request)
+            or ApprovalDecision(approved=False),
+        )
+    )
+
+    out = call(executor, "write_file", path="sub/new.txt", content="hello")
+
+    assert "[工具错误 permission_denied]" in out
+    assert Path(requests[0].cwd) == workspace / "sub"
+
+
+def test_apply_patch_requires_approval(workspace):
+    requests = []
+
+    executor = make_executor(
+        build_default_tools(
+            workspace,
+            approve_write=lambda request: requests.append(request)
+            or ApprovalDecision(approved=False),
+        )
+    )
+
+    out = call(
+        executor,
+        "apply_patch",
+        patch=make_patch(("a.txt", [["-hello", "+hi"]])),
+    )
+
+    assert "[工具错误 permission_denied]" in out
+    assert len(requests) == 1
+    request = requests[0]
+    assert isinstance(request, WriteApprovalRequest)
+    assert request.tool_name == "apply_patch"
+    assert Path(request.cwd) == workspace
+    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello\nworld\n"
 
 
 def test_bash_rejects_invalid_command_before_approval(workspace):
     requests = []
     executor = make_executor(
         build_default_tools(
-            workspace, approve_bash=lambda request: requests.append(request) or True
+            workspace,
+            approve_bash=lambda request: requests.append(request)
+            or ApprovalDecision(approved=True),
         )
     )
 
@@ -1739,7 +1805,7 @@ def test_bash_cancellation_returns_stopped(workspace):
     executor = make_executor(
         build_default_tools(
             workspace,
-            approve_bash=lambda request: True,
+            approve_bash=lambda request: ApprovalDecision(approved=True),
             should_stop=marker.exists,
         )
     )
