@@ -1370,7 +1370,7 @@ async def test_write_file_denial_keeps_existing_content(make_app, tmp_path):
             "覆盖 notes.txt"
             in screen.query_one("#approval-summary", Static).content.plain
         )
-        await pilot.press("2")
+        await pilot.press("3")
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert target.read_text(encoding="utf-8") == "before\n"
@@ -1402,7 +1402,7 @@ async def test_long_write_diff_stays_scrollable_and_deny_key_works(make_app, tmp
         preview.scroll_end(animate=False)
         await pilot.pause()
         assert preview.scroll_y > 0
-        await pilot.press("2")
+        await pilot.press("3")
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert not (tmp_path / "large.txt").exists()
@@ -1508,12 +1508,12 @@ async def test_long_command_approval_is_scrollable(make_app):
         assert isinstance(screen, ApprovalScreen)
         assert isinstance(screen.query_one("#approval-preview"), VerticalScroll)
         command = screen.query_one("#approval-command", Static).content.plain
-        assert command == long_request.command
+        assert command == f"Command: {long_request.command}"
         assert len(command) > 600
         assert len(screen.query("#approval-countdown")) == 0
         preview = screen.query_one("#approval-preview")
         assert preview.styles.max_height is not None
-        assert preview.region.height <= 14
+        assert preview.region.height <= 10
         preview.scroll_end(animate=False, immediate=True)
         await pilot.pause()
         bottom = preview.scroll_y
@@ -1528,7 +1528,7 @@ async def test_long_command_approval_is_scrollable(make_app):
         await pilot.pause()
         assert preview.scroll_y > after_up
 
-        await pilot.press("2")
+        await pilot.press("4")
         await _wait_until(pilot, lambda: app.state == "idle")
         assert decisions == [DENY]
 
@@ -1672,7 +1672,7 @@ async def test_stale_approval_callback_keeps_next_request_state(make_app, monkey
             lambda: app.state == "awaiting_approval" and len(callbacks) == 1,
         )
 
-        await pilot.press("2")
+        await pilot.press("4")
         await _wait_until(
             pilot,
             lambda: app.state == "awaiting_approval" and len(callbacks) == 2,
@@ -1688,7 +1688,7 @@ async def test_stale_approval_callback_keeps_next_request_state(make_app, monkey
         assert app._bridge.pending_ticket == second_ticket
         assert app.screen is second_screen
 
-        await pilot.press("2")
+        await pilot.press("4")
         await _wait_until(pilot, lambda: app.state == "idle")
 
         assert decisions == [DENY, DENY]

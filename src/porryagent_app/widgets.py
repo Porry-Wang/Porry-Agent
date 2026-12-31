@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from string import ascii_letters, digits
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from rich.text import Text
 from textual.app import ComposeResult
@@ -17,13 +17,14 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import Button, Collapsible, Markdown, Rule, Static, TextArea
+from textual.widgets import Button, Collapsible, Input, Markdown, Static, TextArea
 
 from porry_agent.approval import (
     ApprovalDecision,
     ApprovalRequest,
     BashApprovalRequest,
     WriteApprovalRequest,
+    format_cwd,
 )
 from porry_agent.redaction import redact_text
 from porry_agent.tools import ToolResult
@@ -70,10 +71,24 @@ def _matching_slash_commands(text: str) -> tuple[tuple[str, str], ...]:
     return matches
 
 
-WRITE_WARNING = "文件变更会直接修改工作区；请确认路径、摘要与差异。"
-APPROVAL_OPTIONS: tuple[tuple[str, bool], ...] = (("允许", True), ("拒绝", False))
-COMPACT_APPROVAL_HEIGHT = 10
-TINY_APPROVAL_HEIGHT = 6
+ApprovalOptionKind = Literal["allow", "always", "feedback", "deny"]
+
+BASH_APPROVAL_OPTIONS: tuple[tuple[str, ApprovalOptionKind], ...] = (
+    ("Allow once", "allow"),
+    ("Always allow this exact command for future sessions [user]", "always"),
+    ("Reject and type something", "feedback"),
+    ("No", "deny"),
+)
+WRITE_APPROVAL_OPTIONS: tuple[tuple[str, ApprovalOptionKind], ...] = (
+    ("Allow once", "allow"),
+    ("Reject and type something", "feedback"),
+    ("No", "deny"),
+)
+BASH_APPROVAL_QUESTION = "Allow this command to run?"
+WRITE_APPROVAL_QUESTION = "Allow this file change?"
+MAX_APPROVAL_PREVIEW_HEIGHT = 10
+COMPACT_APPROVAL_HEIGHT = 14
+TINY_APPROVAL_HEIGHT = 10
 ASCII_WORD_CHARS = frozenset(ascii_letters + digits + "_-")
 LINE_BREAK_TABLE = str.maketrans("\n\r\t\v\f", "     ")
 _ENTRY_PREFIXES = {
@@ -1353,15 +1368,20 @@ class Composer(Vertical):
 
 
 class ApprovalScreen(ModalScreen[ApprovalDecision]):
-    """命令或文件变更审批窗口：默认选中允许，Esc 只拒绝当次审批。"""
+    """命令或文件变更审批窗口：默认选中 Allow once，Esc 拒绝当次审批。"""
+
+    # 输入框挂载时不能被自动聚焦，否则数字键会被它吞掉、选项无法用键盘选。
+    AUTO_FOCUS = "#approval-options"
 
     BINDINGS = [
-        Binding("escape", "deny", "拒绝"),
-        Binding("enter", "confirm", "确认", show=False),
-        Binding("up", "move_selection(-1)", "上移", show=False),
-        Binding("down", "move_selection(1)", "下移", show=False),
-        Binding("1", "choose(0)", "允许", show=False),
-        Binding("2", "choose(1)", "拒绝", show=False),
+        Binding("escape", "deny", "Deny", show=False),
+        Binding("enter", "confirm", "Confirm", show=False),
+        Binding("up", "move_selection(-1)", "Up", show=False),
+        Binding("down", "move_selection(1)", "Down", show=False),
+        Binding("1", "choose(0)", "Option 1", show=False),
+        Binding("2", "choose(1)", "Option 2", show=False),
+        Binding("3", "choose(2)", "Option 3", show=False),
+        Binding("4", "choose(3)", "Option 4", show=False),
     ]
 
     DEFAULT_CSS = """
@@ -1373,85 +1393,50 @@ class ApprovalScreen(ModalScreen[ApprovalDecision]):
         width: 100%;
         height: auto;
         max-height: 100%;
-        padding: 0 1;
         background: $surface;
-    }
-    ApprovalScreen #approval-header {
-        height: 1;
-        margin-top: 1;
-    }
-    ApprovalScreen #approval-title {
-        width: 1fr;
-        color: $warning;
-        text-style: bold;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
-    }
-    ApprovalScreen #approval-rule {
-        height: 1;
-        margin: 0;
-        color: $foreground;
-    }
-    ApprovalScreen #approval-preview {
-        height: auto;
-        max-height: 14;
-        overflow-y: auto;
-        margin-top: 1;
-        padding: 0 1;
-        border: round $foreground;
-    }
-    ApprovalScreen #approval-command,
-    ApprovalScreen #approval-purpose,
-    ApprovalScreen #approval-summary,
-    ApprovalScreen #approval-diff {
-        height: auto;
-        text-wrap: wrap;
     }
     ApprovalScreen #approval-tool,
     ApprovalScreen #approval-file,
     ApprovalScreen #approval-cwd,
-    ApprovalScreen #approval-warning {
-        height: 1;
+    ApprovalScreen #approval-purpose,
+    ApprovalScreen #approval-summary,
+    ApprovalScreen #approval-overflow {
         color: $text-muted;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
     }
+    ApprovalScreen #approval-tool,
+    ApprovalScreen #approval-file,
+    ApprovalScreen #approval-cwd,
+    ApprovalScreen #approval-purpose,
+    ApprovalScreen #approval-summary,
+    ApprovalScreen #approval-command,
+    ApprovalScreen #approval-diff {
+        height: auto;
+        text-wrap: wrap;
+    }
+    ApprovalScreen #approval-gap-top,
+    ApprovalScreen #approval-gap-bottom,
+    ApprovalScreen #approval-overflow,
     ApprovalScreen #approval-question {
         height: 1;
-        margin-bottom: 1;
         text-wrap: nowrap;
         text-overflow: ellipsis;
+    }
+    ApprovalScreen #approval-preview {
+        height: auto;
+        overflow-y: auto;
     }
     ApprovalScreen #approval-options {
-        dock: bottom;
-        height: 2;
+        height: auto;
     }
     ApprovalScreen #approval-options Static {
-        height: 1;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
+        height: auto;
+        text-wrap: wrap;
     }
     ApprovalScreen #approval-options Static.selected {
         text-style: bold;
     }
-    ApprovalScreen.compact #approval-header {
-        margin-top: 0;
-    }
-    ApprovalScreen.compact #approval-tool,
-    ApprovalScreen.compact #approval-file,
-    ApprovalScreen.compact #approval-cwd,
-    ApprovalScreen.compact #approval-warning {
-        display: none;
-    }
-    ApprovalScreen.compact #approval-preview {
-        margin-top: 0;
-        max-height: 4;
-        border: none;
-        padding: 0;
-    }
-    ApprovalScreen.tiny #approval-rule,
-    ApprovalScreen.tiny #approval-question {
-        display: none;
+    ApprovalScreen #approval-feedback {
+        height: 1;
     }
     """
 
@@ -1459,6 +1444,7 @@ class ApprovalScreen(ModalScreen[ApprovalDecision]):
         self,
         request: ApprovalRequest,
         *,
+        workspace_root: Path | str,
         request_id: str = "",
         on_confirmed: Callable[[str], bool] | None = None,
         on_abandoned: Callable[[], None] | None = None,
@@ -1467,23 +1453,34 @@ class ApprovalScreen(ModalScreen[ApprovalDecision]):
         if not isinstance(request, (BashApprovalRequest, WriteApprovalRequest)):
             raise TypeError(f"不支持的审批请求类型：{type(request).__name__}")
         self._request = request
+        self._workspace_root = workspace_root
         self._request_id = request_id
         self._on_confirmed = on_confirmed
         self._on_abandoned = on_abandoned
+        self._options = (
+            WRITE_APPROVAL_OPTIONS
+            if isinstance(request, WriteApprovalRequest)
+            else BASH_APPROVAL_OPTIONS
+        )
         self._finished = False
         self._selected = 0
+        self._feedback_active = False
 
     def compose(self) -> ComposeResult:
         request = self._request
         is_write = isinstance(request, WriteApprovalRequest)
         with Vertical(id="approval-dialog"):
-            with Horizontal(id="approval-header"):
-                yield Static(Text("[审批] 需要授权"), id="approval-title")
-            yield Rule(id="approval-rule")
-            for widget_id, part in self._meta_parts():
-                yield Static(Text(part), id=widget_id)
-            if is_write:
-                yield Static(Text(WRITE_WARNING), id="approval-warning")
+            yield Static(Text(f"Tool: {request.tool_name}"), id="approval-tool")
+            yield Static(Text(""), id="approval-gap-top")
+            if is_write and request.target:
+                yield Static(
+                    Text(redact_text(f"File: {request.target}")), id="approval-file"
+                )
+            cwd_text, _ = format_cwd(request, self._workspace_root)
+            if cwd_text:
+                yield Static(
+                    Text(redact_text(f"Cwd: {cwd_text}")), id="approval-cwd"
+                )
             with VerticalScroll(id="approval-preview") as preview:
                 if is_write:
                     yield Static(
@@ -1496,32 +1493,31 @@ class ApprovalScreen(ModalScreen[ApprovalDecision]):
                 else:
                     if request.description:
                         yield Static(
-                            Text(redact_text(f"目的：{request.description}")),
+                            Text(redact_text(request.description)),
                             id="approval-purpose",
                         )
                     yield Static(
-                        Text(redact_text(request.command)), id="approval-command"
+                        Text(redact_text(f"Command: {request.command}")),
+                        id="approval-command",
                     )
             preview.can_focus = False
+            yield Static(Text(""), id="approval-overflow")
             yield Static(
-                Text("允许应用该文件变更？" if is_write else "允许执行该命令？"),
+                Text(
+                    WRITE_APPROVAL_QUESTION if is_write else BASH_APPROVAL_QUESTION
+                ),
                 id="approval-question",
             )
+            yield Static(Text(""), id="approval-gap-bottom")
             with Vertical(id="approval-options"):
-                for index in range(len(APPROVAL_OPTIONS)):
+                for index in range(len(self._options)):
                     yield Static(Text(""), id=f"approval-option-{index}")
-
-    def _meta_parts(self) -> tuple[tuple[str, str], ...]:
-        request = self._request
-        parts = [("approval-tool", f"工具：{request.tool_name}")]
-        if isinstance(request, WriteApprovalRequest) and request.target:
-            parts.append(("approval-file", f"文件：{request.target}"))
-        parts.append(("approval-cwd", f"工作目录：{request.cwd}"))
-        return tuple((widget_id, redact_text(text)) for widget_id, text in parts)
+                yield Input(id="approval-feedback")
 
     def on_mount(self) -> None:
-        self._update_compact()
+        self.query_one("#approval-feedback", Input).display = False
         self._refresh_options()
+        self._update_layout()
         if self._finished:
             return
         if self._on_confirmed is not None and self._request_id:
@@ -1529,28 +1525,66 @@ class ApprovalScreen(ModalScreen[ApprovalDecision]):
                 self.call_after_refresh(self._finish, ApprovalDecision(approved=False))
 
     def on_resize(self, event: Resize) -> None:
-        self._update_compact()
-
-    def _update_compact(self) -> None:
-        """极矮终端逐级舍弃元信息、警告与框线，保证命令本体与选项仍然可见。"""
-        height = self.size.height
-        self.set_class(height < COMPACT_APPROVAL_HEIGHT, "compact")
-        self.set_class(height < TINY_APPROVAL_HEIGHT, "tiny")
+        self._update_layout()
 
     def on_unmount(self) -> None:
         """窗口在未决时被卸载：交回决定权，避免工作线程永久阻塞。"""
         if not self._finished and self._on_abandoned is not None:
             self._on_abandoned()
 
+    def _update_layout(self) -> None:
+        """矮终端先舍弃空行，再舍弃说明与问句；命令原文与选项区始终保留。"""
+        height = self.size.height
+        for gap in self.query("#approval-gap-top, #approval-gap-bottom"):
+            gap.display = height >= COMPACT_APPROVAL_HEIGHT
+        self.query_one("#approval-question", Static).display = (
+            height >= TINY_APPROVAL_HEIGHT
+        )
+        for widget in self.query("#approval-purpose, #approval-summary"):
+            widget.display = height >= TINY_APPROVAL_HEIGHT
+        self._after_refresh(self._fit_preview)
+
+    def _after_refresh(self, callback: Callable[[], None]) -> None:
+        """窗口被卸载后排队的刷新回调直接跳过，此时子组件已不存在。"""
+
+        def run() -> None:
+            if self.query("#approval-dialog"):
+                callback()
+
+        self.call_after_refresh(run)
+
+    def _fit_preview(self) -> None:
+        """先把命令块压到一行量出其余行高，再把剩余高度分给它。"""
+        self.query_one("#approval-preview", VerticalScroll).styles.max_height = 1
+        self._after_refresh(self._apply_preview_height)
+
+    def _apply_preview_height(self) -> None:
+        dialog = self.query_one("#approval-dialog", Vertical)
+        preview = self.query_one("#approval-preview", VerticalScroll)
+        others = sum(
+            child.region.height
+            for child in dialog.children
+            if child is not preview and child.display
+        )
+        available = self.size.height - others
+        preview.styles.max_height = max(
+            1, min(MAX_APPROVAL_PREVIEW_HEIGHT, available)
+        )
+        self._after_refresh(self._update_overflow_hint)
+
+    def _update_overflow_hint(self) -> None:
+        preview = self.query_one("#approval-preview", VerticalScroll)
+        hidden = preview.virtual_size.height - preview.size.height
+        self.query_one("#approval-overflow", Static).update(
+            Text(f"… ({hidden} more lines)" if hidden > 0 else "")
+        )
+
     def _refresh_options(self) -> None:
-        for index, (label, _) in enumerate(APPROVAL_OPTIONS):
+        for index, (label, _) in enumerate(self._options):
             marker = "❯" if index == self._selected else " "
             widget = self.query_one(f"#approval-option-{index}", Static)
-            widget.update(Text(f" {marker} {index + 1}. {label}"))
+            widget.update(Text(f"  {marker} {index + 1}. {label}"))
             widget.set_class(index == self._selected, "selected")
-
-    def _decide(self, index: int) -> ApprovalDecision:
-        return ApprovalDecision(approved=APPROVAL_OPTIONS[index][1])
 
     def _finish(self, decision: ApprovalDecision) -> None:
         if self._finished:
@@ -1558,17 +1592,58 @@ class ApprovalScreen(ModalScreen[ApprovalDecision]):
         self._finished = True
         self.dismiss(decision)
 
+    def _activate(self, kind: ApprovalOptionKind) -> None:
+        if kind == "feedback":
+            self._enter_feedback()
+        elif kind == "always":
+            self._finish(ApprovalDecision(approved=True, persist="user"))
+        elif kind == "allow":
+            self._finish(ApprovalDecision(approved=True))
+        else:
+            self._finish(ApprovalDecision(approved=False))
+
+    def _enter_feedback(self) -> None:
+        self._feedback_active = True
+        box = self.query_one("#approval-feedback", Input)
+        box.display = True
+        box.focus()
+        self._update_layout()
+
+    def _exit_feedback(self) -> None:
+        self._feedback_active = False
+        box = self.query_one("#approval-feedback", Input)
+        box.value = ""
+        box.display = False
+        self.set_focus(None)
+        self._update_layout()
+
     def action_move_selection(self, delta: int) -> None:
-        self._selected = (self._selected + delta) % len(APPROVAL_OPTIONS)
+        if self._feedback_active:
+            return
+        self._selected = (self._selected + delta) % len(self._options)
         self._refresh_options()
 
     def action_choose(self, index: int) -> None:
+        if self._feedback_active or index >= len(self._options):
+            return
         self._selected = index
         self._refresh_options()
-        self._finish(self._decide(index))
+        self._activate(self._options[index][1])
 
     def action_confirm(self) -> None:
-        self._finish(self._decide(self._selected))
+        if self._feedback_active:
+            return
+        self._activate(self._options[self._selected][1])
 
     def action_deny(self) -> None:
+        if self._feedback_active:
+            self._exit_feedback()
+            return
         self._finish(ApprovalDecision(approved=False))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if not self._feedback_active:
+            return
+        self._finish(
+            ApprovalDecision(approved=False, feedback=event.value.strip())
+        )

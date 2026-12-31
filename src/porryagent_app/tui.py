@@ -42,7 +42,7 @@ TuiState = Literal["idle", "running", "awaiting_approval", "cancelling", "exitin
 STATE_LABELS: dict[TuiState, str] = {
     "idle": "空闲",
     "running": "运行中",
-    "awaiting_approval": "等待审批",
+    "awaiting_approval": "Awaiting approval",
     "cancelling": "正在取消",
     "exiting": "正在退出",
 }
@@ -729,6 +729,7 @@ class PorryTui(App[None]):
 
         screen = ApprovalScreen(
             ticket.command,
+            workspace_root=self._settings.resolved_workspace_root,
             request_id=ticket.request_id,
             on_confirmed=self._bridge.confirm,
             on_abandoned=handle_abandoned,

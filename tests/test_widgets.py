@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from textual.app import App, ComposeResult
 from textual.pilot import Pilot
-from textual.widgets import Button, Collapsible, Markdown, Static, TextArea
+from textual.widgets import Button, Collapsible, Input, Markdown, Static, TextArea
 
 from porry_agent.approval import (
     ApprovalDecision,
@@ -70,6 +70,7 @@ class _ApprovalHost(App):
         self,
         request: ApprovalRequest = REQUEST,
         *,
+        workspace_root: str = "/workspace/project",
         request_id: str = "",
         on_confirmed: Callable[[str], bool] | None = None,
         on_abandoned: Callable[[], None] | None = None,
@@ -77,6 +78,7 @@ class _ApprovalHost(App):
         super().__init__()
         self.result: object = None
         self._request = request
+        self._workspace_root = workspace_root
         self._request_id = request_id
         self._on_confirmed = on_confirmed
         self._on_abandoned = on_abandoned
@@ -88,6 +90,7 @@ class _ApprovalHost(App):
         self.push_screen(
             ApprovalScreen(
                 self._request,
+                workspace_root=self._workspace_root,
                 request_id=self._request_id,
                 on_confirmed=self._on_confirmed,
                 on_abandoned=self._on_abandoned,
@@ -1308,45 +1311,68 @@ async def test_approval_dialog_docks_to_bottom_at_full_width(width):
         assert dialog.region.x == 1
         assert dialog.region.width == width - 2
         assert dialog.region.bottom == screen.size.height
-        assert screen.query_one("#approval-header").region.y == dialog.region.y + 1
-        assert screen.query_one("#approval-rule").region.y == dialog.region.y + 2
+        assert screen.query_one("#approval-tool").region.y == dialog.region.y
 
 
 @pytest.mark.asyncio
-async def test_approval_screen_shows_request_without_sandbox_warning():
+async def test_approval_screen_shows_english_skeleton():
     async with _ApprovalHost().run_test() as pilot:
         await pilot.pause()
-        dialog = pilot.app.screen.query_one("#approval-dialog")
-        text = " ".join(_plain(widget) for widget in dialog.query(Static))
-
-        assert "工作目录：/workspace/project" in text
-        assert "工具：Bash" in text
-        assert "git status" in text
-        assert "('git', 'status')" not in text
-        assert "沙箱" not in text
-        assert "允许执行该命令？" in text
-        assert "❯ 1. 允许" in text
-        assert "2. 拒绝" in text
-
-
-@pytest.mark.asyncio
-async def test_approval_preview_numbers_diff_lines_by_file_position():
-    async with _ApprovalHost(WRITE_REQUEST).run_test(size=(80, 24)) as pilot:
-        await pilot.pause()
         screen = pilot.app.screen
-        diff = screen.query_one("#approval-diff", Static).content.plain
 
-        assert diff.split("\n")[-2:] == ["  1 +Hello World", "  2 +second"]
-        assert "文件：hello.txt" in _plain(screen.query_one("#approval-file", Static))
-        assert "允许应用该文件变更？" in _plain(
-            screen.query_one("#approval-question", Static)
+        assert _plain(screen.query_one("#approval-tool", Static)) == "Tool: Bash"
+        assert (
+            screen.query_one("#approval-command", Static).content.plain
+            == "Command: git status"
         )
-        options = screen.query_one("#approval-options")
-        assert options.region.bottom == screen.size.height
+        assert (
+            _plain(screen.query_one("#approval-question", Static))
+            == "Allow this command to run?"
+        )
+        assert len(screen.query("#approval-header")) == 0
+        assert len(screen.query("#approval-rule")) == 0
+        assert [_plain(widget) for widget in screen.query("#approval-options Static")] == [
+            "  ❯ 1. Allow once",
+            "    2. Always allow this exact command for future sessions [user]",
+            "    3. Reject and type something",
+            "    4. No",
+        ]
 
 
 @pytest.mark.asyncio
-async def test_approval_screen_shows_raw_command_and_purpose():
+async def test_approval_screen_hides_cwd_at_workspace_root():
+    async with _ApprovalHost().run_test() as pilot:
+        await pilot.pause()
+
+        assert len(pilot.app.screen.query("#approval-cwd")) == 0
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_shows_relative_cwd_inside_workspace():
+    request = BashApprovalRequest(
+        tool_name="Bash", command="ls", cwd="/workspace/project/sub/dir"
+    )
+    async with _ApprovalHost(request).run_test() as pilot:
+        await pilot.pause()
+
+        assert (
+            _plain(pilot.app.screen.query_one("#approval-cwd", Static)) == "Cwd: sub/dir"
+        )
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_flags_cwd_outside_workspace():
+    request = BashApprovalRequest(tool_name="Bash", command="ls", cwd="/elsewhere")
+    async with _ApprovalHost(request).run_test() as pilot:
+        await pilot.pause()
+
+        assert _plain(pilot.app.screen.query_one("#approval-cwd", Static)) == (
+            "Cwd: ⚠ /elsewhere (outside workspace)"
+        )
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_shows_purpose_as_bare_line():
     request = BashApprovalRequest(
         tool_name="Bash",
         command="rm -rf build && pytest -q",
@@ -1357,12 +1383,13 @@ async def test_approval_screen_shows_raw_command_and_purpose():
         await pilot.pause()
         screen = pilot.app.screen
         command = screen.query_one("#approval-command", Static).content.plain
-        purpose = screen.query_one("#approval-purpose", Static).content.plain
 
-        assert command == "rm -rf build && pytest -q"
+        assert command == "Command: rm -rf build && pytest -q"
         assert "bash -lc" not in command
-        assert purpose == "目的：清理构建产物后跑测试"
-        assert "工具：Bash" in _plain(screen.query_one("#approval-tool", Static))
+        assert (
+            screen.query_one("#approval-purpose", Static).content.plain
+            == "清理构建产物后跑测试"
+        )
 
 
 @pytest.mark.asyncio
@@ -1371,6 +1398,26 @@ async def test_approval_screen_omits_purpose_row_without_description():
         await pilot.pause()
 
         assert len(pilot.app.screen.query("#approval-purpose")) == 0
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_write_shows_file_row_and_three_options():
+    async with _ApprovalHost(WRITE_REQUEST).run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        screen = pilot.app.screen
+
+        assert _plain(screen.query_one("#approval-file", Static)) == "File: hello.txt"
+        assert (
+            _plain(screen.query_one("#approval-question", Static))
+            == "Allow this file change?"
+        )
+        diff = screen.query_one("#approval-diff", Static).content.plain
+        assert diff.split("\n")[-2:] == ["  1 +Hello World", "  2 +second"]
+        assert [_plain(widget) for widget in screen.query("#approval-options Static")] == [
+            "  ❯ 1. Allow once",
+            "    2. Reject and type something",
+            "    3. No",
+        ]
 
 
 @pytest.mark.asyncio
@@ -1387,7 +1434,7 @@ async def test_approval_screen_omits_file_row_without_target():
         screen = pilot.app.screen
 
         assert len(screen.query("#approval-file")) == 0
-        assert "工具：apply_patch" in _plain(screen.query_one("#approval-tool", Static))
+        assert _plain(screen.query_one("#approval-tool", Static)) == "Tool: apply_patch"
         assert "新增 1 个文件" in screen.query_one("#approval-summary", Static).content.plain
 
 
@@ -1404,7 +1451,7 @@ async def test_approval_screen_escape_denies():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("keys", [["enter"], ["1"]])
-async def test_approval_screen_allow_selection_approves(keys):
+async def test_approval_screen_allow_once_approves(keys):
     app = _ApprovalHost()
     async with app.run_test() as pilot:
         await pilot.pause()
@@ -1417,8 +1464,19 @@ async def test_approval_screen_allow_selection_approves(keys):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("keys", [["2"], ["down", "enter"]])
-async def test_approval_screen_deny_selection_denies(keys):
+async def test_approval_screen_always_allow_persists_for_user():
+    app = _ApprovalHost()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("2")
+        await pilot.pause()
+
+    assert app.result == ApprovalDecision(approved=True, persist="user")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keys", [["4"], ["down", "down", "down", "enter"]])
+async def test_approval_screen_no_denies(keys):
     app = _ApprovalHost()
     async with app.run_test() as pilot:
         await pilot.pause()
@@ -1430,24 +1488,103 @@ async def test_approval_screen_deny_selection_denies(keys):
 
 
 @pytest.mark.asyncio
-async def test_approval_screen_selection_returns_to_allow():
+async def test_approval_screen_selection_moves_and_returns():
     app = _ApprovalHost()
     async with app.run_test() as pilot:
         await pilot.pause()
         await pilot.press("down")
         await pilot.pause()
-        assert "❯ 2. 拒绝" in _plain(
+        assert "❯ 2. Always allow" in _plain(
             app.screen.query_one("#approval-option-1", Static)
         )
         await pilot.press("up")
         await pilot.pause()
-        assert "❯ 1. 允许" in _plain(
+        assert "❯ 1. Allow once" in _plain(
             app.screen.query_one("#approval-option-0", Static)
         )
         await pilot.press("enter")
         await pilot.pause()
 
     assert app.result == ApprovalDecision(approved=True)
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_reject_and_type_something_returns_feedback():
+    app = _ApprovalHost()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("3")
+        await pilot.pause()
+        box = app.screen.query_one("#approval-feedback", Input)
+        assert box.display is True
+
+        await pilot.press("h", "i")
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert app.result == ApprovalDecision(approved=False, feedback="hi")
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_feedback_escape_returns_to_options():
+    app = _ApprovalHost()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("3")
+        await pilot.pause()
+        await pilot.press("h", "i")
+        await pilot.press("escape")
+        await pilot.pause()
+
+        assert isinstance(app.screen, ApprovalScreen)
+        box = app.screen.query_one("#approval-feedback", Input)
+        assert box.display is False
+        assert box.value == ""
+
+        await pilot.press("escape")
+        await pilot.pause()
+
+    assert app.result == ApprovalDecision(approved=False)
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_feedback_ignores_option_keys_and_arrows():
+    app = _ApprovalHost()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("3")
+        await pilot.pause()
+        await pilot.press("2", "down")
+        await pilot.pause()
+
+        options = [_plain(widget) for widget in app.screen.query("#approval-options Static")]
+        assert "❯ 3. Reject and type something" in options[2]
+        assert app.result is None
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_empty_feedback_denies_without_text():
+    app = _ApprovalHost()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("3")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+
+    assert app.result == ApprovalDecision(approved=False)
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_write_ignores_fourth_option_key():
+    app = _ApprovalHost(WRITE_REQUEST)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("4")
+        await pilot.pause()
+
+        assert isinstance(app.screen, ApprovalScreen)
+        assert app.result is None
 
 
 @pytest.mark.asyncio
@@ -1487,7 +1624,7 @@ async def test_approval_screen_reports_abandoned_when_popped_undecided():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [(50, 20), (40, 12)])
+@pytest.mark.parametrize("size", [(50, 20), (40, 20)])
 async def test_approval_screen_keeps_command_and_options_visible_when_narrow(size):
     request = BashApprovalRequest(
         tool_name="Bash",
@@ -1495,31 +1632,56 @@ async def test_approval_screen_keeps_command_and_options_visible_when_narrow(siz
         cwd="/workspace/project",
     )
     async with _ApprovalHost(request).run_test(size=size) as pilot:
-        await pilot.pause()
+        for _ in range(6):
+            await pilot.pause()
         lines = _rendered_lines(pilot.app)
-        text = "\n".join(lines)
-        body = " ".join(
-            " ".join(line.strip().strip("│").split()) for line in lines
-        )
+        body = " ".join(" ".join(line.split()) for line in lines)
+
         assert "rm -rf build && python -m build" in body
-        assert "❯ 1. 允许" in text
-        assert "2. 拒绝" in text
+        assert "1. Allow once" in body
+        assert "4. No" in body
         dialog = pilot.app.screen.query_one("#approval-dialog")
         assert dialog.region.height <= size[1]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("height", [8, 6, 4])
+@pytest.mark.parametrize("height", [20, 14, 12, 10, 8])
 async def test_approval_options_stay_visible_on_short_terminal(height):
     async with _ApprovalHost().run_test(size=(40, height)) as pilot:
-        await pilot.pause()
+        for _ in range(6):
+            await pilot.pause()
         screen = pilot.app.screen
         options = screen.query_one("#approval-options")
         assert options.region.bottom == screen.size.height
         text = "\n".join(_rendered_lines(pilot.app))
-        assert "❯ 1. 允许" in text
-        assert "2. 拒绝" in text
+        assert "1. Allow once" in text
+        assert "4. No" in text
         assert "git status" in text
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_hints_overflowing_command_lines():
+    request = BashApprovalRequest(
+        tool_name="Bash",
+        command="\n".join(f"echo line-{index}" for index in range(20)),
+        cwd="/workspace/project",
+    )
+    async with _ApprovalHost(request).run_test(size=(40, 10)) as pilot:
+        for _ in range(6):
+            await pilot.pause()
+        hint = _plain(pilot.app.screen.query_one("#approval-overflow", Static))
+
+        assert hint.startswith("… (")
+        assert hint.endswith(" more lines)")
+
+
+@pytest.mark.asyncio
+async def test_approval_screen_has_no_overflow_hint_when_command_fits():
+    async with _ApprovalHost().run_test(size=(80, 24)) as pilot:
+        for _ in range(6):
+            await pilot.pause()
+
+        assert _plain(pilot.app.screen.query_one("#approval-overflow", Static)) == ""
 
 
 @pytest.mark.asyncio
