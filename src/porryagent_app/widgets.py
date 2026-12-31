@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from string import ascii_letters, digits
-from typing import Literal, TypeVar
+from typing import TypeVar
 
 from rich.text import Text
 from textual.app import ComposeResult
@@ -20,7 +20,12 @@ from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Input, Markdown, Static, TextArea
 
 from porry_agent.approval import (
+    BASH_APPROVAL_OPTIONS,
+    BASH_APPROVAL_QUESTION,
+    WRITE_APPROVAL_OPTIONS,
+    WRITE_APPROVAL_QUESTION,
     ApprovalDecision,
+    ApprovalOptionKind,
     ApprovalRequest,
     BashApprovalRequest,
     WriteApprovalRequest,
@@ -71,21 +76,6 @@ def _matching_slash_commands(text: str) -> tuple[tuple[str, str], ...]:
     return matches
 
 
-ApprovalOptionKind = Literal["allow", "always", "feedback", "deny"]
-
-BASH_APPROVAL_OPTIONS: tuple[tuple[str, ApprovalOptionKind], ...] = (
-    ("Allow once", "allow"),
-    ("Always allow this exact command for future sessions [user]", "always"),
-    ("Reject and type something", "feedback"),
-    ("No", "deny"),
-)
-WRITE_APPROVAL_OPTIONS: tuple[tuple[str, ApprovalOptionKind], ...] = (
-    ("Allow once", "allow"),
-    ("Reject and type something", "feedback"),
-    ("No", "deny"),
-)
-BASH_APPROVAL_QUESTION = "Allow this command to run?"
-WRITE_APPROVAL_QUESTION = "Allow this file change?"
 MAX_APPROVAL_PREVIEW_HEIGHT = 10
 COMPACT_APPROVAL_HEIGHT = 14
 TINY_APPROVAL_HEIGHT = 10

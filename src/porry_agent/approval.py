@@ -44,6 +44,23 @@ class ApprovalDecision:
 
 ApprovalHandler = Callable[[ApprovalRequest], ApprovalDecision]
 
+ApprovalOptionKind = Literal["allow", "always", "feedback", "deny"]
+
+# 选项文案与问句由命令行与终端界面共用，避免两处漂移。
+BASH_APPROVAL_OPTIONS: tuple[tuple[str, ApprovalOptionKind], ...] = (
+    ("Allow once", "allow"),
+    ("Always allow this exact command for future sessions [user]", "always"),
+    ("Reject and type something", "feedback"),
+    ("No", "deny"),
+)
+WRITE_APPROVAL_OPTIONS: tuple[tuple[str, ApprovalOptionKind], ...] = (
+    ("Allow once", "allow"),
+    ("Reject and type something", "feedback"),
+    ("No", "deny"),
+)
+BASH_APPROVAL_QUESTION = "Allow this command to run?"
+WRITE_APPROVAL_QUESTION = "Allow this file change?"
+
 
 def format_cwd(
     request: ApprovalRequest, workspace_root: Path | str

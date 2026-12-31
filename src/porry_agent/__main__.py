@@ -7,8 +7,13 @@ import sys
 from pathlib import Path
 
 from porry_agent.approval import (
+    BASH_APPROVAL_OPTIONS,
+    BASH_APPROVAL_QUESTION,
+    WRITE_APPROVAL_OPTIONS,
+    WRITE_APPROVAL_QUESTION,
     ApprovalDecision,
     ApprovalHandler,
+    ApprovalOptionKind,
     ApprovalRequest,
     BashApprovalRequest,
     WriteApprovalRequest,
@@ -25,41 +30,81 @@ from porry_agent.runtime import build_runtime
 from porry_agent.tools import make_executor
 
 
-def make_cli_approval(workspace_root: Path | str) -> ApprovalHandler:
-    """生成命令行审批回调：展示工具、目录与原文，读取 y/N 决定。
+def _option_kind(
+    options: tuple[tuple[str, ApprovalOptionKind], ...], answer: str
+) -> ApprovalOptionKind | None:
+    """把用户输入的序号映射到选项语义；无法识别时返回 None。"""
+    try:
+        index = int(answer) - 1
+    except ValueError:
+        return None
+    if not 0 <= index < len(options):
+        return None
+    return options[index][1]
 
-    cwd 为工作区根时不渲染目录行；越界或无法核对时 format_cwd 自带告警前缀。
+
+def make_cli_approval(workspace_root: Path | str) -> ApprovalHandler:
+    """生成命令行审批回调：展示工具、目录与原文，按数字选项返回决定。
+
+    选项文案与终端界面共用；cwd 为工作区根时不渲染目录行，越界或无法核对时
+    format_cwd 自带告警前缀。无法识别的输入按拒绝处理并给出提示，不静默放行。
     展示文本一律先脱敏，避免把密钥打印到终端或日志。
     """
 
     def confirm(request: ApprovalRequest) -> ApprovalDecision:
-        header = f"工具：{request.tool_name}"
-        cwd_text = format_cwd(request, workspace_root)[0]
-        if cwd_text:
-            header += f"｜工作目录：{cwd_text}"
-        print(redact_text(header), file=sys.stderr)
-        if isinstance(request, BashApprovalRequest):
-            if request.description:
-                print(f"目的：{redact_text(request.description)}", file=sys.stderr)
-            print(f"命令：{redact_text(request.command)}", file=sys.stderr)
-            question = "允许执行该命令？[y/N] "
-        elif isinstance(request, WriteApprovalRequest):
-            if request.target:
-                print(f"文件：{redact_text(request.target)}", file=sys.stderr)
-            if request.summary:
-                print(f"摘要：{redact_text(request.summary)}", file=sys.stderr)
-            if request.diff:
-                print(f"差异：\n{redact_text(request.diff)}", file=sys.stderr)
-            print("写操作会修改工作区内的文件。", file=sys.stderr)
-            question = "允许应用该文件变更？[y/N] "
-        else:
+        is_write = isinstance(request, WriteApprovalRequest)
+        if not is_write and not isinstance(request, BashApprovalRequest):
             raise TypeError(f"不支持的审批请求类型：{type(request).__name__}")
+
+        def show(text: str) -> None:
+            print(redact_text(text), file=sys.stderr)
+
+        show(f"Tool: {request.tool_name}")
+        cwd_text, _ = format_cwd(request, workspace_root)
+        if cwd_text:
+            show(f"Cwd: {cwd_text}")
+        if is_write:
+            if request.target:
+                show(f"File: {request.target}")
+            if request.summary:
+                show(f"Summary: {request.summary}")
+            if request.diff:
+                show(f"Diff:\n{request.diff.rstrip()}")
+            question = WRITE_APPROVAL_QUESTION
+            options = WRITE_APPROVAL_OPTIONS
+        else:
+            if request.description:
+                show(request.description)
+            show(f"Command: {request.command}")
+            question = BASH_APPROVAL_QUESTION
+            options = BASH_APPROVAL_OPTIONS
+
+        show("")
+        show(question)
+        show("")
+        for index, (label, _) in enumerate(options, start=1):
+            show(f"  {index}. {label}")
+
         try:
-            answer = input(question)
+            answer = input(f"Choose [1-{len(options)}]: ").strip()
         except (EOFError, KeyboardInterrupt):
             return ApprovalDecision(approved=False)
-        approved = answer.strip().lower() in {"y", "yes"}
-        return ApprovalDecision(approved=approved)
+
+        kind = _option_kind(options, answer)
+        if kind is None:
+            show(f"无法识别的选项：{answer}，已按拒绝处理。")
+            return ApprovalDecision(approved=False)
+        if kind == "allow":
+            return ApprovalDecision(approved=True)
+        if kind == "always":
+            return ApprovalDecision(approved=True, persist="user")
+        if kind == "feedback":
+            try:
+                reason = input("Reason: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return ApprovalDecision(approved=False)
+            return ApprovalDecision(approved=False, feedback=reason)
+        return ApprovalDecision(approved=False)
 
     return confirm
 

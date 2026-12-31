@@ -1,9 +1,14 @@
+import json
 from pathlib import Path
 
 import pytest
 
 from porry_agent.__main__ import main, make_cli_approval
-from porry_agent.approval import ApprovalDecision, BashApprovalRequest
+from porry_agent.approval import (
+    ApprovalDecision,
+    BashApprovalRequest,
+    WriteApprovalRequest,
+)
 from porry_agent.approval_store import ApprovalStore
 from porry_agent.messages import Message, ToolCall
 from porry_agent.provider import MockProvider
@@ -177,15 +182,31 @@ def test_cli_bash_approval_shows_command_and_purpose(monkeypatch, capsys):
     monkeypatch.setattr(
         "porry_agent.runtime.build_provider", lambda settings, tools: provider
     )
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "4")
 
     assert main(["跑一条命令"]) == 0
 
     err = capsys.readouterr().err
-    assert "工具：Bash" in err
-    assert "目的：打印问候" in err
-    assert "命令：echo hi" in err
+    assert "Tool: Bash" in err
+    assert "打印问候" in err
+    assert "Command: echo hi" in err
+    assert "Allow this command to run?" in err
     assert "argv=" not in err
+
+
+def test_cli_bash_approval_lists_four_options(monkeypatch, capsys):
+    approve = make_cli_approval("/workspace/project")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "4")
+
+    approve(
+        BashApprovalRequest(tool_name="Bash", command="ls", cwd="/workspace/project")
+    )
+
+    err = capsys.readouterr().err
+    assert "  1. Allow once" in err
+    assert "  2. Always allow this exact command for future sessions [user]" in err
+    assert "  3. Reject and type something" in err
+    assert "  4. No" in err
 
 
 def test_cli_write_approval_shows_target_summary_and_diff(
@@ -198,19 +219,132 @@ def test_cli_write_approval_shows_target_summary_and_diff(
     monkeypatch.setattr(
         "porry_agent.runtime.build_provider", lambda settings, tools: provider
     )
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "3")
 
     assert main(["写一个文件"]) == 0
 
     err = capsys.readouterr().err
-    assert "工具：write_file" in err
-    assert "文件：note.txt" in err
-    assert "摘要：" in err
-    assert "差异：" in err
+    assert "Tool: write_file" in err
+    assert "File: note.txt" in err
+    assert "Summary:" in err
+    assert "Diff:" in err
+    assert "Allow this file change?" in err
+    assert "  3. No" in err
+    assert "Always allow" not in err
     assert not (tmp_path / "note.txt").exists()
 
 
 def test_cli_approval_hides_cwd_at_workspace_root(monkeypatch, capsys):
+    approve = make_cli_approval("/workspace/project")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
+
+    decision = approve(
+        BashApprovalRequest(tool_name="Bash", command="ls", cwd="/workspace/project")
+    )
+
+    err = capsys.readouterr().err
+    assert decision == ApprovalDecision(approved=True)
+    assert "Tool: Bash" in err
+    assert "Cwd" not in err
+
+
+def test_cli_approval_shows_relative_cwd(monkeypatch, capsys):
+    approve = make_cli_approval("/workspace/project")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
+
+    approve(
+        BashApprovalRequest(
+            tool_name="Bash", command="ls", cwd="/workspace/project/sub/dir"
+        )
+    )
+
+    assert "Cwd: sub/dir" in capsys.readouterr().err
+
+
+def test_cli_approval_flags_cwd_outside_workspace(monkeypatch, capsys):
+    approve = make_cli_approval("/workspace/project")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
+
+    approve(
+        BashApprovalRequest(tool_name="Bash", command="ls", cwd="/elsewhere")
+    )
+
+    assert "Cwd: ⚠ /elsewhere (outside workspace)" in capsys.readouterr().err
+
+
+def test_cli_always_option_persists_and_skips_next_prompt(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "approvals.json"
+    store = ApprovalStore(path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "porry_agent.runtime.build_provider",
+        lambda settings, tools: _ScriptedProvider(
+            "Bash", '{"command": "printf ok"}'
+        ),
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "2")
+
+    assert main(["跑一条命令"], approval_store=store) == 0
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert [entry["command"] for entry in payload["approvals"]] == ["printf ok"]
+
+    def fail_input(_prompt=""):
+        raise AssertionError("命中长期授权不应读取 stdin")
+
+    monkeypatch.setattr("builtins.input", fail_input)
+    capsys.readouterr()
+
+    assert main(["再跑一次"], approval_store=store) == 0
+    assert "[提示] 已按长期授权放行：printf ok" in capsys.readouterr().err
+
+
+def test_cli_feedback_option_returns_reason(monkeypatch, capsys):
+    answers = iter(["3", "please use ls instead"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    approve = make_cli_approval("/workspace/project")
+
+    decision = approve(
+        BashApprovalRequest(tool_name="Bash", command="ls", cwd="/workspace/project")
+    )
+
+    assert decision == ApprovalDecision(
+        approved=False, feedback="please use ls instead"
+    )
+
+
+def test_cli_feedback_empty_reason_denies_without_feedback(monkeypatch):
+    answers = iter(["3", "   "])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    approve = make_cli_approval("/workspace/project")
+
+    decision = approve(
+        BashApprovalRequest(tool_name="Bash", command="ls", cwd="/workspace/project")
+    )
+
+    assert decision == ApprovalDecision(approved=False)
+
+
+def test_cli_feedback_eof_denies_without_reason(monkeypatch):
+    answers = iter(["3", EOFError])
+
+    def answer(_prompt=""):
+        value = next(answers)
+        if value is EOFError:
+            raise EOFError
+        return value
+
+    monkeypatch.setattr("builtins.input", answer)
+    approve = make_cli_approval("/workspace/project")
+
+    decision = approve(
+        BashApprovalRequest(tool_name="Bash", command="ls", cwd="/workspace/project")
+    )
+
+    assert decision == ApprovalDecision(approved=False)
+
+
+def test_cli_unknown_option_denies_with_notice(monkeypatch, capsys):
     approve = make_cli_approval("/workspace/project")
     monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
 
@@ -219,33 +353,23 @@ def test_cli_approval_hides_cwd_at_workspace_root(monkeypatch, capsys):
     )
 
     err = capsys.readouterr().err
-    assert decision == ApprovalDecision(approved=True)
-    assert "工具：Bash" in err
-    assert "工作目录" not in err
+    assert decision == ApprovalDecision(approved=False)
+    assert "无法识别的选项：y" in err
 
 
-def test_cli_approval_shows_relative_cwd(monkeypatch, capsys):
+def test_cli_write_approval_rejects_fourth_option(monkeypatch, capsys):
     approve = make_cli_approval("/workspace/project")
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "4")
 
-    approve(
-        BashApprovalRequest(
-            tool_name="Bash", command="ls", cwd="/workspace/project/sub/dir"
+    decision = approve(
+        WriteApprovalRequest(
+            tool_name="write_file", cwd="/workspace/project", target="a.txt"
         )
     )
 
-    assert "工作目录：sub/dir" in capsys.readouterr().err
-
-
-def test_cli_approval_flags_cwd_outside_workspace(monkeypatch, capsys):
-    approve = make_cli_approval("/workspace/project")
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
-
-    approve(
-        BashApprovalRequest(tool_name="Bash", command="ls", cwd="/elsewhere")
-    )
-
-    assert "⚠ /elsewhere (outside workspace)" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert decision == ApprovalDecision(approved=False)
+    assert "无法识别的选项：4" in err
 
 
 def test_cli_approval_denies_on_eof(monkeypatch):
@@ -281,7 +405,7 @@ def test_cli_stored_approval_skips_prompt_and_notices(monkeypatch, tmp_path, cap
 
     err = capsys.readouterr().err
     assert "[提示] 已按长期授权放行：echo hi" in err
-    assert "命令：" not in err
+    assert "Command:" not in err
 
 
 def test_cli_stored_approval_requires_same_cwd(monkeypatch, tmp_path, capsys):
@@ -295,12 +419,12 @@ def test_cli_stored_approval_requires_same_cwd(monkeypatch, tmp_path, capsys):
             tool_name="Bash", command="echo hi", cwd=str(tmp_path / "elsewhere")
         )
     )
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "4")
 
     assert main(["跑一条命令"], approval_store=store) == 0
 
     err = capsys.readouterr().err
-    assert "命令：echo hi" in err
+    assert "Command: echo hi" in err
     assert "已按长期授权放行" not in err
 
 
@@ -310,9 +434,9 @@ def test_cli_default_store_is_isolated_from_home(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(
         "porry_agent.runtime.build_provider", lambda settings, tools: provider
     )
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
 
     assert main(["跑一条命令"]) == 0
 
-    assert "命令：echo hi" in capsys.readouterr().err
+    assert "Command: echo hi" in capsys.readouterr().err
     assert not (tmp_path / "approvals.json").exists()
