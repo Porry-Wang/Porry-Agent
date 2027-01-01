@@ -56,6 +56,7 @@ from porryagent_app.widgets import (
     Composer,
     StatusBar,
     Transcript,
+    WelcomeBanner,
 )
 
 REQUEST = BashApprovalRequest(
@@ -433,6 +434,84 @@ async def test_startup_shows_model_and_idle_state(make_app):
         assert app.query_one("#shortcuts").content.plain == SHORTCUT_HINT
         assert SHORTCUT_HINT == "Ctrl+C 复制｜Ctrl+Q 退出"
         assert app.query_one(Composer).query_one("#composer-input", TextArea).has_focus
+
+
+@pytest.mark.asyncio
+async def test_startup_mounts_welcome_banner_without_becoming_entry(make_app):
+    app, _ = make_app(_ScriptedProvider([]))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+
+        transcript = app.query_one(Transcript)
+        banner = app.query_one(WelcomeBanner)
+        assert transcript.children[0] is banner
+        assert transcript._welcome is banner
+        assert "entry" not in banner.classes
+        assert _entries(app) == []
+        assert banner._info.offline_badge == ""
+        assert banner._rendered_size is not None
+        width, height = banner._rendered_size
+        assert 0 < width <= 120
+        assert height == 30
+
+
+@pytest.mark.asyncio
+async def test_welcome_banner_stays_on_top_through_turns_and_clear(make_app):
+    provider = _ScriptedProvider([Message(role="assistant", content="好的")])
+    app, _ = make_app(provider)
+    async with app.run_test(size=(80, 24)) as pilot:
+        transcript = app.query_one(Transcript)
+        banner = app.query_one(WelcomeBanner)
+
+        _type(app, "你好")
+        await pilot.press("enter")
+        await _wait_until(pilot, lambda: app.state == "idle" and provider.requests)
+        await _wait_typing_drained(app, pilot)
+        await pilot.pause()
+
+        assert transcript.children[0] is banner
+        assert _entries(app)[0] == "> 你好"
+
+        _type(app, "/clear")
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert transcript.children[0] is banner
+        assert transcript._welcome is banner
+        assert _entries(app) == [f"[提示] {CLEAR_NOTICE}"]
+
+
+@pytest.mark.asyncio
+async def test_welcome_banner_shows_offline_badge_before_mock_notice(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "porryagent_app.tui.default_log_path",
+        lambda: tmp_path / "tui.jsonl",
+    )
+    settings = Settings(_env_file=None, workspace_root=tmp_path)
+    app = PorryTui(settings)
+    runtime = build_runtime(
+        settings,
+        confirm_bash=app.command_approval_callback,
+        should_stop=app.stop_signal,
+    )
+    app.attach_runtime(runtime)
+
+    async with app.run_test(size=(60, 24)) as pilot:
+        await pilot.pause()
+
+        transcript = app.query_one(Transcript)
+        banner = app.query_one(WelcomeBanner)
+        notice = transcript.query_one(".notice", Static)
+        children = list(transcript.children)
+        assert children[0] is banner
+        assert children.index(banner) < children.index(notice)
+        assert banner._info.offline_badge == "离线模式"
+        assert banner._rendered_size is not None
+        width, height = banner._rendered_size
+        assert 0 < width <= 60
+        assert height == 24
 
 
 @pytest.mark.asyncio

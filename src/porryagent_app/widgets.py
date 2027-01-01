@@ -39,6 +39,7 @@ from porryagent_app.rendering import (
     style_diff,
 )
 from porryagent_app.transcript_archive import TranscriptArchive, TranscriptRecord
+from porryagent_app.welcome import WelcomeInfo, render_welcome
 
 EntryWidget = TypeVar("EntryWidget", bound=Widget)
 
@@ -345,6 +346,39 @@ class AssistantEntry(Vertical):
         self.add_class("incomplete")
 
 
+class WelcomeBanner(Static):
+    """欢迎卡片：按对话区可用尺寸重绘，不参与问答条目与归档。"""
+
+    DEFAULT_CSS = """
+    WelcomeBanner {
+        height: auto;
+        padding: 0;
+        margin: 0 0 1 0;
+    }
+    """
+
+    def __init__(self, info: WelcomeInfo) -> None:
+        super().__init__(classes="welcome")
+        self._info = info
+        self._rendered_size: tuple[int, int] | None = None
+
+    def on_mount(self) -> None:
+        self._render_for_size()
+
+    def on_resize(self, event: Resize) -> None:
+        self._render_for_size()
+
+    def _render_for_size(self) -> None:
+        width = self.content_size.width if self.is_mounted else self.size.width
+        if width <= 0:
+            width = max(1, self.app.size.width - 4)
+        height = self.app.size.height if self.is_mounted else 24
+        if (width, height) == self._rendered_size:
+            return
+        self._rendered_size = (width, height)
+        self.update(render_welcome(self._info, width=width, height=height))
+
+
 class Transcript(VerticalScroll):
     """对话区：保留原始条目，助手定稿后使用受限 Markdown 排版。"""
 
@@ -504,6 +538,7 @@ class Transcript(VerticalScroll):
     def __init__(self, *, archive_path: Path | None = None) -> None:
         super().__init__()
         self._archive = TranscriptArchive(archive_path) if archive_path else None
+        self._welcome: WelcomeBanner | None = None
         self._entries: list[Widget] = []
         self._archived_count = 0
         self._archive_failed = False
@@ -562,6 +597,14 @@ class Transcript(VerticalScroll):
         self._follow_button = self.query_one("#transcript-follow", Button)
         self._follow_bar.display = False
         self._follow_button.display = False
+
+    def show_welcome(self, info: WelcomeInfo) -> None:
+        """在对话区顶部挂载欢迎卡片；已有卡片时不重复挂载。"""
+        if self._welcome is not None and self._welcome.is_mounted:
+            return
+        welcome = WelcomeBanner(info)
+        self._welcome = welcome
+        self.mount(welcome, before=0)
 
     def begin_turn(self) -> None:
         """记录本轮开始时间；阶段切换只重置阶段计时。"""

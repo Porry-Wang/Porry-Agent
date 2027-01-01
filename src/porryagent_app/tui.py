@@ -29,6 +29,7 @@ from porryagent_app.approval import (
     ApprovalTicket,
 )
 from porryagent_app.clipboard import copy_to_system_clipboard
+from porryagent_app.welcome import build_welcome_info
 from porryagent_app.widgets import (
     SLASH_COMMANDS,
     ApprovalScreen,
@@ -322,6 +323,9 @@ class PorryTui(App[None]):
         yield Static(Text(SHORTCUT_HINT), id="shortcuts")
 
     def on_mount(self) -> None:
+        self._transcript.show_welcome(
+            build_welcome_info(is_mock=bool(self._runtime and self._runtime.is_mock))
+        )
         if self._runtime is not None and self._runtime.mock_notice:
             notice = self._runtime.mock_notice.removeprefix("[警告] ")
             self._transcript.add_notice(notice)

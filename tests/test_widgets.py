@@ -16,6 +16,7 @@ from porry_agent.approval import (
 )
 from porry_agent.tools import ToolResult
 from porryagent_app.transcript_archive import TranscriptArchive
+from porryagent_app.welcome import build_welcome_info
 from porryagent_app.widgets import (
     ASSISTANT_MAX_CHARS_PER_TICK,
     FOLLOW_BOTTOM_TOLERANCE,
@@ -30,6 +31,7 @@ from porryagent_app.widgets import (
     Composer,
     StatusBar,
     Transcript,
+    WelcomeBanner,
     _tail_window,
 )
 
@@ -1786,6 +1788,73 @@ async def test_set_activity_same_phase_does_not_restart_clock():
         assert transcript._activity is widget
         assert transcript._activity_timer is timer
         assert len(transcript.query(".activity")) == 1
+
+
+@pytest.mark.asyncio
+async def test_show_welcome_mounts_card_first_without_becoming_entry():
+    info = build_welcome_info(is_mock=False)
+    async with _WidgetsHost().run_test(size=(120, 30)) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+
+        transcript.show_welcome(info)
+        await pilot.pause()
+
+        banner = transcript.query_one(WelcomeBanner)
+        assert transcript.children[0] is banner
+        assert banner.has_class("welcome")
+        assert "entry" not in banner.classes
+        assert transcript._welcome is banner
+        assert transcript._entries == []
+        assert _entries(transcript) == []
+        assert banner._rendered_size is not None
+        width, height = banner._rendered_size
+        assert 0 < width <= 120
+        assert height == 30
+
+
+@pytest.mark.asyncio
+async def test_show_welcome_is_idempotent_and_redraws_on_resize():
+    info = build_welcome_info(is_mock=False)
+    async with _WidgetsHost().run_test(size=(120, 30)) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.show_welcome(info)
+        await pilot.pause()
+        banner = transcript.query_one(WelcomeBanner)
+        initial_size = banner._rendered_size
+
+        transcript.show_welcome(info)
+        await pilot.pause()
+        assert len(transcript.query(WelcomeBanner)) == 1
+        assert transcript._welcome is banner
+
+        await pilot.resize_terminal(70, 24)
+        await pilot.pause()
+        assert banner._rendered_size == (68, 24)
+        assert banner._rendered_size != initial_size
+
+
+@pytest.mark.asyncio
+async def test_welcome_stays_on_top_after_messages_and_clear(tmp_path):
+    info = build_welcome_info(is_mock=False)
+    async with _WidgetsHost(archive_path=tmp_path / "transcript.jsonl").run_test(
+        size=(80, 24)
+    ) as pilot:
+        transcript = pilot.app.query_one(Transcript)
+        transcript.show_welcome(info)
+        await pilot.pause()
+
+        transcript.add_user_message("你好")
+        await pilot.pause()
+        banner = transcript.query_one(WelcomeBanner)
+        assert transcript.children[0] is banner
+        assert _entries(transcript) == ["> 你好"]
+
+        transcript.clear()
+        await pilot.pause()
+        assert transcript.children[0] is banner
+        assert transcript._welcome is banner
+        assert transcript._entries == []
+        assert _entries(transcript) == []
 
 
 @pytest.mark.asyncio
